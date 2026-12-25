@@ -1,0 +1,205 @@
+namespace marrow.assets
+
+priv fn is_ts_file(src_rel: str) -> bool {
+    src_rel.ends_with(".ts") || src_rel.ends_with(".tsx") || src_rel.ends_with(".mts")
+}
+
+priv fn has_esm_import(code: str) -> bool {
+    code.contains("import ") || code.contains("import{") || code.contains("import\"") || code.contains("import'")
+}
+
+priv fn run_external_bundler(program: str, move args: Vec<str>, cwd: str) -> Option<Result<str, str>> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: move args,
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000u64,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if out.status is .Code { code: 0u8 } {
+        .Some(.Ok(out.stdout))
+    } else {
+        let msg = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+        .Some(.Err("$program failed: $msg"))
+    }
+}
+
+priv fn try_esbuild(abs_path: str, cwd: str, minify: bool) -> Option<Result<str, str>> needs { std.sys.Process } {
+    let args: Vec<str> = [abs_path.clone(), "--bundle", "--format=esm"]
+    if minify {
+        args.push("--minify")
+    }
+    run_external_bundler("esbuild", move args, cwd)
+}
+
+priv fn try_bun(abs_path: str, cwd: str, minify: bool) -> Option<Result<str, str>> needs { std.sys.Process } {
+    let args: Vec<str> = ["build", abs_path.clone(), "--target=browser"]
+    if minify {
+        args.push("--minify")
+    }
+    run_external_bundler("bun", move args, cwd)
+}
+
+priv fn js_out_rel(src_rel: str, hash8: str) -> str {
+    let base = basename_of(src_rel)
+    let (stem, _) = split_ext(base)
+    "$stem.$hash8.js"
+}
+
+/// Pure-Blood fallback for plain `.js` files: inlines relative side-effect
+/// `import "./foo.js";` statements (cycle-checked) and passes through standalone JS.
+priv fn bundle_js_native_rec(root: str, src_rel: str, mut stack: Vec<str>, mut deps: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { AssetError } {
+    for active in stack {
+        if active == src_rel {
+            fail AssetError { asset: src_rel.clone(), message: "cyclic JS import detected" }
+        }
+    }
+    let abs = std.path.join(std.path.join(root, "assets"), src_rel)
+    let text = try {
+        std.sys.Fs.read_text(abs)?
+    } catch {
+        std.sys.IoError { .. } => fail AssetError { asset: src_rel.clone(), message: "script not found at '$abs'" }
+        std.Malformed { .. } => fail AssetError { asset: src_rel.clone(), message: "script is not valid UTF-8" }
+    }
+    deps.push(move abs)
+    stack.push(src_rel.clone())
+
+    let dir = dirname_of(src_rel)
+    let lines = text.lines()
+    for line in lines {
+        let t = line.trim()
+        // Handle side-effect relative import: `import "./sub.js";` or `import './sub.js';`
+        let is_rel_imp = (t.starts_with("import \"./") || t.starts_with("import \"../") || t.starts_with("import './") || t.starts_with("import '../"))
+        if is_rel_imp {
+            let q = t.byte(7u64)
+            let j = 8u64
+            while j < t.len() && t.byte(j) != q {
+                j += 1u64
+            }
+            if j < t.len() {
+                let imp_v: view str = t[8..j]
+                let imp_rel = resolve_rel_path(dir, imp_v.to_owned())
+                bundle_js_native_rec(root, imp_rel, mut stack, mut deps, mut out)?
+                out.push_byte('\n')
+                continue
+            }
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+
+    stack.truncate(stack.len() - 1u64)
+}
+
+pub fn bundle_js(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { std.sys.Fs, std.sys.Process } fails { AssetError } {
+    let key = "js:$src_rel"
+    if reg.emitted.lookup(key) is .Some(existing) {
+        return existing
+    }
+
+    let abs = std.path.join(std.path.join(reg.root, "assets"), src_rel)
+    let exists = try { std.sys.Fs.exists(abs)? } catch { _ => false }
+    if !exists {
+        fail AssetError { asset: src_rel.clone(), message: "script not found at '$abs'" }
+    }
+
+    let is_ts = is_ts_file(src_rel)
+    let bundled_code: str = ""
+    let deps: Vec<str> = []
+
+    match reg.js_bundler {
+        .Esbuild => {
+            match try_esbuild(abs, reg.root, reg.minify) {
+                .Some(.Ok(code)) => {
+                    bundled_code = move code
+                    deps.push(abs.clone())
+                }
+                .Some(.Err(msg)) => fail AssetError { asset: src_rel.clone(), message: move msg }
+                .None => fail AssetError { asset: src_rel.clone(), message: "configured JS bundler 'esbuild' was not found on PATH" }
+            }
+        }
+        .Bun => {
+            match try_bun(abs, reg.root, reg.minify) {
+                .Some(.Ok(code)) => {
+                    bundled_code = move code
+                    deps.push(abs.clone())
+                }
+                .Some(.Err(msg)) => fail AssetError { asset: src_rel.clone(), message: move msg }
+                .None => fail AssetError { asset: src_rel.clone(), message: "configured JS bundler 'bun' was not found on PATH" }
+            }
+        }
+        .Native => {
+            if is_ts {
+                fail AssetError { asset: src_rel.clone(), message: "cannot bundle TypeScript with bundler='native'; install esbuild or bun, or use plain .js" }
+            }
+            let stack: Vec<str> = []
+            let buf = std.bytes.Bytes.new()
+            bundle_js_native_rec(reg.root, src_rel, mut stack, mut deps, mut buf)?
+            bundled_code = buf.to_str() ?? ""
+        }
+        .Auto => {
+            let source_text = try {
+                std.sys.Fs.read_text(abs)?
+            } catch {
+                std.sys.IoError { .. } => fail AssetError { asset: src_rel.clone(), message: "failed to read '$abs'" }
+                std.Malformed { .. } => fail AssetError { asset: src_rel.clone(), message: "script is not valid UTF-8" }
+            }
+            let needs_external = is_ts || has_esm_import(source_text) || reg.minify
+            let used_external = false
+
+            if needs_external {
+                match try_esbuild(abs, reg.root, reg.minify) {
+                    .Some(.Ok(code)) => {
+                        bundled_code = move code
+                        deps.push(abs.clone())
+                        used_external = true
+                    }
+                    .Some(.Err(msg)) => fail AssetError { asset: src_rel.clone(), message: move msg }
+                    .None => {
+                        match try_bun(abs, reg.root, reg.minify) {
+                            .Some(.Ok(code)) => {
+                                bundled_code = move code
+                                deps.push(abs.clone())
+                                used_external = true
+                            }
+                            .Some(.Err(msg)) => fail AssetError { asset: src_rel.clone(), message: move msg }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+
+            if !used_external {
+                if is_ts {
+                    fail AssetError { asset: src_rel.clone(), message: "TypeScript script requires 'esbuild' or 'bun' on PATH (or convert to .js for native bundling)" }
+                }
+                let stack: Vec<str> = []
+                let buf = std.bytes.Bytes.new()
+                bundle_js_native_rec(reg.root, src_rel, mut stack, mut deps, mut buf)?
+                bundled_code = buf.to_str() ?? ""
+            }
+        }
+    }
+
+    let final_bytes = std.bytes.of_str(bundled_code)
+    let hash8 = hash_bytes_hex8(final_bytes.view_of())
+    let out_rel = js_out_rel(src_rel, hash8)
+    write_output_bytes(reg.out_dir, out_rel, final_bytes.view_of())?
+    reg.outputs.insert(out_rel.clone())
+
+    let asset = EmittedAsset {
+        src_rel: src_rel.clone(),
+        out_rel: out_rel.clone(),
+        url: "/$out_rel",
+        hash8: move hash8,
+        deps: move deps,
+    }
+    reg.emitted.insert(move key, asset.clone())
+    asset
+}

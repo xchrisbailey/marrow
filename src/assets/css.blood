@@ -1,0 +1,304 @@
+namespace marrow.assets
+
+priv fn is_external_url(u: str) -> bool {
+    let t = u.trim()
+    t.is_empty() || t.starts_with("data:") || t.starts_with("http://") || t.starts_with("https://") || t.starts_with("//") || t.starts_with("#") || t.starts_with("/")
+}
+
+priv fn split_url_suffix(u: str) -> (str, str) {
+    let n = u.len()
+    for i in 0u64..n {
+        let ch = u.byte(i)
+        if ch == '?' || ch == '#' {
+            let p: view str = u[0..i]
+            let s: view str = u[i..n]
+            return (p.to_owned(), s.to_owned())
+        }
+    }
+    (u.clone(), "")
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            let inner: view str = t[1..(t.len() - 1u64)]
+            return inner.to_owned()
+        }
+    }
+    t
+}
+
+/// Parses `@import "path.css";` or `@import url("path.css");` at `at`.
+/// Returns `(import_path, end_pos_after_semicolon)`.
+priv fn parse_at_import(css: str, at: u64) -> Option<(str, u64)> {
+    let n = css.len()
+    let kw = "@import"
+    if at + kw.len() > n {
+        return .None
+    }
+    let slice: view str = css[at..(at + kw.len())]
+    if slice != kw {
+        return .None
+    }
+    let i = at + kw.len()
+    while i < n && (css.byte(i) == ' ' || css.byte(i) == '\t') {
+        i += 1u64
+    }
+    let semi_opt: Option<u64> = try {
+        .Some(css.find_from(";", i)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(semi) = semi_opt else { return .None }
+    let rest_v: view str = css[i..semi]
+    let rest = rest_v.to_owned().trim()
+    if rest.starts_with("url(") {
+        let close_opt: Option<u64> = try {
+            .Some(rest.find(")")?)
+        } catch {
+            _ => .None
+        }
+        let .Some(close_at) = close_opt else { return .None }
+        let inner_v: view str = rest[4..close_at]
+        let path = strip_quotes(inner_v.to_owned())
+        return .Some((move path, semi + 1u64))
+    }
+    if rest.starts_with("\"") || rest.starts_with("'") {
+        let q = rest.byte(0u64)
+        let j = 1u64
+        while j < rest.len() && rest.byte(j) != q {
+            j += 1u64
+        }
+        if j < rest.len() {
+            let inner_v: view str = rest[1..j]
+            return .Some((inner_v.to_owned(), semi + 1u64))
+        }
+    }
+    .None
+}
+
+priv fn rewrite_css_urls(mut reg: AssetRegistry, css: str, css_dir: str, mut deps: Vec<str>) -> str needs { std.sys.Fs } fails { AssetError } {
+    let out = std.bytes.Bytes.with_capacity(css.len())
+    let n = css.len()
+    let pos = 0u64
+    while pos < n {
+        let found_opt: Option<u64> = try {
+            .Some(css.find_from("url(", pos)?)
+        } catch {
+            _ => .None
+        }
+        let .Some(at) = found_opt else {
+            let tail: view str = css[pos..n]
+            out.push_str(tail)
+            break
+        }
+        // Check that `url(` isn't part of an identifier like `data-url(`
+        let valid_boundary = at == 0u64 || {
+            let prev = css.byte(at - 1u64)
+            !((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '-' || prev == '_')
+        }
+        if !valid_boundary {
+            let seg: view str = css[pos..(at + 4u64)]
+            out.push_str(seg)
+            pos = at + 4u64
+            continue
+        }
+
+        let close_opt: Option<u64> = try {
+            .Some(css.find_from(")", at + 4u64)?)
+        } catch {
+            _ => .None
+        }
+        let .Some(close_at) = close_opt else {
+            let tail: view str = css[pos..n]
+            out.push_str(tail)
+            break
+        }
+
+        if at > pos {
+            let seg: view str = css[pos..at]
+            out.push_str(seg)
+        }
+
+        let arg_v: view str = css[(at + 4u64)..close_at]
+        let raw_url = strip_quotes(arg_v.to_owned())
+        if is_external_url(raw_url) {
+            let orig: view str = css[at..(close_at + 1u64)]
+            out.push_str(orig)
+        } else {
+            let (clean_rel, suffix) = split_url_suffix(raw_url)
+            let resolved = resolve_rel_path(css_dir, clean_rel)
+            let emitted = emit_static_asset(mut reg, resolved)?
+            for d in emitted.deps {
+                deps.push(d.clone())
+            }
+            out.push_str("url(\"")
+            out.push_str(emitted.url)
+            out.push_str(suffix)
+            out.push_str("\")")
+        }
+        pos = close_at + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn inline_css_rec(mut reg: AssetRegistry, src_rel: str, mut stack: Vec<str>, mut deps: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { AssetError } {
+    for active in stack {
+        if active == src_rel {
+            fail AssetError { asset: src_rel.clone(), message: "cyclic CSS @import detected" }
+        }
+    }
+    let abs = std.path.join(std.path.join(reg.root, "assets"), src_rel)
+    let text = try {
+        std.sys.Fs.read_text(abs)?
+    } catch {
+        std.sys.IoError { .. } => fail AssetError { asset: src_rel.clone(), message: "CSS file not found at '$abs'" }
+        std.Malformed { .. } => fail AssetError { asset: src_rel.clone(), message: "CSS file is not valid UTF-8" }
+    }
+    deps.push(move abs)
+    stack.push(src_rel.clone())
+
+    let css_dir = dirname_of(src_rel)
+    let n = text.len()
+    let i = 0u64
+    let seg_start = 0u64
+
+    while i < n {
+        // Skip comments while scanning for @import
+        if i + 1u64 < n && text.byte(i) == '/' && text.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(text.byte(i) == '*' && text.byte(i + 1u64) == '/') {
+                i += 1u64
+            }
+            if i + 1u64 < n {
+                i += 2u64
+            }
+            continue
+        }
+        if text.byte(i) == '@' {
+            if parse_at_import(text, i) is .Some((imp_path, end_pos)) {
+                if !is_external_url(imp_path) {
+                    if i > seg_start {
+                        let chunk: view str = text[seg_start..i]
+                        let rewritten = rewrite_css_urls(mut reg, chunk.to_owned(), css_dir, mut deps)?
+                        out.push_str(rewritten)
+                    }
+                    let next_rel = resolve_rel_path(css_dir, imp_path)
+                    inline_css_rec(mut reg, next_rel, mut stack, mut deps, mut out)?
+                    out.push_byte('\n')
+                    i = end_pos
+                    seg_start = end_pos
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if seg_start < n {
+        let tail: view str = text[seg_start..n]
+        let rewritten = rewrite_css_urls(mut reg, tail.to_owned(), css_dir, mut deps)?
+        out.push_str(rewritten)
+    }
+
+    stack.truncate(stack.len() - 1u64)
+}
+
+/// Safe pure-Blood CSS minifier: strips `/* ... */` comments and collapses
+/// redundant whitespace without mangling strings or `calc(...)` expressions.
+pub fn minify_css(css: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(css.len())
+    let n = css.len()
+    let i = 0u64
+    let in_quote: u8 = 0u8
+    let escaped = false
+    let pending_space = false
+
+    while i < n {
+        let ch = css.byte(i)
+        if in_quote != 0u8 {
+            out.push_byte(ch)
+            if escaped {
+                escaped = false
+            } else if ch == '\\' {
+                escaped = true
+            } else if ch == in_quote {
+                in_quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if ch == '"' || ch == '\'' {
+            if pending_space && out.len() > 0u64 {
+                out.push_byte(' ')
+            }
+            pending_space = false
+            in_quote = ch
+            out.push_byte(ch)
+            i += 1u64
+            continue
+        }
+        if ch == '/' && i + 1u64 < n && css.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(css.byte(i) == '*' && css.byte(i + 1u64) == '/') {
+                i += 1u64
+            }
+            if i + 1u64 < n {
+                i += 2u64
+            }
+            continue
+        }
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            pending_space = true
+            i += 1u64
+            continue
+        }
+
+        let is_tight_punct = ch == '{' || ch == '}' || ch == ';' || ch == ',' || ch == '>' || ch == '~'
+        if pending_space && out.len() > 0u64 {
+            let prev = out.view_of()[out.len() - 1u64]
+            let prev_tight = prev == '{' || prev == '}' || prev == ';' || prev == ',' || prev == ':' || prev == '(' || prev == '>' || prev == '~'
+            if !is_tight_punct && !prev_tight {
+                out.push_byte(' ')
+            }
+        }
+        pending_space = false
+        out.push_byte(ch)
+        i += 1u64
+    }
+
+    out.to_str() ?? ""
+}
+
+pub fn bundle_css(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { std.sys.Fs } fails { AssetError } {
+    let key = "css:$src_rel"
+    if reg.emitted.lookup(key) is .Some(existing) {
+        return existing
+    }
+
+    let stack: Vec<str> = []
+    let deps: Vec<str> = []
+    let raw = std.bytes.Bytes.new()
+    inline_css_rec(mut reg, src_rel, mut stack, mut deps, mut raw)?
+
+    let bundled = raw.to_str() ?? ""
+    let final_css = if reg.minify { minify_css(bundled) } else { bundled }
+    let final_bytes = std.bytes.of_str(final_css)
+    let hash8 = hash_bytes_hex8(final_bytes.view_of())
+    let out_rel = hashed_filename(src_rel, hash8)
+    write_output_bytes(reg.out_dir, out_rel, final_bytes.view_of())?
+    reg.outputs.insert(out_rel.clone())
+
+    let asset = EmittedAsset {
+        src_rel: src_rel.clone(),
+        out_rel: out_rel.clone(),
+        url: "/$out_rel",
+        hash8: move hash8,
+        deps: move deps,
+    }
+    reg.emitted.insert(move key, asset.clone())
+    asset
+}

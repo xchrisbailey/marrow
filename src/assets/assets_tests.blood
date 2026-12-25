@@ -1,0 +1,152 @@
+namespace marrow.assets
+
+priv fn make_test_png(w: u32, h: u32) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.with_capacity(total)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            pixels.push(((x * 255u32) / w).to_u8())
+            pixels.push(((y * 255u32) / h).to_u8())
+            pixels.push(140u8)
+            pixels.push(255u8)
+        }
+    }
+    let img = image.Image { w: w, h: h, pixels: move pixels }
+    try {
+        image.png_encode(img)?
+    } catch {
+        _ => []
+    }
+}
+
+test "bundle_css resolves recursive imports, rewrites url() assets, and minifies" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/assets/styles/components")?
+        std.sys.Fs.make_dir_all("/site/assets/fonts")?
+        std.sys.write_text("/site/assets/fonts/mono.woff2", "FAKEWOFF2DATA")?
+        std.sys.write_text("/site/assets/styles/fonts.css", "@font-face { src: url(\"../fonts/mono.woff2\") format(\"woff2\"); }\n")?
+        std.sys.write_text("/site/assets/styles/components/btn.css", "/* button */\n.btn { color: red; }\n")?
+        std.sys.write_text("/site/assets/styles/app.css", "@import \"./fonts.css\";\n@import url(\"./components/btn.css\");\nbody { margin: 0; }\n")?
+
+        let cfg = marrow.config.default_config()
+        cfg.minify = true
+        let reg = new_registry("/site", cfg)
+
+        let out = bundle_css(mut reg, "styles/app.css")?
+        assert out.url.starts_with("/app.")
+        assert out.url.ends_with(".css")
+        assert out.deps.len() == 4u64
+
+        let written = std.sys.Fs.read_text(std.path.join("/site/public", out.out_rel))?
+        assert written.contains("@font-face")
+        assert written.contains("/mono.")
+        assert written.contains(".woff2")
+        assert written.contains(".btn{color:red;}")
+        assert !written.contains("/* button */")
+    }
+}
+
+test "bundle_css detects import cycles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/assets/styles")?
+        std.sys.write_text("/site/assets/styles/a.css", "@import \"./b.css\";\n")?
+        std.sys.write_text("/site/assets/styles/b.css", "@import \"./a.css\";\n")?
+
+        let reg = new_registry("/site", marrow.config.default_config())
+        let cyclic = try {
+            let _ = bundle_css(mut reg, "styles/a.css")?
+            false
+        } catch {
+            AssetError { message, .. } => message.contains("cyclic")
+        }
+        assert cyclic
+    }
+}
+
+test "bundle_js native fallback inlines relative js imports and rejects ts" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/site/assets/scripts")?
+        std.sys.write_text("/site/assets/scripts/helper.js", "const GREETING = 'hi';")?
+        std.sys.write_text("/site/assets/scripts/site.js", "import \"./helper.js\";\nconsole.log(GREETING);")?
+        std.sys.write_text("/site/assets/scripts/typed.ts", "const x: number = 1;")?
+
+        let cfg = marrow.config.default_config()
+        cfg.js_bundler = .Native
+        let reg = new_registry("/site", cfg)
+
+        let js_out = bundle_js(mut reg, "scripts/site.js")?
+        assert js_out.url.starts_with("/site.")
+        assert js_out.url.ends_with(".js")
+        let content = std.sys.Fs.read_text(std.path.join("/site/public", js_out.out_rel))?
+        assert content.contains("GREETING")
+        assert content.contains("console.log")
+
+        let ts_err = try {
+            let _ = bundle_js(mut reg, "scripts/typed.ts")?
+            false
+        } catch {
+            AssetError { message, .. } => message.contains("TypeScript")
+        }
+        assert ts_err
+    }
+}
+
+test "process_image resizes png to webp and png, verifies decoded dimensions, and hits disk cache" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/assets/img")?
+        let png_bytes = make_test_png(80u32, 40u32)
+        assert png_bytes.len() > 0u64
+        std.sys.Fs.write("/site/assets/img/hero.png", png_bytes)?
+
+        let cfg = marrow.config.default_config()
+        cfg.image_widths = [40u32, 80u32, 200u32]
+        cfg.image_formats = ["webp", "original"]
+        let reg = new_registry("/site", cfg.clone())
+
+        // First run: 2 widths (40, 80; 200 skipped to avoid upscaling) x 2 formats = 4 misses
+        let proc = process_image(mut reg, "img/hero.png", [], [])?
+        assert proc.orig_width == 80u32
+        assert proc.orig_height == 40u32
+        assert proc.variants.len() == 4u64
+        assert reg.cache_misses == 4u64
+        assert reg.cache_hits == 0u64
+
+        // Decode emitted 40px PNG and 40px WebP back via pkg/image to verify dimensions
+        let checked_png = false
+        let checked_webp = false
+        for v in proc.variants {
+            if v.width == 40u32 && v.format == "png" {
+                let b = std.sys.Fs.read(std.path.join("/site/public", v.out_rel))?
+                let decoded = image.decode(b.view_of(), image.Caps.default())?
+                assert decoded.w == 40u32
+                assert decoded.h == 20u32
+                checked_png = true
+            }
+            if v.width == 40u32 && v.format == "webp" {
+                let b = std.sys.Fs.read(std.path.join("/site/public", v.out_rel))?
+                let decoded = image.decode(b.view_of(), image.Caps.default())?
+                assert decoded.w == 40u32
+                assert decoded.h == 20u32
+                checked_webp = true
+            }
+        }
+        assert checked_png
+        assert checked_webp
+
+        let html = render_picture_html(proc, [
+            marrow.directives.Attr { name: "alt", value: "Hero" },
+            marrow.directives.Attr { name: "sizes", value: "100vw" },
+        ])
+        assert html.contains("<picture>")
+        assert html.contains("type=\"image/webp\"")
+        assert html.contains("width=\"80\" height=\"40\"")
+        assert html.contains("40w")
+        assert html.contains("80w")
+
+        // Second run with fresh registry hits disk cache for all 4 variants
+        let reg2 = new_registry("/site", cfg)
+        let _ = process_image(mut reg2, "img/hero.png", [], [])?
+        assert reg2.cache_hits == 4u64
+        assert reg2.cache_misses == 0u64
+    }
+}

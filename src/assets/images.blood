@@ -1,0 +1,373 @@
+namespace marrow.assets
+
+pub struct ImageVariant {
+    pub width: u32
+    pub height: u32
+    pub format: str
+    pub mime: str
+    pub url: str
+    pub out_rel: str
+}
+
+pub struct ProcessedImage {
+    pub orig_width: u32
+    pub orig_height: u32
+    pub orig_format: str
+    pub variants: Vec<ImageVariant>
+    pub deps: Vec<str>
+}
+
+priv fn format_to_ext(fmt: image.Format) -> str {
+    match fmt {
+        .Png => "png"
+        .Jpeg => "jpg"
+        .Gif => "gif"
+        .Webp => "webp"
+        .Bmp => "bmp"
+        .Qoi => "qoi"
+        .Ppm => "ppm"
+    }
+}
+
+priv fn ext_to_mime(ext: str) -> str {
+    if ext == "webp" { "image/webp" }
+    else if ext == "png" { "image/png" }
+    else if ext == "jpg" || ext == "jpeg" { "image/jpeg" }
+    else if ext == "gif" { "image/gif" }
+    else { "application/octet-stream" }
+}
+
+priv fn normalize_format(name: str, orig_ext: str) -> str {
+    let lc = marrow.template.ascii_lower(name.trim())
+    if lc == "original" || lc.is_empty() {
+        return orig_ext.clone()
+    }
+    if lc == "jpeg" {
+        return "jpg"
+    }
+    lc
+}
+
+priv fn compute_target_widths(requested: [u32], orig_w: u32) -> Vec<u32> {
+    let filtered: Vec<u32> = []
+    for w in requested {
+        if w > 0u32 && w <= orig_w {
+            let dup = false
+            for ex in filtered {
+                if ex == w {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                filtered.push(w)
+            }
+        }
+    }
+    if filtered.is_empty() {
+        filtered.push(orig_w)
+    }
+    filtered.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    filtered
+}
+
+priv fn encode_variant(img: image.Image, ext: str, jpeg_quality: u32, asset: str) -> Vec<u8> fails { AssetError } {
+    try {
+        if ext == "webp" {
+            image.webp_encode(img)?
+        } else if ext == "jpg" || ext == "jpeg" {
+            image.jpeg_encode_420(img, jpeg_quality)?
+        } else if ext == "gif" {
+            image.gif_encode(img)?
+        } else {
+            image.png_encode(img)?
+        }
+    } catch {
+        _ => fail AssetError { asset: asset.clone(), message: "failed to encode image as $ext" }
+    }
+}
+
+pub fn parse_widths_attr(raw: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if t.is_empty() {
+            continue
+        }
+        let n_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(t)?)
+        } catch {
+            _ => .None
+        }
+        if n_opt is .Some(n) {
+            if n > 0u64 && n <= 65535u64 {
+                out.push(n.to_u32())
+            }
+        }
+    }
+    out
+}
+
+pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<u32>, formats_override: Vec<str>) -> ProcessedImage needs { std.sys.Fs } fails { AssetError } {
+    let abs = std.path.join(std.path.join(reg.root, "assets"), src_rel)
+    let raw_bytes = try {
+        std.sys.Fs.read(abs)?
+    } catch {
+        std.sys.IoError { .. } => fail AssetError { asset: src_rel.clone(), message: "image not found at '$abs'" }
+    }
+    let source_hash = hash_bytes_hex8(raw_bytes.view_of())
+
+    let pixels: Vec<u8> = []
+    let hdr = try {
+        image.decode_into(raw_bytes.view_of(), image.Caps.default(), mut pixels)?
+    } catch {
+        _ => fail AssetError { asset: src_rel.clone(), message: "failed to decode image '$src_rel'" }
+    }
+
+    let orig_w = hdr.w
+    let orig_h = hdr.h
+    let orig_ext = format_to_ext(hdr.format)
+    let source_img = image.Image { w: orig_w, h: orig_h, pixels: move pixels }
+
+    let req_widths = if !widths_override.is_empty() { widths_override } else { reg.default_widths.clone() }
+    let widths = compute_target_widths(req_widths.view_of(), orig_w)
+
+    let req_formats = if !formats_override.is_empty() { formats_override } else { reg.default_formats.clone() }
+    let norm_formats: Vec<str> = []
+    for rf in req_formats {
+        let nf = normalize_format(rf, orig_ext)
+        let dup = false
+        for ex in norm_formats {
+            if ex == nf {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            norm_formats.push(move nf)
+        }
+    }
+    if norm_formats.is_empty() {
+        norm_formats.push(orig_ext.clone())
+    }
+
+    let base = basename_of(src_rel)
+    let (stem, _) = split_ext(base)
+    let img_cache_dir = std.path.join(reg.cache_dir, "images")
+
+    let variants: Vec<ImageVariant> = []
+    // Cache resized images per width across formats so we only resample once per width
+    for tw in widths {
+        let th_u64 = (orig_h.to_u64() * tw.to_u64() + orig_w.to_u64() / 2u64) / orig_w.to_u64()
+        let th = if th_u64 == 0u64 { 1u32 } else { th_u64.to_u32() }
+
+        let resized_opt: Option<image.Image> = .None
+
+        for fmt in norm_formats {
+            let cache_name = "$source_hash-$tw-q${reg.jpeg_quality}.$fmt"
+            let cache_path = std.path.join(img_cache_dir, cache_name)
+            let encoded_opt: Option<Vec<u8>> = try {
+                if std.sys.Fs.exists(cache_path)? {
+                    .Some(std.sys.Fs.read(cache_path)?)
+                } else {
+                    .None
+                }
+            } catch {
+                _ => .None
+            }
+
+            let encoded: Vec<u8> = match move encoded_opt {
+                .Some(cached) => {
+                    reg.cache_hits += 1u64
+                    move cached
+                }
+                .None => {
+                    reg.cache_misses += 1u64
+                    if resized_opt is .None {
+                        let rimg = if tw == orig_w && th == orig_h {
+                            source_img.clone()
+                        } else {
+                            try {
+                                image.resample(source_img, tw, th, .Lanczos)?
+                            } catch {
+                                _ => fail AssetError { asset: src_rel.clone(), message: "failed to resize image to ${tw}x${th}" }
+                            }
+                        }
+                        resized_opt = .Some(move rimg)
+                    }
+                    let img_for_enc = match resized_opt {
+                        .Some(ri) => ri.clone()
+                        .None => source_img.clone()
+                    }
+                    let enc = encode_variant(img_for_enc, fmt, reg.jpeg_quality, src_rel)?
+                    // Persist in on-disk cache (best-effort)
+                    let _ = try {
+                        std.sys.Fs.make_dir_all(img_cache_dir)?
+                        std.sys.Fs.write(cache_path, enc.clone())?
+                        true
+                    } catch {
+                        _ => false
+                    }
+                    move enc
+                }
+            }
+
+            let vhash = hash_bytes_hex8(encoded.view_of())
+            let out_rel = "$stem-$tw.$vhash.$fmt"
+            write_output_bytes(reg.out_dir, out_rel, encoded.view_of())?
+            reg.outputs.insert(out_rel.clone())
+
+            variants.push(ImageVariant {
+                width: tw,
+                height: th,
+                format: fmt.clone(),
+                mime: ext_to_mime(fmt),
+                url: "/$out_rel",
+                out_rel: move out_rel,
+            })
+        }
+    }
+
+    ProcessedImage {
+        orig_width: orig_w,
+        orig_height: orig_h,
+        orig_format: move orig_ext,
+        variants: move variants,
+        deps: [move abs],
+    }
+}
+
+priv fn build_srcset(variants: [ImageVariant], fmt: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let count = 0u64
+    for v in variants {
+        if v.format == fmt {
+            if count > 0u64 {
+                b.push_str(", ")
+            }
+            b.push_str(v.url)
+            b.push_byte(' ')
+            b.push_u64(v.width.to_u64())
+            b.push_byte('w')
+            count += 1u64
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn find_attr(attrs: [marrow.directives.Attr], name: str) -> Option<str> {
+    for a in attrs {
+        if a.name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn render_picture_html(proc: ProcessedImage, attrs: [marrow.directives.Attr]) -> str {
+    let sizes = find_attr(attrs, "sizes") ?? ""
+    let alt = find_attr(attrs, "alt") ?? ""
+    let loading = find_attr(attrs, "loading") ?? "lazy"
+    let decoding = find_attr(attrs, "decoding") ?? "async"
+    let fetchpriority = find_attr(attrs, "fetchpriority") ?? ""
+    let cls = find_attr(attrs, "class") ?? ""
+
+    // Collect distinct formats in order; last non-webp format (or original) is the <img> fallback
+    let fmts: Vec<str> = []
+    for v in proc.variants {
+        let seen = false
+        for f in fmts {
+            if f == v.format {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            fmts.push(v.format.clone())
+        }
+    }
+
+    let fallback_fmt = proc.orig_format.clone()
+    let has_orig = false
+    for f in fmts {
+        if f == fallback_fmt {
+            has_orig = true
+            break
+        }
+    }
+    if !has_orig && !fmts.is_empty() {
+        fallback_fmt = fmts[fmts.len() - 1u64].clone()
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("<picture>")
+
+    for f in fmts {
+        if f == fallback_fmt {
+            continue
+        }
+        let ss = build_srcset(proc.variants.view_of(), f)
+        if !ss.is_empty() {
+            out.push_str("<source type=\"")
+            out.push_str(ext_to_mime(f))
+            out.push_str("\" srcset=\"")
+            out.push_str(ss)
+            out.push_str("\"")
+            if !sizes.is_empty() {
+                out.push_str(" sizes=\"")
+                marrow.highlight.html_escape_into(sizes, mut out)
+                out.push_str("\"")
+            }
+            out.push_str(" />")
+        }
+    }
+
+    // Pick largest fallback variant as default `src`
+    let fallback_src: str = ""
+    for v in proc.variants {
+        if v.format == fallback_fmt {
+            fallback_src = v.url.clone()
+        }
+    }
+    let fallback_srcset = build_srcset(proc.variants.view_of(), fallback_fmt)
+
+    out.push_str("<img src=\"")
+    out.push_str(fallback_src)
+    out.push_str("\"")
+    if !fallback_srcset.is_empty() {
+        out.push_str(" srcset=\"")
+        out.push_str(fallback_srcset)
+        out.push_str("\"")
+    }
+    if !sizes.is_empty() {
+        out.push_str(" sizes=\"")
+        marrow.highlight.html_escape_into(sizes, mut out)
+        out.push_str("\"")
+    }
+    out.push_str(" alt=\"")
+    marrow.highlight.html_escape_into(alt, mut out)
+    out.push_str("\"")
+    if !cls.is_empty() {
+        out.push_str(" class=\"")
+        marrow.highlight.html_escape_into(cls, mut out)
+        out.push_str("\"")
+    }
+    if !fetchpriority.is_empty() {
+        out.push_str(" fetchpriority=\"")
+        marrow.highlight.html_escape_into(fetchpriority, mut out)
+        out.push_str("\"")
+    }
+    out.push_str(" loading=\"")
+    marrow.highlight.html_escape_into(loading, mut out)
+    out.push_str("\" decoding=\"")
+    marrow.highlight.html_escape_into(decoding, mut out)
+    out.push_str("\" width=\"")
+    out.push_u64(proc.orig_width.to_u64())
+    out.push_str("\" height=\"")
+    out.push_u64(proc.orig_height.to_u64())
+    out.push_str("\" /></picture>")
+
+    out.to_str() ?? ""
+}

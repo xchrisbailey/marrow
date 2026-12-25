@@ -1,0 +1,80 @@
+namespace marrow.feeds
+
+priv fn sample_page(slug: str, title: str, date: str, draft: bool, summary: str) -> marrow.router.PageEntry {
+    marrow.router.PageEntry {
+        source_path: "/site/content/musings/$slug.md",
+        rel_path: "musings/$slug.md",
+        out_rel: "musings/$slug/index.html",
+        url_path: "/musings/$slug/",
+        url: "https://srcery.computer/musings/$slug/",
+        section: "musings",
+        slug: slug.clone(),
+        kind: .Markdown,
+        is_html: true,
+        is_section_index: false,
+        title: title.clone(),
+        summary: summary.clone(),
+        date: date.clone(),
+        draft: draft,
+        layout: "",
+        tags: ["blood"],
+        params: marrow.value.empty_obj(),
+        body: "",
+        raw_frontmatter: "",
+        body_start_line: 1u64,
+    }
+}
+
+test "generate_rss and generate_atom exclude drafts and future posts and escape xml" {
+    let cfg = marrow.config.default_config()
+    cfg.site.title = "srcery.computer"
+    cfg.site.url = "https://srcery.computer/"
+    cfg.site.lang = "en"
+
+    let rss_cfg = marrow.config.FeedConfig {
+        path: "/musings/feed.xml",
+        format: .Rss,
+        title: "Musings — srcery.computer",
+        description: "Notes & ideas",
+        section: "musings",
+        exclude_drafts: true,
+        exclude_future: true,
+        limit: 10u64,
+    }
+    let atom_cfg = marrow.config.FeedConfig {
+        path: "/musings/atom.xml",
+        format: .Atom,
+        title: "Musings Atom",
+        description: "Notes & ideas",
+        section: "musings",
+        exclude_drafts: true,
+        exclude_future: true,
+        limit: 10u64,
+    }
+    cfg.feeds = [rss_cfg.clone(), atom_cfg.clone()]
+
+    let pages: Vec<marrow.router.PageEntry> = [
+        sample_page("old", "Old Post", "2026-10-01", false, "First"),
+        sample_page("new", "New <Post> & More", "2026-12-16", false, "Second & latest"),
+        sample_page("draft", "Draft Post", "2026-12-20", true, "Hidden"),
+        sample_page("future", "Future Post", "2027-01-01", false, "Not yet"),
+    ]
+
+    let rss = generate_feed(cfg, rss_cfg, pages.view_of(), "2026-12-24")
+    assert rss.contains("<rss version=\"2.0\"")
+    assert rss.contains("<title>New &lt;Post&gt; &amp; More</title>")
+    assert rss.contains("<pubDate>Wed, 16 Dec 2026 00:00:00 GMT</pubDate>")
+    assert rss.contains("Old Post")
+    assert !rss.contains("Draft Post")
+    assert !rss.contains("Future Post")
+
+    let atom = generate_feed(cfg, atom_cfg, pages.view_of(), "2026-12-24")
+    assert atom.contains("<feed xmlns=\"http://www.w3.org/2005/Atom\">")
+    assert atom.contains("<updated>2026-12-16T00:00:00Z</updated>")
+    assert atom.contains("<title>New &lt;Post&gt; &amp; More</title>")
+    assert !atom.contains("Draft Post")
+
+    let link = feed_link_html(cfg, "/musings/feed.xml")
+    assert link.contains("application/rss+xml")
+    assert link.contains("Musings — srcery.computer")
+}

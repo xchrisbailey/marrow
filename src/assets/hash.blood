@@ -1,0 +1,193 @@
+namespace marrow.assets
+
+pub struct AssetError {
+    pub asset: str
+    pub message: str
+}
+
+pub fn AssetError.format(e: AssetError) -> str {
+    "asset error for '${e.asset}': ${e.message}"
+}
+
+pub struct EmittedAsset {
+    pub src_rel: str
+    pub out_rel: str
+    pub url: str
+    pub hash8: str
+    pub deps: Vec<str>
+}
+
+pub struct AssetRegistry {
+    pub root: str
+    pub out_dir: str
+    pub cache_dir: str
+    pub minify: bool
+    pub js_bundler: marrow.config.JsBundler
+    pub default_widths: Vec<u32>
+    pub default_formats: Vec<str>
+    pub jpeg_quality: u32
+    pub emitted: Map<str, EmittedAsset>
+    pub outputs: Set<str>
+    pub cache_hits: u64
+    pub cache_misses: u64
+}
+
+pub fn new_registry(root: str, cfg: marrow.config.Config) -> AssetRegistry {
+    let out_dir = std.path.join(root, cfg.out_dir)
+    let cache_dir = std.path.join(root, ".marrow/cache")
+    AssetRegistry {
+        root: root.clone(),
+        out_dir: move out_dir,
+        cache_dir: move cache_dir,
+        minify: cfg.minify,
+        js_bundler: cfg.js_bundler,
+        default_widths: cfg.image_widths.clone(),
+        default_formats: cfg.image_formats.clone(),
+        jpeg_quality: cfg.jpeg_quality,
+        emitted: Map.new(),
+        outputs: Set.new(),
+        cache_hits: 0u64,
+        cache_misses: 0u64,
+    }
+}
+
+pub fn hash_bytes_hex8(bytes: [u8]) -> str {
+    let h = std.hash.xxh64(bytes, 0u64)
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    let shift = 28u64
+    for _ in 0u64..8u64 {
+        let nib = (h >> shift) & 0xfu64
+        b.push_byte(digits.byte(nib))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+    b.to_str() ?? "00000000"
+}
+
+pub fn hash_str_hex8(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    hash_bytes_hex8(b.view_of())
+}
+
+pub fn basename_of(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' {
+            let v: view str = path[(i + 1u64)..n]
+            return v.to_owned()
+        }
+    }
+    path.clone()
+}
+
+pub fn dirname_of(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' {
+            let v: view str = path[0..i]
+            return v.to_owned()
+        }
+    }
+    ""
+}
+
+pub fn split_ext(name: str) -> (str, str) {
+    let n = name.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == '.' {
+            let stem: view str = name[0..i]
+            let ext: view str = name[(i + 1u64)..n]
+            return (stem.to_owned(), ext.to_owned())
+        }
+    }
+    (name.clone(), "")
+}
+
+pub fn hashed_filename(src_rel: str, hash8: str) -> str {
+    let base = basename_of(src_rel)
+    let (stem, ext) = split_ext(base)
+    if ext.is_empty() {
+        "$stem.$hash8"
+    } else {
+        "$stem.$hash8.$ext"
+    }
+}
+
+pub fn resolve_rel_path(base_dir: str, rel: str) -> str {
+    let combined = if base_dir.is_empty() {
+        rel.clone()
+    } else {
+        "$base_dir/$rel"
+    }
+    let parts = combined.split("/")
+    let stack: Vec<str> = []
+    for p in parts {
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if p == ".." {
+            if !stack.is_empty() {
+                stack.truncate(stack.len() - 1u64)
+            }
+        } else {
+            stack.push(p.clone())
+        }
+    }
+    std.text.join(stack, "/")
+}
+
+pub fn write_output_bytes(out_dir: str, out_rel: str, bytes: [u8]) needs { std.sys.Fs } fails { AssetError } {
+    let full = std.path.join(out_dir, out_rel)
+    let parent = dirname_of(full)
+    if !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => fail AssetError { asset: out_rel.clone(), message: "failed to create output directory '$parent'" }
+        }
+    }
+    let owned: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        owned.push(bytes[i])
+    }
+    try {
+        std.sys.Fs.write(full, owned)?
+    } catch {
+        std.sys.IoError { .. } => fail AssetError { asset: out_rel.clone(), message: "failed to write output file '$full'" }
+    }
+}
+
+pub fn emit_static_asset(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { std.sys.Fs } fails { AssetError } {
+    let key = "static:$src_rel"
+    if reg.emitted.lookup(key) is .Some(existing) {
+        return existing
+    }
+    let abs = std.path.join(std.path.join(reg.root, "assets"), src_rel)
+    let bytes = try {
+        std.sys.Fs.read(abs)?
+    } catch {
+        std.sys.IoError { .. } => fail AssetError { asset: src_rel.clone(), message: "asset not found at '$abs'" }
+    }
+    let hash8 = hash_bytes_hex8(bytes.view_of())
+    let out_rel = hashed_filename(src_rel, hash8)
+    write_output_bytes(reg.out_dir, out_rel, bytes.view_of())?
+    reg.outputs.insert(out_rel.clone())
+
+    let asset = EmittedAsset {
+        src_rel: src_rel.clone(),
+        out_rel: out_rel.clone(),
+        url: "/$out_rel",
+        hash8: move hash8,
+        deps: [move abs],
+    }
+    reg.emitted.insert(move key, asset.clone())
+    asset
+}
