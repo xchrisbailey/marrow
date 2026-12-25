@@ -19,7 +19,23 @@ pub enum Cli {
         strict: bool,
         @cli.Command(long: "compress", help: "Emit .gz and .zst pre-compressed sibling files")
         compress: bool,
+        @cli.Command(long: "stats", help: "Print per-stage timings and output size summary")
+        stats: bool,
+        @cli.Command(short: "w", long: "watch", help: "Watch for changes and rebuild incrementally without HTTP server")
+        watch: bool,
         @cli.Command(long: "json", help: "Emit build report as JSON")
+        json: bool,
+    },
+    /// Inspect resolved site routes, layouts, dates, and draft status without building.
+    @cli.Command(alias: "list")
+    Routes {
+        @cli.Command(short: "r", long: "root", help: "Project root directory (auto-discovers marrow.toml if omitted)", default: "")
+        root: str,
+        @cli.Command(long: "drafts", help: "Include draft pages")
+        drafts: bool,
+        @cli.Command(long: "section", help: "Filter routes by section name", default: "")
+        section: str,
+        @cli.Command(long: "json", help: "Emit routes as JSON")
         json: bool,
     },
     /// Build and validate internal links, images, and heading fragments.
@@ -169,7 +185,85 @@ priv fn build_report_to_json(report: marrow.builder.BuildReport) -> str {
         warns.push(marrow.value.from_str(w.clone()))
     }
     obj.set("warnings", marrow.value.from_list(move warns))
+    let st = marrow.value.empty_obj()
+    st.set("config_ms", marrow.value.from_int(report.stages.config_ms.to_i64()))
+    st.set("discover_ms", marrow.value.from_int(report.stages.discover_ms.to_i64()))
+    st.set("markdown_ms", marrow.value.from_int(report.stages.markdown_ms.to_i64()))
+    st.set("collections_ms", marrow.value.from_int(report.stages.collections_ms.to_i64()))
+    st.set("render_write_ms", marrow.value.from_int(report.stages.render_write_ms.to_i64()))
+    st.set("feeds_ms", marrow.value.from_int(report.stages.feeds_ms.to_i64()))
+    st.set("manifest_ms", marrow.value.from_int(report.stages.manifest_ms.to_i64()))
+    obj.set("stages", move st)
+    if report.total_output_bytes > 0u64 || !report.largest_outputs.is_empty() {
+        obj.set("total_output_bytes", marrow.value.from_int(report.total_output_bytes.to_i64()))
+        let largest: Vec<marrow.value.Value> = Vec.with_capacity(report.largest_outputs.len())
+        for le in report.largest_outputs {
+            let lo = marrow.value.empty_obj()
+            lo.set("path", marrow.value.from_str(le.rel_path.clone()))
+            lo.set("bytes", marrow.value.from_int(le.bytes.to_i64()))
+            largest.push(move lo)
+        }
+        obj.set("largest_outputs", marrow.value.from_list(move largest))
+    }
     marrow.value.to_json(obj)
+}
+
+priv fn routes_report_to_json(rep: marrow.builder.RoutesReport) -> str {
+    let items: Vec<marrow.value.Value> = Vec.with_capacity(rep.routes.len())
+    for r in rep.routes {
+        let o = marrow.value.empty_obj()
+        o.set("url_path", marrow.value.from_str(r.url_path.clone()))
+        o.set("out_rel", marrow.value.from_str(r.out_rel.clone()))
+        o.set("rel_path", marrow.value.from_str(r.rel_path.clone()))
+        o.set("section", marrow.value.from_str(r.section.clone()))
+        o.set("title", marrow.value.from_str(r.title.clone()))
+        o.set("date", marrow.value.from_str(r.date.clone()))
+        o.set("draft", marrow.value.from_bool(r.draft))
+        let lvals: Vec<marrow.value.Value> = Vec.with_capacity(r.layout_chain.len())
+        for l in r.layout_chain {
+            lvals.push(marrow.value.from_str(l.clone()))
+        }
+        o.set("layouts", marrow.value.from_list(move lvals))
+        let tvals: Vec<marrow.value.Value> = Vec.with_capacity(r.tags.len())
+        for t in r.tags {
+            tvals.push(marrow.value.from_str(t.clone()))
+        }
+        o.set("tags", marrow.value.from_list(move tvals))
+        items.push(move o)
+    }
+    let root = marrow.value.empty_obj()
+    root.set("count", marrow.value.from_int(rep.routes.len().to_i64()))
+    root.set("routes", marrow.value.from_list(move items))
+    marrow.value.to_json(root)
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(width)
+    b.push_str(s)
+    let rem = width - s.len()
+    for _ in 0u64..rem {
+        b.push_byte(' ')
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn print_build_stats(report: marrow.builder.BuildReport, color_out: bool) needs { std.sys.Stdio } {
+    let hdr = marrow.util.style_bold("stages:", color_out)
+    println_out("  $hdr config=${report.stages.config_ms}ms discover=${report.stages.discover_ms}ms markdown=${report.stages.markdown_ms}ms collections=${report.stages.collections_ms}ms render+write=${report.stages.render_write_ms}ms feeds=${report.stages.feeds_ms}ms manifest=${report.stages.manifest_ms}ms")
+    let out_hdr = marrow.util.style_bold("output:", color_out)
+    let total_s = marrow.util.format_bytes(report.total_output_bytes)
+    println_out("  $out_hdr ${report.manifest.outputs.len()} files, $total_s total")
+    if !report.largest_outputs.is_empty() {
+        let top_hdr = marrow.util.style_bold("largest:", color_out)
+        println_out("  $top_hdr")
+        for le in report.largest_outputs {
+            let sz_s = marrow.util.format_bytes(le.bytes)
+            println_out("    ${pad_right(sz_s, 10u64)} ${le.rel_path}")
+        }
+    }
 }
 
 priv fn check_report_to_json(report: marrow.checker.CheckReport) -> str {
@@ -212,7 +306,7 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std
     let color_out = marrow.util.use_color(1)
     let color_err = marrow.util.use_color(2)
     match cmd {
-        .Build { root, out, minify, drafts, clean, strict, compress, json } => {
+        .Build { root, out, minify, drafts, clean, strict, compress, stats, watch, json } => {
             let eff_root = marrow.util.find_project_root(root)
             let opts = marrow.builder.BuildOptions {
                 root: eff_root,
@@ -223,6 +317,18 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std
                 clean: clean,
                 dev_mode: false,
                 strict: strict,
+                collect_stats: stats,
+            }
+            if watch {
+                return try {
+                    marrow.server.watch_build(opts)?
+                } catch {
+                    e => {
+                        let prefix = marrow.util.style_red("error:", color_err)
+                        std.sys.Stdio.eprintln("$prefix ${e.format()}")
+                        1u8
+                    }
+                }
             }
             let report = try {
                 marrow.builder.build_site(opts)?
@@ -247,7 +353,57 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std
                 let label = marrow.util.style_green("marrow built", color_out)
                 let time_s = marrow.util.style_dim("${report.elapsed_ms}ms", color_out)
                 println_out("$label ${report.pages_rendered} pages, ${report.feeds_written} feeds, ${report.assets_emitted} assets in $time_s")
+                if stats {
+                    print_build_stats(report, color_out)
+                }
             }
+            0u8
+        }
+        .Routes { root, drafts, section, json } => {
+            let eff_root = marrow.util.find_project_root(root)
+            let rep = try {
+                marrow.builder.inspect_routes(eff_root, drafts, section)?
+            } catch {
+                e => {
+                    if json {
+                        let eo = marrow.value.empty_obj()
+                        eo.set("ok", marrow.value.from_bool(false))
+                        eo.set("error", marrow.value.from_str(e.format()))
+                        println_out(marrow.value.to_json(eo))
+                    } else {
+                        let prefix = marrow.util.style_red("error:", color_err)
+                        std.sys.Stdio.eprintln("$prefix ${e.format()}")
+                    }
+                    return 1u8
+                }
+            }
+            if json {
+                println_out(routes_report_to_json(rep))
+                return 0u8
+            }
+            print_warnings(rep.warnings.view_of(), color_err)
+            let url_w = 12u64
+            let lay_w = 8u64
+            for r in rep.routes {
+                if r.url_path.len() > url_w { url_w = r.url_path.len() }
+                let ls = std.text.join(r.layout_chain, " -> ")
+                if ls.len() > lay_w { lay_w = ls.len() }
+            }
+            if url_w > 48u64 { url_w = 48u64 }
+            if lay_w > 32u64 { lay_w = 32u64 }
+            let h_url = pad_right("URL", url_w)
+            let h_lay = pad_right("LAYOUT", lay_w)
+            let h_date = pad_right("DATE", 10u64)
+            let h_state = pad_right("STATE", 5u64)
+            let hdr = "$h_url  $h_lay  $h_date  $h_state  SOURCE"
+            println_out(marrow.util.style_bold(hdr, color_out))
+            for r in rep.routes {
+                let ls = if r.layout_chain.is_empty() { "-" } else { std.text.join(r.layout_chain, " -> ") }
+                let ds = if r.date.is_empty() { "-" } else { marrow.util.format_iso_date(r.date) }
+                let state = if r.draft { "draft" } else { "pub" }
+                println_out("${pad_right(r.url_path, url_w)}  ${pad_right(ls, lay_w)}  ${pad_right(ds, 10u64)}  ${pad_right(state, 5u64)}  ${r.rel_path}")
+            }
+            println_out(marrow.util.style_dim("${rep.routes.len()} route(s)", color_out))
             0u8
         }
         .Check { root, out, drafts, strict, external, json } => {
