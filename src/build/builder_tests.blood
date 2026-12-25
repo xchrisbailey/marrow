@@ -1435,3 +1435,128 @@ test "qol phase 4: dev live_reload=false omits script and check_site_opts suppor
         assert chk.broken.is_empty()
     }
 }
+
+priv fn manifest_has_output(m: marrow.graph.BuildManifest, rel: str) -> bool {
+    for o in m.outputs {
+        if o == rel {
+            return true
+        }
+    }
+    false
+}
+
+priv fn manifest_has_page_out(m: marrow.graph.BuildManifest, rel: str) -> bool {
+    for p in m.pages {
+        if p.out_rel == rel {
+            return true
+        }
+    }
+    false
+}
+
+test "incremental rebuild prunes deleted pages, empty dirs, compressed siblings, and bundle assets from out_dir and manifest" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // Scenario A: issue #8 repro (dev_mode)
+        std.sys.Fs.make_dir_all("/del/content/posts")?
+        std.sys.Fs.make_dir_all("/del/layouts")?
+        std.sys.Fs.make_dir_all("/del/assets/styles")?
+        std.sys.Fs.make_dir_all("/del/static")?
+        std.sys.write_text("/del/marrow.toml", "[site]\ntitle = \"DelSite\"\nurl = \"https://del.test/\"\n")?
+        std.sys.write_text("/del/layouts/html.hbs", "<!doctype html><html><head><title>{{ $$page.title }}</title><marrow:style src=\"styles/app.css\" /></head><body>{{{ $$page.content }}}</body></html>")?
+        std.sys.write_text("/del/assets/styles/app.css", "body { color: #111; }\n")?
+        std.sys.write_text("/del/static/_headers", "/*\n  X-Test: 1\n")?
+        std.sys.write_text("/del/content/index.hbs", "---\ntitle: Home\n---\n<ul>{{#each $$pages as p}}<li>{{ p.title }}</li>{{/each}}</ul>")?
+        std.sys.write_text("/del/content/design-system.hbs", "---\ntitle: Design System\n---\n<h1>Design System</h1>")?
+        std.sys.write_text("/del/content/posts/hello.md", "---\ntitle: Hello\ndate: 2026-12-25\n---\nHello world.")?
+
+        let opts_a = BuildOptions {
+            root: "/del",
+            dev_mode: true,
+            today_override: "2026-12-25",
+        }
+        let r1 = build_site(opts_a)?
+        assert std.sys.Fs.exists("/del/public/design-system/index.html")?
+        assert manifest_has_output(r1.manifest, "design-system/index.html")
+        assert r1.css_urls.len() == 1u64
+        let css_url = r1.css_urls[0].clone()
+        let css_rel = if css_url.starts_with("/") {
+            let v: view str = css_url[1..css_url.len()]
+            v.to_owned()
+        } else {
+            css_url.clone()
+        }
+
+        std.sys.Fs.remove("/del/content/design-system.hbs")?
+        let ch_a: Vec<str> = ["/del/content/design-system.hbs"]
+        let r2 = build_incremental(opts_a, r1.manifest, ch_a.view_of())?
+        assert r2.stale_removed == 1u64
+        assert r2.pages_skipped >= 1u64
+        assert !std.sys.Fs.exists("/del/public/design-system/index.html")?
+        assert !std.sys.Fs.exists("/del/public/design-system")?
+        assert !manifest_has_output(r2.manifest, "design-system/index.html")
+        assert !manifest_has_page_out(r2.manifest, "design-system/index.html")
+        assert std.sys.Fs.exists("/del/public/posts/hello/index.html")?
+        assert manifest_has_output(r2.manifest, "posts/hello/index.html")
+        assert std.sys.Fs.exists("/del/public/_headers")?
+        assert manifest_has_output(r2.manifest, "_headers")
+        assert std.sys.Fs.exists(std.path.join("/del/public", css_rel))?
+        assert manifest_has_output(r2.manifest, css_rel)
+
+        // Scenario B: compression + leaf bundle + permalink change
+        std.sys.Fs.make_dir_all("/delb/content/posts/deep-dive")?
+        std.sys.Fs.make_dir_all("/delb/layouts")?
+        std.sys.write_text("/delb/marrow.toml", "[site]\ntitle = \"DelB\"\nurl = \"https://delb.test/\"\n\n[build]\ncompress = true\n")?
+        std.sys.write_text("/delb/layouts/html.hbs", "<!doctype html><html><head><title>{{ $$page.title }}</title></head><body>{{{ $$page.content }}}</body></html>")?
+        let pad = "Padding content to make sure the rendered HTML output comfortably exceeds the 256-byte pre-compression threshold so gzip and zstd siblings are emitted for every page in this test scenario. Extra words here for safety and clarity in Marrow incremental pruning tests."
+        std.sys.write_text("/delb/content/posts/deep-dive/index.md", "---\ntitle: Deep Dive\ndate: 2026-12-25\n---\n\nDownload [notes](./notes.txt).\n\n$pad\n")?
+        std.sys.write_text("/delb/content/posts/deep-dive/notes.txt", "Bundle attachment notes.\n")?
+        std.sys.write_text("/delb/content/moved.hbs", "---\ntitle: Moved\npermalink: \"/old-url/\"\n---\n<p>$pad</p>")?
+        std.sys.write_text("/delb/content/keep.hbs", "---\ntitle: Keep\n---\n<p>Keep me.</p>")?
+
+        let opts_b = BuildOptions {
+            root: "/delb",
+            today_override: "2026-12-25",
+        }
+        let b1 = build_site(opts_b)?
+        assert std.sys.Fs.exists("/delb/public/posts/deep-dive/index.html")?
+        assert std.sys.Fs.exists("/delb/public/posts/deep-dive/index.html.gz")?
+        assert std.sys.Fs.exists("/delb/public/posts/deep-dive/index.html.zst")?
+        assert std.sys.Fs.exists("/delb/public/posts/deep-dive/notes.txt")?
+        assert std.sys.Fs.exists("/delb/public/old-url/index.html")?
+        assert std.sys.Fs.exists("/delb/public/old-url/index.html.gz")?
+        assert std.sys.Fs.exists("/delb/public/old-url/index.html.zst")?
+
+        std.sys.Fs.remove("/delb/content/posts/deep-dive/index.md")?
+        std.sys.Fs.remove("/delb/content/posts/deep-dive/notes.txt")?
+        std.sys.write_text("/delb/content/moved.hbs", "---\ntitle: Moved\npermalink: \"/new-url/\"\n---\n<p>$pad</p>")?
+        let ch_b: Vec<str> = [
+            "/delb/content/posts/deep-dive/index.md",
+            "/delb/content/posts/deep-dive/notes.txt",
+            "/delb/content/moved.hbs",
+        ]
+        let b2 = build_incremental(opts_b, b1.manifest, ch_b.view_of())?
+
+        assert !std.sys.Fs.exists("/delb/public/posts/deep-dive/index.html")?
+        assert !std.sys.Fs.exists("/delb/public/posts/deep-dive/index.html.gz")?
+        assert !std.sys.Fs.exists("/delb/public/posts/deep-dive/index.html.zst")?
+        assert !std.sys.Fs.exists("/delb/public/posts/deep-dive/notes.txt")?
+        assert !std.sys.Fs.exists("/delb/public/posts/deep-dive")?
+        assert !manifest_has_output(b2.manifest, "posts/deep-dive/index.html")
+        assert !manifest_has_output(b2.manifest, "posts/deep-dive/index.html.gz")
+        assert !manifest_has_output(b2.manifest, "posts/deep-dive/index.html.zst")
+        assert !manifest_has_output(b2.manifest, "posts/deep-dive/notes.txt")
+
+        assert !std.sys.Fs.exists("/delb/public/old-url/index.html")?
+        assert !std.sys.Fs.exists("/delb/public/old-url/index.html.gz")?
+        assert !std.sys.Fs.exists("/delb/public/old-url/index.html.zst")?
+        assert !std.sys.Fs.exists("/delb/public/old-url")?
+        assert !manifest_has_output(b2.manifest, "old-url/index.html")
+        assert !manifest_has_output(b2.manifest, "old-url/index.html.gz")
+        assert !manifest_has_output(b2.manifest, "old-url/index.html.zst")
+
+        assert std.sys.Fs.exists("/delb/public/new-url/index.html")?
+        assert manifest_has_output(b2.manifest, "new-url/index.html")
+        assert std.sys.Fs.exists("/delb/public/keep/index.html")?
+        assert manifest_has_output(b2.manifest, "keep/index.html")
+    }
+}

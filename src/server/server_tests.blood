@@ -246,3 +246,91 @@ test "qol phase 4: DevHandler base_path redirects root and strips prefix" {
         assert r2.contains("<h1>Guide</h1>")
     }
 }
+
+test "deleting a page during incremental dev rebuild causes DevHandler to return 404" {
+    let (snap_before, snap_after) = provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/devdel/content")?
+        std.sys.Fs.make_dir_all("/devdel/layouts")?
+        std.sys.write_text("/devdel/marrow.toml", "[site]\ntitle = \"DevDel\"\nurl = \"https://devdel.test/\"\n")?
+        std.sys.write_text("/devdel/layouts/html.hbs", "<!doctype html><html><head><title>{{ $$page.title }}</title></head><body>{{{ $$page.content }}}</body></html>")?
+        std.sys.write_text("/devdel/content/index.hbs", "---\ntitle: Home\n---\n<h1>Home</h1>")?
+        std.sys.write_text("/devdel/content/design-system.hbs", "---\ntitle: Design System\n---\n<h1>Design System</h1>")?
+
+        let opts = marrow.builder.BuildOptions {
+            root: "/devdel",
+            dev_mode: true,
+            today_override: "2026-12-25",
+        }
+        let r1 = marrow.builder.build_site(opts)?
+        let before = load_output_snapshot("/devdel/public")
+
+        std.sys.Fs.remove("/devdel/content/design-system.hbs")?
+        let ch: Vec<str> = ["/devdel/content/design-system.hbs"]
+        let _ = marrow.builder.build_incremental(opts, r1.manifest, ch.view_of())?
+        let after = load_output_snapshot("/devdel/public")
+
+        (move before, move after)
+    }
+
+    assert resolve_request_key("/design-system/", snap_before) == .Some("design-system/index.html")
+    assert resolve_request_key("/design-system/", snap_after) is .None
+
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let (listener, bound_port) = bind_with_fallback(http.LOOPBACK, 0u16, 0u16)?
+        let nb_ok = try {
+            std.sys.Net.set_nonblocking(listener, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let raw_fd = std.os.into_raw(move listener)
+        defer {
+            let fd = std.os.from_raw(raw_fd)
+            std.sys.Net.close_quiet(move fd)
+        }
+        assert nb_ok
+
+        let reactor = http.Reactor.open(http.Config {}, raw_fd, 32u64)?
+        let transport = http.SocketTransport { listener: raw_fd }
+        defer { reactor.close_sockets(transport) }
+        let handler = DevHandler.new_with_base(move snap_before, false, "")
+
+        // Before deletion: GET /design-system/ -> 200 OK
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound_port), .None)?
+        defer { std.sys.Net.close_quiet(move c1) }
+        std.sys.Net.set_nonblocking(c1, true)?
+        let req1 = std.bytes.of_str("GET /design-system/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        std.sys.Net.send(c1, req1.view_of())?
+        let resp1 = std.bytes.Bytes.new()
+        recv_available(c1, mut resp1, mut reactor, transport, mut handler)
+        let r1 = resp1.to_str() ?? ""
+        assert r1.contains("200 OK")
+        assert r1.contains("Design System")
+
+        // Swap snapshot after incremental rebuild (mirroring serve())
+        handler.files = move snap_after
+
+        // After deletion: GET /design-system/ -> 404 Not Found
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound_port), .None)?
+        defer { std.sys.Net.close_quiet(move c2) }
+        std.sys.Net.set_nonblocking(c2, true)?
+        let req2 = std.bytes.of_str("GET /design-system/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        std.sys.Net.send(c2, req2.view_of())?
+        let resp2 = std.bytes.Bytes.new()
+        recv_available(c2, mut resp2, mut reactor, transport, mut handler)
+        let r2 = resp2.to_str() ?? ""
+        assert r2.contains("404 Not Found")
+
+        // Home page still returns 200 OK
+        let c3 = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound_port), .None)?
+        defer { std.sys.Net.close_quiet(move c3) }
+        std.sys.Net.set_nonblocking(c3, true)?
+        let req3 = std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        std.sys.Net.send(c3, req3.view_of())?
+        let resp3 = std.bytes.Bytes.new()
+        recv_available(c3, mut resp3, mut reactor, transport, mut handler)
+        let r3 = resp3.to_str() ?? ""
+        assert r3.contains("200 OK")
+        assert r3.contains("<h1>Home</h1>")
+    }
+}

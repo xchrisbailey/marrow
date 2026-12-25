@@ -373,14 +373,18 @@ pub fn plan_incremental(
         }
     }
 
-    // Index previous records by normalized relative source path
+    // Index previous records by normalized relative source path and URL path
     let prev_by_rel: Map<str, PageRecord> = Map.new()
+    let prev_by_url: Set<str> = Set.new()
     for rec in prev.pages {
         prev_by_rel.insert(strip_root_prefix(root, rec.source_path), rec.clone())
+        prev_by_url.insert(rec.url_path.clone())
     }
     let cur_by_rel: Map<str, marrow.router.PageEntry> = Map.new()
+    let cur_by_url: Set<str> = Set.new()
     for p in current_pages {
         cur_by_rel.insert(strip_root_prefix(root, p.source_path), p.clone())
+        cur_by_url.insert(p.url_path.clone())
     }
 
     let collections_dirty = false
@@ -390,7 +394,7 @@ pub fn plan_incremental(
     // Check for added or removed pages
     for p in current_pages {
         let pr = strip_root_prefix(root, p.source_path)
-        if !prev_by_rel.contains(pr) {
+        if !prev_by_rel.contains(pr) || !prev_by_url.contains(p.url_path) {
             dirty_urls.insert(p.url_path.clone())
             collections_dirty = true
             rebuild_feeds = true
@@ -399,7 +403,7 @@ pub fn plan_incremental(
     }
     for rec in prev.pages {
         let rr = strip_root_prefix(root, rec.source_path)
-        if !cur_by_rel.contains(rr) {
+        if !cur_by_rel.contains(rr) || !cur_by_url.contains(rec.url_path) {
             collections_dirty = true
             rebuild_feeds = true
             all_css = false
