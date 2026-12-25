@@ -88,7 +88,7 @@ test "bundle_js native fallback inlines relative js imports and rejects ts" {
 }
 
 test "process_image resizes png to webp and png, verifies decoded dimensions, and hits disk cache" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/site/assets/img")?
         let png_bytes = make_test_png(80u32, 40u32)?
         assert png_bytes.len() > 0u64
@@ -158,5 +158,35 @@ test "process_image resizes png to webp and png, verifies decoded dimensions, an
         assert proc3.variants.len() == 4u64
         assert reg3.cache_hits == 4u64
         assert reg3.cache_misses == 0u64
+    }
+}
+
+test "lossy webp encoder falls back seamlessly to native pkg/image when cwebp unavailable" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/site/assets/img")?
+        let png_bytes = make_test_png(40u32, 20u32)?
+        std.sys.Fs.write("/site/assets/img/card.png", png_bytes)?
+
+        let cfg = marrow.config.default_config()
+        cfg.image_widths = [40u32]
+        cfg.image_formats = ["webp", "avif", "original"]
+        cfg.image_encoder = .Auto
+        cfg.webp_quality = 75u32
+        let reg = new_registry("/site", cfg)
+
+        let proc = process_image(mut reg, "img/card.png", [], [])?
+        // WebP fell back to native pkg/image, PNG succeeded, AVIF cleanly skipped when avifenc unavailable
+        assert proc.variants.len() == 2u64
+        let has_webp = false
+        for v in proc.variants {
+            if v.format == "webp" {
+                let b = std.sys.Fs.read(std.path.join("/site/public", v.out_rel))?
+                let decoded = image.decode(b.view_of(), image.Caps.default())?
+                assert decoded.w == 40u32
+                assert decoded.h == 20u32
+                has_webp = true
+            }
+        }
+        assert has_webp
     }
 }

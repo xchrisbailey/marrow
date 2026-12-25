@@ -56,6 +56,7 @@ pub fn mime_for_path(path: str) -> str {
     else if lc == "png" { "image/png" }
     else if lc == "jpg" || lc == "jpeg" { "image/jpeg" }
     else if lc == "webp" { "image/webp" }
+    else if lc == "avif" { "image/avif" }
     else if lc == "gif" { "image/gif" }
     else if lc == "ico" { "image/x-icon" }
     else if lc == "woff2" { "font/woff2" }

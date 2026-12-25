@@ -14,6 +14,13 @@ pub enum JsBundler {
     Native
 }
 
+@derive(Copy, Eq)
+pub enum ImageEncoder {
+    Auto
+    Native
+    Cwebp
+}
+
 pub struct SiteConfig {
     pub title: str = ""
     pub url: str = ""
@@ -37,6 +44,7 @@ pub struct FeedConfig {
 pub struct Config {
     pub site: SiteConfig = SiteConfig {}
     pub out_dir: str = "public"
+    pub base_path: str = ""
     pub minify: bool = false
     pub drafts: bool = false
     pub heading_ids: bool = true
@@ -46,6 +54,9 @@ pub struct Config {
     pub image_widths: Vec<u32> = [400u32, 800u32, 1200u32]
     pub image_formats: Vec<str> = ["webp", "original"]
     pub jpeg_quality: u32 = 82u32
+    pub webp_quality: u32 = 80u32
+    pub avif_quality: u32 = 65u32
+    pub image_encoder: ImageEncoder = .Native
     pub js_bundler: JsBundler = .Auto
     pub feeds: Vec<FeedConfig> = []
     pub paginate_by: u64 = 0u64
@@ -53,6 +64,12 @@ pub struct Config {
     pub taxonomies_tags: bool = false
     pub taxonomy_paginate_by: u64 = 0u64
     pub emit_redirects_file: bool = false
+    pub sitemap_enabled: bool = false
+    pub sitemap_path: str = "/sitemap.xml"
+    pub robots_enabled: bool = false
+    pub robots_allow: Vec<str> = ["/"]
+    pub robots_disallow: Vec<str> = []
+    pub robots_sitemap: bool = true
 }
 
 pub enum ConfigError {
@@ -84,10 +101,42 @@ pub fn normalize_site_url(url: str) -> str {
     }
 }
 
+pub fn normalize_base_path(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || t == "/" {
+        return ""
+    }
+    let with_lead = if t.starts_with("/") { t.clone() } else { "/$t" }
+    let end = with_lead.len()
+    while end > 1u64 && with_lead.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end <= 1u64 {
+        return ""
+    }
+    let v: view str = with_lead[0..end]
+    v.to_owned()
+}
+
+pub fn prefix_base_path(base_path: str, path: str) -> str {
+    if base_path.is_empty() {
+        return path.clone()
+    }
+    if path == base_path || path.starts_with("$base_path/") {
+        return path.clone()
+    }
+    if path.starts_with("/") {
+        "$base_path$path"
+    } else {
+        "$base_path/$path"
+    }
+}
+
 pub fn Config.site_value(cfg: Config) -> marrow.value.Value {
     let entries: Vec<marrow.value.Entry> = []
     marrow.value.entries_set(mut entries, "title", marrow.value.from_str(cfg.site.title.clone()))
     marrow.value.entries_set(mut entries, "url", marrow.value.from_str(normalize_site_url(cfg.site.url)))
+    marrow.value.entries_set(mut entries, "base_path", marrow.value.from_str(cfg.base_path.clone()))
     marrow.value.entries_set(mut entries, "lang", marrow.value.from_str(cfg.site.lang.clone()))
     marrow.value.entries_set(mut entries, "description", marrow.value.from_str(cfg.site.description.clone()))
     for e in cfg.site.extra {
@@ -132,6 +181,11 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
                 cfg.out_dir = move s
             }
         }
+        if build_val.get("base_path") is .Some(v) {
+            if v.as_str() is .Some(s) {
+                cfg.base_path = normalize_base_path(s)
+            }
+        }
         if build_val.get("minify") is .Some(v) {
             if v.as_bool() is .Some(b) {
                 cfg.minify = b
@@ -141,6 +195,12 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
             if v.as_bool() is .Some(b) {
                 cfg.drafts = b
             }
+        }
+    }
+
+    if root.get("base_path") is .Some(bp_val) {
+        if bp_val.as_str() is .Some(s) {
+            cfg.base_path = normalize_base_path(s)
         }
     }
 
@@ -213,6 +273,48 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
                 }
                 .None => fail .InvalidValue { field: "images.jpeg_quality", message: "expected integer" }
             }
+        }
+        let explicit_webp_q = false
+        if img_val.get("webp_quality") is .Some(wq_val) {
+            match wq_val.as_int() {
+                .Some(n) => {
+                    if n < 1 || n > 100 {
+                        fail .InvalidValue { field: "images.webp_quality", message: "quality must be 1..100" }
+                    }
+                    cfg.webp_quality = n.to_u32()
+                    explicit_webp_q = true
+                }
+                .None => fail .InvalidValue { field: "images.webp_quality", message: "expected integer" }
+            }
+        }
+        if img_val.get("avif_quality") is .Some(aq_val) {
+            match aq_val.as_int() {
+                .Some(n) => {
+                    if n < 1 || n > 100 {
+                        fail .InvalidValue { field: "images.avif_quality", message: "quality must be 1..100" }
+                    }
+                    cfg.avif_quality = n.to_u32()
+                }
+                .None => fail .InvalidValue { field: "images.avif_quality", message: "expected integer" }
+            }
+        }
+        if img_val.get("encoder") is .Some(enc_val) {
+            match enc_val.as_str() {
+                .Some(s) => {
+                    if s == "auto" {
+                        cfg.image_encoder = .Auto
+                    } else if s == "native" {
+                        cfg.image_encoder = .Native
+                    } else if s == "cwebp" {
+                        cfg.image_encoder = .Cwebp
+                    } else {
+                        fail .InvalidValue { field: "images.encoder", message: "unknown encoder '$s' (expected auto, native, or cwebp)" }
+                    }
+                }
+                .None => fail .InvalidValue { field: "images.encoder", message: "expected string" }
+            }
+        } else if explicit_webp_q {
+            cfg.image_encoder = .Auto
         }
     }
 
@@ -337,6 +439,56 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
         if red_val.get("cloudflare") is .Some(v) {
             if v.as_bool() is .Some(b) {
                 cfg.emit_redirects_file = b
+            }
+        }
+    }
+
+    if root.get("sitemap") is .Some(sm_val) {
+        cfg.sitemap_enabled = true
+        if sm_val.get("enabled") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.sitemap_enabled = b
+            }
+        }
+        if sm_val.get("path") is .Some(v) {
+            if v.as_str() is .Some(s) {
+                cfg.sitemap_path = if s.starts_with("/") { move s } else { "/$s" }
+            }
+        }
+    }
+
+    if root.get("robots") is .Some(rb_val) {
+        cfg.robots_enabled = true
+        if rb_val.get("enabled") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.robots_enabled = b
+            }
+        }
+        if rb_val.get("sitemap") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.robots_sitemap = b
+            }
+        }
+        if rb_val.get("allow") is .Some(av) {
+            if av is .List { items } {
+                let list: Vec<str> = []
+                for it in items {
+                    if it.as_str() is .Some(s) {
+                        list.push(move s)
+                    }
+                }
+                cfg.robots_allow = move list
+            }
+        }
+        if rb_val.get("disallow") is .Some(dv) {
+            if dv is .List { items } {
+                let list: Vec<str> = []
+                for it in items {
+                    if it.as_str() is .Some(s) {
+                        list.push(move s)
+                    }
+                }
+                cfg.robots_disallow = move list
             }
         }
     }

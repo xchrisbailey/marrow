@@ -1,0 +1,195 @@
+namespace marrow.assets
+
+pub struct OgImageResult {
+    pub url: str
+    pub abs_url: str
+    pub out_rel: str
+    pub width: u64
+    pub height: u64
+    pub deps: Vec<str>
+}
+
+priv fn join_site_abs_url(site_url: str, url_path: str) -> str {
+    let base = marrow.config.normalize_site_url(site_url)
+    if base.is_empty() {
+        return url_path.clone()
+    }
+    let stripped: view str = base[0..(base.len() - 1u64)]
+    if url_path.starts_with("/") {
+        "$stripped$url_path"
+    } else {
+        "$stripped/$url_path"
+    }
+}
+
+priv fn parse_dim_u64(raw: Option<str>, fallback: u64) -> u64 {
+    let .Some(s) = raw else { return fallback }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    match parsed {
+        .Some(n) => if n > 0u64 && n <= 4096u64 { n } else { fallback }
+        .None => fallback
+    }
+}
+
+/// Renders an SVG Handlebars template (from `partials/<template>.hbs` or `assets/<template>`),
+/// rasterizes it to RGBA8 via Blood's first-party `pkg/svg`, encodes a content-hashed PNG via
+/// `pkg/image`, and caches the PNG under `.marrow/cache/og/`.
+pub fn generate_og_image(
+    mut reg: AssetRegistry,
+    site_url: str,
+    template_name: str,
+    attrs: [marrow.directives.Attr],
+    shared_globals: marrow.value.Value,
+    locals: marrow.template.PageLocals,
+    parsed_partials: Map<str, Vec<marrow.template.Node>>,
+) -> OgImageResult needs { std.sys.Fs } fails { AssetError } {
+    let width = parse_dim_u64(
+        for a in attrs { if a.name == "width" { break .Some(a.value.clone()) } } else { .None },
+        1200u64,
+    )
+    let height = parse_dim_u64(
+        for a in attrs { if a.name == "height" { break .Some(a.value.clone()) } } else { .None },
+        630u64,
+    )
+
+    // Build initial scope frame from all directive attributes
+    let frame: Vec<marrow.value.Entry> = []
+    for a in attrs {
+        marrow.value.entries_set(mut frame, a.name.clone(), marrow.value.from_str(a.value.clone()))
+    }
+
+    let deps: Vec<str> = []
+    let rendered_svg: str = ""
+
+    // 1. Resolve template from pre-parsed partials or file in assets/ or partials/
+    match parsed_partials.get_view(template_name) {
+        .Some(nodes) => {
+            let out = try {
+                marrow.template.render_parsed_with_scope(
+                    nodes.view_of(),
+                    "partials/$template_name.hbs",
+                    shared_globals,
+                    locals,
+                    parsed_partials,
+                    move frame,
+                    512u64,
+                )?
+            } catch {
+                te => fail AssetError { asset: template_name.clone(), message: te.format() }
+            }
+            rendered_svg = move out.html
+            deps.push(std.path.join(reg.root, "partials/$template_name.hbs"))
+        }
+        .None => {
+            let cand1 = std.path.join(std.path.join(reg.root, "assets"), template_name)
+            let cand2 = std.path.join(std.path.join(reg.root, "partials"), template_name)
+            let chosen = if (try { std.sys.Fs.exists(cand1)? } catch { std.sys.IoError { .. } => false }) {
+                cand1
+            } else if (try { std.sys.Fs.exists(cand2)? } catch { std.sys.IoError { .. } => false }) {
+                cand2
+            } else {
+                fail AssetError { asset: template_name.clone(), message: "OG SVG template '$template_name' not found in partials/ or assets/" }
+            }
+            let src = try {
+                std.sys.Fs.read_text(chosen)?
+            } catch {
+                std.sys.IoError { .. } => fail AssetError { asset: template_name.clone(), message: "failed to read '$chosen'" }
+                std.Malformed { .. } => fail AssetError { asset: template_name.clone(), message: "invalid UTF-8 in '$chosen'" }
+            }
+            let nodes = try {
+                marrow.template.parse_template(src, chosen)?
+            } catch {
+                te => fail AssetError { asset: template_name.clone(), message: te.format() }
+            }
+            let out = try {
+                marrow.template.render_parsed_with_scope(
+                    nodes.view_of(),
+                    chosen,
+                    shared_globals,
+                    locals,
+                    parsed_partials,
+                    move frame,
+                    src.len() + 128u64,
+                )?
+            } catch {
+                te => fail AssetError { asset: template_name.clone(), message: te.format() }
+            }
+            rendered_svg = move out.html
+            deps.push(move chosen)
+        }
+    }
+
+    let svg_bytes = std.bytes.of_str(rendered_svg)
+    let key_str = "${hash_bytes_hex8(svg_bytes.view_of())}-${width}x${height}"
+    let og_cache_dir = std.path.join(reg.cache_dir, "og")
+    let cache_path = std.path.join(og_cache_dir, "$key_str.png")
+
+    let cached_png_opt: Option<Vec<u8>> = try {
+        if std.sys.Fs.exists(cache_path)? {
+            .Some(std.sys.Fs.read(cache_path)?)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+
+    let png_bytes: Vec<u8> = match move cached_png_opt {
+        .Some(cached) => {
+            reg.cache_hits += 1u64
+            move cached
+        }
+        .None => {
+            reg.cache_misses += 1u64
+            let surf = try {
+                svg.render(svg_bytes.view_of(), width, height)?
+            } catch {
+                se => fail AssetError { asset: template_name.clone(), message: "SVG rasterization failed: ${svg.error_message(se)}" }
+            }
+            let img = image.Image {
+                w: surf.width.to_u32(),
+                h: surf.height.to_u32(),
+                pixels: move surf.pixels,
+            }
+            let encoded = try {
+                image.png_encode(img)?
+            } catch {
+                _ => fail AssetError { asset: template_name.clone(), message: "PNG encoding failed for OG image" }
+            }
+            let _ = try {
+                std.sys.Fs.make_dir_all(og_cache_dir)?
+                write_fast_bytes(cache_path, encoded.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            move encoded
+        }
+    }
+
+    let base = basename_of(template_name)
+    let (stem, _) = split_ext(base)
+    let clean_stem = marrow.markdown.slugify_heading(stem)
+    let eff_stem = if clean_stem.is_empty() { "og" } else { move clean_stem }
+    let png_hash = hash_bytes_hex8(png_bytes.view_of())
+    let out_rel = "og-$eff_stem.$png_hash.png"
+    write_hashed_output_if_missing(reg.out_dir, out_rel, png_bytes.view_of())?
+    reg.outputs.insert(out_rel.clone())
+
+    let rel_url = marrow.config.prefix_base_path(reg.base_path, "/$out_rel")
+    let abs_url = join_site_abs_url(site_url, rel_url)
+
+    OgImageResult {
+        url: move rel_url,
+        abs_url: move abs_url,
+        out_rel: move out_rel,
+        width: width,
+        height: height,
+        deps: move deps,
+    }
+}

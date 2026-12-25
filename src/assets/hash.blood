@@ -21,11 +21,15 @@ pub struct AssetRegistry {
     pub root: str
     pub out_dir: str
     pub cache_dir: str
+    pub base_path: str
     pub minify: bool
     pub js_bundler: marrow.config.JsBundler
     pub default_widths: Vec<u32>
     pub default_formats: Vec<str>
     pub jpeg_quality: u32
+    pub webp_quality: u32
+    pub avif_quality: u32
+    pub image_encoder: marrow.config.ImageEncoder
     pub emitted: Map<str, EmittedAsset>
     pub processed_images: Map<str, ProcessedImage>
     pub outputs: Set<str>
@@ -40,11 +44,15 @@ pub fn new_registry(root: str, cfg: marrow.config.Config) -> AssetRegistry {
         root: root.clone(),
         out_dir: move out_dir,
         cache_dir: move cache_dir,
+        base_path: cfg.base_path.clone(),
         minify: cfg.minify,
         js_bundler: cfg.js_bundler,
         default_widths: cfg.image_widths.clone(),
         default_formats: cfg.image_formats.clone(),
         jpeg_quality: cfg.jpeg_quality,
+        webp_quality: cfg.webp_quality,
+        avif_quality: cfg.avif_quality,
+        image_encoder: cfg.image_encoder,
         emitted: Map.new(),
         processed_images: Map.new(),
         outputs: Set.new(),
@@ -197,7 +205,7 @@ pub fn emit_static_asset(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset n
     let asset = EmittedAsset {
         src_rel: src_rel.clone(),
         out_rel: out_rel.clone(),
-        url: "/$out_rel",
+        url: marrow.config.prefix_base_path(reg.base_path, "/$out_rel"),
         hash8: move hash8,
         deps: [move abs],
     }

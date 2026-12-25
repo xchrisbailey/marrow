@@ -1,0 +1,229 @@
+namespace marrow.builder
+
+priv fn is_html_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_tag_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '!'
+}
+
+priv fn is_raw_preserve_tag(lc_name: str) -> bool {
+    lc_name == "pre" || lc_name == "code" || lc_name == "script" || lc_name == "style" || lc_name == "textarea"
+}
+
+priv fn is_block_tag(lc_name: str) -> bool {
+    lc_name == "!doctype" || lc_name == "html" || lc_name == "head" || lc_name == "body"
+        || lc_name == "meta" || lc_name == "link" || lc_name == "title" || lc_name == "base"
+        || lc_name == "div" || lc_name == "section" || lc_name == "article" || lc_name == "header"
+        || lc_name == "footer" || lc_name == "nav" || lc_name == "main" || lc_name == "aside"
+        || lc_name == "ul" || lc_name == "ol" || lc_name == "li" || lc_name == "dl" || lc_name == "dt" || lc_name == "dd"
+        || lc_name == "table" || lc_name == "thead" || lc_name == "tbody" || lc_name == "tfoot"
+        || lc_name == "tr" || lc_name == "th" || lc_name == "td" || lc_name == "caption"
+        || lc_name == "p" || lc_name == "h1" || lc_name == "h2" || lc_name == "h3"
+        || lc_name == "h4" || lc_name == "h5" || lc_name == "h6"
+        || lc_name == "blockquote" || lc_name == "figure" || lc_name == "figcaption"
+        || lc_name == "hr" || lc_name == "br" || lc_name == "form" || lc_name == "fieldset"
+        || lc_name == "script" || lc_name == "style" || lc_name == "noscript" || lc_name == "template"
+}
+
+/// Pure-Blood HTML minifier: strips HTML comments (preserving `<!--[if ...` conditional comments)
+/// and collapses redundant inter-tag and text whitespace while preserving `<pre>`, `<code>`,
+/// `<script>`, `<style>`, and `<textarea>` verbatim.
+pub fn minify_html(html: str) -> str {
+    let n = html.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    let preserve_tag: str = ""
+    let preserve_depth = 0u64
+    let prev_was_block = true
+    let prev_was_open_block = false
+
+    while i < n {
+        // Inside preserved raw/preformatted element: copy verbatim until matching closing tag
+        if preserve_depth > 0u64 {
+            if html.byte(i) == '<' {
+                let tag_end = i + 1u64
+                let in_q: u8 = 0u8
+                while tag_end < n {
+                    let c = html.byte(tag_end)
+                    if in_q != 0u8 {
+                        if c == in_q { in_q = 0u8 }
+                    } else if c == '"' || c == '\'' {
+                        in_q = c
+                    } else if c == '>' {
+                        tag_end += 1u64
+                        break
+                    }
+                    tag_end += 1u64
+                }
+                let raw_tag: view str = html[i..tag_end]
+                out.push_str(raw_tag)
+
+                // Check if this opens or closes preserve_tag
+                let j = i + 1u64
+                let is_close = j < tag_end && html.byte(j) == '/'
+                if is_close { j += 1u64 }
+                let ns = j
+                while j < tag_end && is_tag_name_byte(html.byte(j)) {
+                    j += 1u64
+                }
+                let tname_v: view str = html[ns..j]
+                let tname = marrow.template.ascii_lower(tname_v.to_owned())
+                if tname == preserve_tag {
+                    if is_close {
+                        preserve_depth -= 1u64
+                        if preserve_depth == 0u64 {
+                            preserve_tag = ""
+                            prev_was_block = is_block_tag(tname)
+                            prev_was_open_block = false
+                        }
+                    } else {
+                        // Self-closing tag does not increase depth
+                        let self_close = tag_end >= 2u64 && html.byte(tag_end - 2u64) == '/'
+                        if !self_close {
+                            preserve_depth += 1u64
+                        }
+                    }
+                }
+                i = tag_end
+                continue
+            }
+            let start = i
+            while i < n && html.byte(i) != '<' {
+                i += 1u64
+            }
+            let seg: view str = html[start..i]
+            out.push_str(seg)
+            continue
+        }
+
+        let ch = html.byte(i)
+
+        // HTML comment `<!-- ... -->`
+        if ch == '<' && i + 3u64 < n && html.byte(i + 1u64) == '!' && html.byte(i + 2u64) == '-' && html.byte(i + 3u64) == '-' {
+            let end_opt: Option<u64> = try {
+                .Some(html.find_from("-->", i + 4u64)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            match end_opt {
+                .Some(end_at) => {
+                    let is_cond = i + 4u64 < n && html.byte(i + 4u64) == '['
+                    if is_cond {
+                        let cseg: view str = html[i..(end_at + 3u64)]
+                        out.push_str(cseg)
+                    }
+                    i = end_at + 3u64
+                    continue
+                }
+                .None => {
+                    i = n
+                    break
+                }
+            }
+        }
+
+        // HTML tag `<...>`
+        if ch == '<' {
+            let tag_end = i + 1u64
+            let in_q: u8 = 0u8
+            while tag_end < n {
+                let c = html.byte(tag_end)
+                if in_q != 0u8 {
+                    if c == in_q { in_q = 0u8 }
+                } else if c == '"' || c == '\'' {
+                    in_q = c
+                } else if c == '>' {
+                    tag_end += 1u64
+                    break
+                }
+                tag_end += 1u64
+            }
+            let j = i + 1u64
+            let is_close = j < tag_end && html.byte(j) == '/'
+            if is_close { j += 1u64 }
+            let ns = j
+            while j < tag_end && is_tag_name_byte(html.byte(j)) {
+                j += 1u64
+            }
+            let tname_v: view str = html[ns..j]
+            let tname = marrow.template.ascii_lower(tname_v.to_owned())
+
+            let raw_tag: view str = html[i..tag_end]
+            out.push_str(raw_tag)
+
+            let self_close = tag_end >= 2u64 && html.byte(tag_end - 2u64) == '/'
+            if !is_close && !self_close && is_raw_preserve_tag(tname) {
+                preserve_tag = tname.clone()
+                preserve_depth = 1u64
+            }
+            let blk = is_block_tag(tname)
+            prev_was_block = blk
+            prev_was_open_block = blk && !is_close && !self_close
+            i = tag_end
+            continue
+        }
+
+        // Whitespace run outside preserved elements
+        if is_html_ws(ch) {
+            let ws_start = i
+            let has_nl = false
+            while i < n && is_html_ws(html.byte(i)) {
+                if html.byte(i) == '\n' || html.byte(i) == '\r' {
+                    has_nl = true
+                }
+                i += 1u64
+            }
+            // Drop leading/trailing document whitespace
+            if out.len() == 0u64 || i >= n {
+                continue
+            }
+            // Peek next tag name if immediately followed by `<`
+            let next_is_block = false
+            let next_is_close_block = false
+            if html.byte(i) == '<' {
+                if i + 3u64 < n && html.byte(i + 1u64) == '!' && html.byte(i + 2u64) == '-' && html.byte(i + 3u64) == '-' {
+                    next_is_block = true
+                } else {
+                    let j = i + 1u64
+                    let nclose = j < n && html.byte(j) == '/'
+                    if nclose { j += 1u64 }
+                    let ns = j
+                    while j < n && is_tag_name_byte(html.byte(j)) {
+                        j += 1u64
+                    }
+                    let nv: view str = html[ns..j]
+                    next_is_block = is_block_tag(marrow.template.ascii_lower(nv.to_owned()))
+                    next_is_close_block = next_is_block && nclose
+                }
+            }
+            // Drop inter-tag whitespace around block elements, inside opening/closing block boundaries,
+            // or collapse text/inline whitespace to a single space
+            let drop_ws = (prev_was_block && html.byte(i) == '<')
+                || prev_was_open_block
+                || next_is_close_block
+                || (next_is_block && out.view_of()[out.len() - 1u64] == '>')
+                || (prev_was_block && has_nl && ws_start > 0u64 && html.byte(ws_start - 1u64) == '>')
+            if !drop_ws {
+                out.push_byte(' ')
+            }
+            continue
+        }
+
+        // Plain text run
+        let txt_start = i
+        while i < n && html.byte(i) != '<' && !is_html_ws(html.byte(i)) {
+            i += 1u64
+        }
+        let seg: view str = html[txt_start..i]
+        out.push_str(seg)
+        prev_was_block = false
+        prev_was_open_block = false
+    }
+
+    out.to_str() ?? ""
+}

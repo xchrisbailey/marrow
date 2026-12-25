@@ -431,3 +431,156 @@ file = true
         assert redirects.contains("/legacy.html /posts/p1/ 301")
     }
 }
+
+test "phase E: html minifier strips comments, collapses whitespace, preserves pre/code/script/style/textarea" {
+    let raw = """
+<!doctype html>
+<html>
+  <head>
+    <!-- remove this comment -->
+    <title>  Hello   World  </title>
+    <style>
+      body {   color:  red;  }
+    </style>
+  </head>
+  <body>
+    <p>Hello   <a href="/a">one</a>   <a href="/b">two</a></p>
+    <pre>  keep   indent
+      line 2  </pre>
+    <code>a   +   b</code>
+    <textarea>  keep   spaces  </textarea>
+    <script>const s = "a   b";</script>
+  </body>
+</html>
+"""
+    let min = minify_html(raw)
+    assert !min.contains("remove this comment")
+    assert min.contains("<!doctype html><html><head><title>Hello World</title>")
+    assert min.contains("<p>Hello <a href=\"/a\">one</a> <a href=\"/b\">two</a></p>")
+    assert min.contains("<pre>  keep   indent\n      line 2  </pre>")
+    assert min.contains("<code>a   +   b</code>")
+    assert min.contains("<textarea>  keep   spaces  </textarea>")
+    assert min.contains("<script>const s = \"a   b\";</script>")
+    assert min.contains("body {   color:  red;  }")
+}
+
+test "phase E: base_path, config sitemap/robots, dynamic SVG->PNG og-image with cache, and html minify" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/pe/content/posts")?
+        std.sys.Fs.make_dir_all("/pe/layouts")?
+        std.sys.Fs.make_dir_all("/pe/partials")?
+        std.sys.Fs.make_dir_all("/pe/assets/styles")?
+        std.sys.Fs.make_dir_all("/pe/assets/scripts")?
+        std.sys.Fs.make_dir_all("/pe/assets/img")?
+
+        std.sys.write_text("/pe/marrow.toml", """
+[site]
+title = "RepoSite"
+url = "https://user.github.io/"
+
+[build]
+base_path = "/repo"
+minify = true
+
+[images]
+widths = [32]
+formats = ["webp", "original"]
+encoder = "auto"
+webp_quality = 75
+
+[assets.js]
+bundler = "native"
+
+[sitemap]
+enabled = true
+
+[robots]
+enabled = true
+allow = ["/"]
+disallow = ["/private/"]
+
+[[feeds]]
+path = "/posts/feed.xml"
+format = "rss"
+title = "Posts"
+section = "posts"
+""")?
+
+        std.sys.write_text("/pe/partials/og-card.hbs", """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200" width="400" height="200">
+  <rect x="0" y="0" width="400" height="200" fill="#1c1b19" />
+  <rect x="20" y="20" width="360" height="160" rx="12" fill="{{ accent }}" />
+</svg>
+""")?
+        std.sys.write_text("/pe/layouts/html.hbs", """
+<!doctype html>
+<html>
+<head>
+  <!-- strip me -->
+  <title>{{ $$page.title }}</title>
+  <marrow:style src="styles/app.css" />
+  <marrow:feed-link path="/posts/feed.xml" />
+  <marrow:og-image template="og-card" accent="#fbb829" width="400" height="200" />
+</head>
+<body>
+  {{{ $$page.content }}}
+  <marrow:script src="scripts/app.js" />
+</body>
+</html>
+""")?
+        std.sys.write_text("/pe/content/index.hbs", "---\ntitle: Home\n---\n<h1>Home</h1><marrow:image src=\"img/hero.png\" alt=\"Hero\" />")?
+        std.sys.write_text("/pe/content/posts/hello.md", "---\ntitle: Hello\ndate: 2026-12-20\n---\n\n```rust\nlet   x  =  1;\n```\n")?
+        std.sys.write_text("/pe/assets/styles/app.css", "body { color: #fff; }\n")?
+        std.sys.write_text("/pe/assets/scripts/app.js", "console.log(1);\n")?
+        let png = make_small_png(32u32, 16u32)?
+        std.sys.Fs.write("/pe/assets/img/hero.png", png)?
+
+        let opts = BuildOptions { root: "/pe", today_override: "2026-12-24" }
+        let rep = build_site(opts)?
+        assert rep.pages_rendered == 2u64
+
+        let home = std.sys.Fs.read_text("/pe/public/index.html")?
+        // base_path prefixes CSS, JS, feed-link, images, and OG card URL
+        assert home.contains("href=\"/repo/app.")
+        assert home.contains("src=\"/repo/app.")
+        assert home.contains("href=\"/repo/posts/feed.xml\"")
+        assert home.contains("/repo/hero-32.")
+        assert home.contains("<meta property=\"og:image\" content=\"https://user.github.io/repo/og-og-card.")
+        // HTML minifier stripped comment
+        assert !home.contains("strip me")
+
+        // Verify OG PNG was rasterized by pkg/svg + encoded by pkg/image with exact 400x200 dimensions!
+        let pub_files = std.sys.Fs.list("/pe/public")?
+        let found_og = false
+        for ent in pub_files {
+            if ent.name.starts_with("og-og-card.") && ent.name.ends_with(".png") {
+                let og_bytes = std.sys.Fs.read(std.path.join("/pe/public", ent.name))?
+                let decoded = image.decode(og_bytes.view_of(), image.Caps.default())?
+                assert decoded.w == 400u32
+                assert decoded.h == 200u32
+                found_og = true
+            }
+        }
+        assert found_og
+        assert std.sys.Fs.exists("/pe/.marrow/cache/og")?
+
+        // Config-driven sitemap & robots generated cleanly
+        let sm = std.sys.Fs.read_text("/pe/public/sitemap.xml")?
+        assert sm.contains("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
+        assert sm.contains("https://user.github.io/posts/hello/")
+        let rb = std.sys.Fs.read_text("/pe/public/robots.txt")?
+        assert rb.contains("Allow: /")
+        assert rb.contains("Disallow: /private/")
+        assert rb.contains("Sitemap: https://user.github.io/repo/sitemap.xml")
+
+        // Code block whitespace preserved under --minify
+        let post = std.sys.Fs.read_text("/pe/public/posts/hello/index.html")?
+        assert post.contains("let</span>   ")
+        assert post.contains("  <span class=\"tok-operator\">=</span>  ")
+
+        // Second run hits OG PNG cache cleanly (0 cache misses)
+        let rep2 = build_site(opts)?
+        assert rep2.image_cache_misses == 0u64
+        assert rep2.image_cache_hits >= 3u64
+    }
+}

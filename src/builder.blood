@@ -405,6 +405,9 @@ priv fn precollect_page_directives(
 priv fn resolve_page_directives(
     html: str,
     cfg: marrow.config.Config,
+    page: marrow.router.PageEntry,
+    shared_globals: marrow.value.Value,
+    parsed_partials: Map<str, Vec<marrow.template.Node>>,
     mut reg: marrow.assets.AssetRegistry,
     mut asset_deps: Vec<str>,
     mut asset_deps_seen: Set<str>,
@@ -486,6 +489,50 @@ priv fn resolve_page_directives(
                     fail marrow.directives.DirectiveError { tag: "feed-link", message: "missing 'path' attribute" }
                 }
                 marrow.feeds.feed_link_html(cfg, path)
+            } else if d.kind == "og-image" {
+                let tpl = match d.get_attr("template") {
+                    .Some(t) => move t
+                    .None => d.get_attr("src") ?? ""
+                }
+                if tpl.is_empty() {
+                    fail marrow.directives.DirectiveError { tag: "og-image", message: "missing 'template' attribute" }
+                }
+                let locals = marrow.template.PageLocals {
+                    page: marrow.router.page_to_value(page, ""),
+                    page_content: "",
+                    has_page_content: false,
+                    section: marrow.value.from_list([]),
+                    extra: page.extra_globals.clone(),
+                }
+                let og = try {
+                    marrow.assets.generate_og_image(
+                        mut reg,
+                        cfg.site.url,
+                        tpl,
+                        d.attrs.view_of(),
+                        shared_globals,
+                        locals,
+                        parsed_partials,
+                    )?
+                } catch {
+                    ae => fail marrow.directives.DirectiveError { tag: "og-image", message: ae.format() }
+                }
+                for dep in og.deps {
+                    push_unique(mut asset_deps, mut asset_deps_seen, dep.clone())
+                }
+                let mode = d.get_attr("as") ?? "meta"
+                if mode == "url" {
+                    og.abs_url
+                } else if mode == "rel" {
+                    og.url
+                } else if mode == "img" {
+                    let alt_esc = marrow.highlight.html_escape(d.get_attr("alt") ?? page.title)
+                    let u_esc = marrow.highlight.html_escape(og.url)
+                    "<img src=\"$u_esc\" width=\"${og.width}\" height=\"${og.height}\" alt=\"$alt_esc\" />"
+                } else {
+                    let u_esc = marrow.highlight.html_escape(og.abs_url)
+                    "<meta property=\"og:image\" content=\"$u_esc\" />"
+                }
             } else {
                 fail marrow.directives.DirectiveError { tag: d.kind.clone(), message: "unknown directive '<marrow:${d.kind}>'" }
             }
@@ -757,7 +804,19 @@ priv fn run_build_core(
         let asset_deps: Vec<str> = []
         let asset_deps_seen: Set<str> = Set.new()
 
-        let final_html = resolve_page_directives(ro.html, cfg, mut reg, mut asset_deps, mut asset_deps_seen)?
+        let final_html = resolve_page_directives(
+            ro.html,
+            cfg,
+            page,
+            shared_globals,
+            tpl_store.parsed_partials,
+            mut reg,
+            mut asset_deps,
+            mut asset_deps_seen,
+        )?
+        if cfg.minify && page.is_html {
+            final_html = minify_html(final_html)
+        }
         if opts.dev_mode && page.is_html {
             final_html = inject_dev_reload(final_html)
         }
@@ -807,6 +866,10 @@ priv fn run_build_core(
 
     // 5b. Emit HTML redirect stubs (and optional _redirects) for frontmatter `aliases`
     emit_alias_redirects(routes.pages.view_of(), cfg, out_dir, mut reg)?
+
+    // 5c. Optional config-driven [sitemap] and [robots] (skipped if user provided custom templates)
+    emit_config_sitemap(routes.pages.view_of(), cfg, out_dir, mut reg)?
+    emit_config_robots(cfg, out_dir, mut reg)?
 
     // 6. Generate RSS / Atom feeds
     let feeds_written = 0u64

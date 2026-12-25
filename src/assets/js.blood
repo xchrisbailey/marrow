@@ -197,7 +197,7 @@ pub fn bundle_js(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { s
     let asset = EmittedAsset {
         src_rel: src_rel.clone(),
         out_rel: out_rel.clone(),
-        url: "/$out_rel",
+        url: marrow.config.prefix_base_path(reg.base_path, "/$out_rel"),
         hash8: move hash8,
         deps: move deps,
     }
@@ -354,7 +354,7 @@ pub fn bundle_js_batch(mut reg: AssetRegistry, srcs: [str]) needs { std.sys.Fs, 
             let asset = EmittedAsset {
                 src_rel: src_rel.clone(),
                 out_rel: out_rel.clone(),
-                url: "/$out_rel",
+                url: marrow.config.prefix_base_path(reg.base_path, "/$out_rel"),
                 hash8: move hash8,
                 deps: [move abs],
             }

@@ -523,7 +523,7 @@ pub fn emit_alias_redirects(
         if p.aliases.is_empty() {
             continue
         }
-        let target_rel = p.url_path.clone()
+        let target_rel = marrow.config.prefix_base_path(cfg.base_path, p.url_path)
         let canonical = if !p.url.is_empty() { p.url.clone() } else { target_rel.clone() }
         for raw_alias in p.aliases {
             let (alias_url, alias_out_rel) = alias_to_out_rel(raw_alias)
@@ -538,7 +538,7 @@ pub fn emit_alias_redirects(
                 ae => fail BuildError { stage: "aliases", message: ae.format() }
             }
             reg.outputs.insert(move alias_out_rel)
-            red_lines.push_str(alias_url)
+            red_lines.push_str(marrow.config.prefix_base_path(cfg.base_path, alias_url))
             red_lines.push_byte(' ')
             red_lines.push_str(target_rel)
             red_lines.push_str(" 301\n")
@@ -555,4 +555,101 @@ pub fn emit_alias_redirects(
         }
         let _ = reg.outputs.insert("_redirects")
     }
+}
+
+/// Optional config-driven `[sitemap]` generator (skipped if user provided custom `content/sitemap.xml.hbs`).
+pub fn emit_config_sitemap(
+    pages: [marrow.router.PageEntry],
+    cfg: marrow.config.Config,
+    out_dir: str,
+    mut reg: marrow.assets.AssetRegistry,
+) needs { std.sys.Fs } fails { BuildError } {
+    if !cfg.sitemap_enabled {
+        return
+    }
+    let rel = if cfg.sitemap_path.starts_with("/") {
+        let v: view str = cfg.sitemap_path[1..cfg.sitemap_path.len()]
+        v.to_owned()
+    } else {
+        cfg.sitemap_path.clone()
+    }
+    if reg.outputs.contains(rel) {
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+    out.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
+    for p in pages {
+        if !p.is_html || p.draft {
+            continue
+        }
+        let is_noindex = match p.params.get_view("noindex") {
+            .Some(v) => v.as_bool() ?? false
+            .None => false
+        }
+        if is_noindex {
+            continue
+        }
+        let loc = if !p.url.is_empty() {
+            p.url.clone()
+        } else {
+            join_site_url(cfg.site.url, marrow.config.prefix_base_path(cfg.base_path, p.url_path))
+        }
+        out.push_str("  <url>\n    <loc>")
+        out.push_str(marrow.template.xml_escape(loc))
+        out.push_str("</loc>\n")
+        if !p.date.is_empty() {
+            let iso = marrow.template.format_iso_date(p.date)
+            if !iso.is_empty() {
+                out.push_str("    <lastmod>")
+                out.push_str(marrow.template.xml_escape(iso))
+                out.push_str("</lastmod>\n")
+            }
+        }
+        out.push_str("  </url>\n")
+    }
+    out.push_str("</urlset>\n")
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    try {
+        marrow.assets.write_output_bytes(out_dir, rel, bytes.view_of())?
+    } catch {
+        ae => fail BuildError { stage: "sitemap", message: ae.format() }
+    }
+    let _ = reg.outputs.insert(move rel)
+}
+
+/// Optional config-driven `[robots]` generator (skipped if user provided custom `content/robots.txt.hbs`).
+pub fn emit_config_robots(
+    cfg: marrow.config.Config,
+    out_dir: str,
+    mut reg: marrow.assets.AssetRegistry,
+) needs { std.sys.Fs } fails { BuildError } {
+    if !cfg.robots_enabled || reg.outputs.contains("robots.txt") {
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("User-agent: *\n")
+    for a in cfg.robots_allow {
+        out.push_str("Allow: ")
+        out.push_str(a)
+        out.push_byte('\n')
+    }
+    for d in cfg.robots_disallow {
+        out.push_str("Disallow: ")
+        out.push_str(d)
+        out.push_byte('\n')
+    }
+    if cfg.robots_sitemap && !cfg.site.url.is_empty() {
+        let sm_url = join_site_url(cfg.site.url, marrow.config.prefix_base_path(cfg.base_path, cfg.sitemap_path))
+        out.push_str("Sitemap: ")
+        out.push_str(sm_url)
+        out.push_byte('\n')
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    try {
+        marrow.assets.write_output_bytes(out_dir, "robots.txt", bytes.view_of())?
+    } catch {
+        ae => fail BuildError { stage: "robots", message: ae.format() }
+    }
+    let _ = reg.outputs.insert("robots.txt")
 }

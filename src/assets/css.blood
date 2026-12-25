@@ -295,7 +295,7 @@ pub fn bundle_css(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { 
     let asset = EmittedAsset {
         src_rel: src_rel.clone(),
         out_rel: out_rel.clone(),
-        url: "/$out_rel",
+        url: marrow.config.prefix_base_path(reg.base_path, "/$out_rel"),
         hash8: move hash8,
         deps: move deps,
     }

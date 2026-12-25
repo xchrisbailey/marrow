@@ -31,6 +31,7 @@ priv fn format_to_ext(fmt: image.Format) -> str {
 
 priv fn ext_to_mime(ext: str) -> str {
     if ext == "webp" { "image/webp" }
+    else if ext == "avif" { "image/avif" }
     else if ext == "png" { "image/png" }
     else if ext == "jpg" || ext == "jpeg" { "image/jpeg" }
     else if ext == "gif" { "image/gif" }
@@ -299,12 +300,94 @@ struct DecodeOut {
     err: Option<AssetError>
 }
 
-pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) needs { std.sys.Fs, std.tasks.Tasks } fails { AssetError } {
+priv fn encode_external_image(
+    img: image.Image,
+    fmt: str,
+    quality: u32,
+    tmp_dir: str,
+    tag: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
+    let png_opt = (try image.png_encode(img)).ok()
+    let .Some(png_bytes) = png_opt else { return .None }
+    let _ = try {
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let in_path = std.path.join(tmp_dir, "tmp-$tag.png")
+    let out_path = std.path.join(tmp_dir, "tmp-$tag.$fmt")
+    let wrote = try {
+        write_fast_bytes(in_path, png_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        return .None
+    }
+    defer {
+        let _ = try { std.sys.Fs.remove(in_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(out_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let q_str: str = ""
+    std.text.push_u64(mut q_str, quality.to_u64())
+
+    let cmd = if fmt == "webp" {
+        std.sys.Command {
+            program: "cwebp",
+            args: ["-q", q_str, "-quiet", in_path.clone(), "-o", out_path.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 30_000_000_000u64,
+        }
+    } else if fmt == "avif" {
+        std.sys.Command {
+            program: "avifenc",
+            args: ["-q", q_str, "-s", "8", in_path.clone(), out_path.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 30_000_000_000u64,
+        }
+    } else {
+        return .None
+    }
+
+    let run_ok = try {
+        let out = std.sys.Process.run_status(cmd)?
+        out.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !run_ok {
+        return .None
+    }
+    try {
+        let res = std.sys.Fs.read(out_path)?
+        if res.is_empty() { .None } else { .Some(move res) }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn variant_q_key(reg: AssetRegistry, fmt: str) -> str {
+    if fmt == "webp" && reg.image_encoder != .Native {
+        "cw${reg.webp_quality}"
+    } else if fmt == "avif" {
+        "av${reg.avif_quality}"
+    } else {
+        "q${reg.jpeg_quality}"
+    }
+}
+
+pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { AssetError } {
     if requests.is_empty() {
         return
     }
     let img_cache_dir = std.path.join(reg.cache_dir, "images")
-    let q_key = "q${reg.jpeg_quality}"
 
     // 1. Deduplicate and inspect .meta / disk cache for each unique request
     let prepared: Vec<PreparedImage> = []
@@ -438,6 +521,7 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
             let th_u64 = (orig_h.to_u64() * tw.to_u64() + orig_w.to_u64() / 2u64) / orig_w.to_u64()
             let th = if th_u64 == 0u64 { 1u32 } else { th_u64.to_u32() }
             for fmt in norm_formats {
+                let q_key = variant_q_key(reg, fmt)
                 let vkey = "$tw|$fmt|$q_key"
                 let fast_vhash: str = match prepared[p_idx].variant_hashes.get_view(vkey) {
                     .Some(vh) => {
@@ -622,41 +706,99 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
         }
     }
 
-    // 7. Parallel variant encoding across CPU cores
+    // 7. Encode variants: native encodes run in parallel across CPU cores;
+    // optional lossy cwebp / avifenc runs via std.sys.Process with seamless native fallback.
     if !encode_jobs.is_empty() {
-        let e_outs = std.tasks.par_map(encode_jobs.view_of()) { job =>
-            let r: Result<Vec<u8>, AssetError> = try {
-                if job.resampled_idx >= 0 {
-                    .Ok(encode_variant(resampled_imgs[job.resampled_idx.to_u64()], job.fmt, job.jpeg_quality, job.asset)?)
-                } else {
-                    .Ok(encode_variant(decoded_sources[job.src_idx], job.fmt, job.jpeg_quality, job.asset)?)
-                }
-            } catch {
-                ae => .Err(ae)
+        let native_indices: Vec<u64> = []
+        let ext_indices: Vec<u64> = []
+        for ei in 0u64..encode_jobs.len() {
+            let fmt = encode_jobs[ei].fmt.clone()
+            let wants_ext = (fmt == "webp" && reg.image_encoder != .Native) || fmt == "avif"
+            if wants_ext {
+                ext_indices.push(ei)
+            } else {
+                native_indices.push(ei)
             }
-            move r
         }
+
         let _ = try {
             std.sys.Fs.make_dir_all(img_cache_dir)?
             true
         } catch {
             std.sys.IoError { .. } => false
         }
-        for ei in 0u64..encode_jobs.len() {
-            let enc = match e_outs[ei] {
-                .Ok(ref_bytes) => ref_bytes.clone()
-                .Err(ae) => fail ae.clone()
+
+        if !native_indices.is_empty() {
+            let e_outs = std.tasks.par_map(native_indices.view_of()) { ei =>
+                let job = encode_jobs[ei]
+                let r: Result<Vec<u8>, AssetError> = try {
+                    if job.resampled_idx >= 0 {
+                        .Ok(encode_variant(resampled_imgs[job.resampled_idx.to_u64()], job.fmt, job.jpeg_quality, job.asset)?)
+                    } else {
+                        .Ok(encode_variant(decoded_sources[job.src_idx], job.fmt, job.jpeg_quality, job.asset)?)
+                    }
+                } catch {
+                    ae => .Err(ae)
+                }
+                move r
             }
-            let p_idx = encode_jobs[ei].img_idx
-            let s_idx = encode_jobs[ei].slot_idx
-            let cache_path = prepared[p_idx].slots[s_idx].cache_path.clone()
-            let _ = try {
-                write_fast_bytes(cache_path, enc.view_of())?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
+            for ni in 0u64..native_indices.len() {
+                let ei = native_indices[ni]
+                let enc = match e_outs[ni] {
+                    .Ok(ref_bytes) => ref_bytes.clone()
+                    .Err(ae) => fail ae.clone()
+                }
+                let p_idx = encode_jobs[ei].img_idx
+                let s_idx = encode_jobs[ei].slot_idx
+                let cache_path = prepared[p_idx].slots[s_idx].cache_path.clone()
+                let _ = try {
+                    write_fast_bytes(cache_path, enc.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                prepared[p_idx].slots[s_idx].encoded = .Some(move enc)
             }
-            prepared[p_idx].slots[s_idx].encoded = .Some(move enc)
+        }
+
+        for ei in ext_indices {
+            let job = encode_jobs[ei]
+            let p_idx = job.img_idx
+            let s_idx = job.slot_idx
+            let qual = if job.fmt == "avif" { reg.avif_quality } else { reg.webp_quality }
+            let tag = "${prepared[p_idx].source_hash}-${prepared[p_idx].slots[s_idx].tw}-$ei"
+            let ext_opt = if job.resampled_idx >= 0 {
+                encode_external_image(resampled_imgs[job.resampled_idx.to_u64()], job.fmt, qual, img_cache_dir, tag)
+            } else {
+                encode_external_image(decoded_sources[job.src_idx], job.fmt, qual, img_cache_dir, tag)
+            }
+            let final_enc_opt: Option<Vec<u8>> = match move ext_opt {
+                .Some(b) => .Some(move b)
+                .None => {
+                    if job.fmt == "webp" {
+                        // Seamless fallback to native Blood pkg/image WebP encoder
+                        let fb = if job.resampled_idx >= 0 {
+                            encode_variant(resampled_imgs[job.resampled_idx.to_u64()], "webp", job.jpeg_quality, job.asset)?
+                        } else {
+                            encode_variant(decoded_sources[job.src_idx], "webp", job.jpeg_quality, job.asset)?
+                        }
+                        .Some(move fb)
+                    } else {
+                        // avifenc unavailable: skip AVIF variant cleanly so other formats/original still render
+                        .None
+                    }
+                }
+            }
+            if final_enc_opt is .Some(enc) {
+                let cache_path = prepared[p_idx].slots[s_idx].cache_path.clone()
+                let _ = try {
+                    write_fast_bytes(cache_path, enc.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                prepared[p_idx].slots[s_idx].encoded = .Some(move enc)
+            }
         }
     }
 
@@ -677,7 +819,7 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
                     height: th,
                     format: fmt.clone(),
                     mime: ext_to_mime(fmt),
-                    url: "/$out_rel",
+                    url: marrow.config.prefix_base_path(reg.base_path, "/$out_rel"),
                     out_rel: move out_rel,
                 })
                 continue
@@ -697,7 +839,7 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
                     height: th,
                     format: fmt.clone(),
                     mime: ext_to_mime(fmt),
-                    url: "/$out_rel",
+                    url: marrow.config.prefix_base_path(reg.base_path, "/$out_rel"),
                     out_rel: move out_rel,
                 })
             }
@@ -725,7 +867,7 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
     }
 }
 
-pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<u32>, formats_override: Vec<str>) -> ProcessedImage needs { std.sys.Fs, std.tasks.Tasks } fails { AssetError } {
+pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<u32>, formats_override: Vec<str>) -> ProcessedImage needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { AssetError } {
     let memo_key = make_image_memo_key(src_rel, widths_override.view_of(), formats_override.view_of())
     if reg.processed_images.lookup(memo_key) is .Some(existing) {
         return existing
