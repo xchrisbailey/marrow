@@ -1210,3 +1210,48 @@ tags = true
         assert post_a.contains("<span>Post B</span>")
     }
 }
+
+test "phase 5: streaming save_manifest and load_manifest roundtrip" {
+    provide { std.sys.MemFs } {
+        let m = marrow.graph.BuildManifest {
+            version: 2u64,
+            config_hash: "deadbeef",
+            pages: [
+                marrow.graph.PageRecord {
+                    source_path: "/site/content/posts/a.md",
+                    out_rel: "posts/a/index.html",
+                    url_path: "/posts/a/",
+                    frontmatter_hash: "11111111",
+                    body_hash: "22222222",
+                    output_hash: "33333333",
+                    checked_layouts: ["posts/single", "html"],
+                    used_partials: ["header"],
+                    used_data_keys: ["projects"],
+                    used_collections: true,
+                    asset_deps: ["/site/assets/app.css"],
+                },
+            ],
+            outputs: ["index.html", "posts/a/index.html"],
+        }
+        marrow.graph.save_manifest("/site", m)
+        let loaded = marrow.graph.load_manifest("/site")
+        assert loaded.is_some()
+        let .Some(lm) = loaded else { return }
+        assert lm.version == 2u64
+        assert lm.config_hash == "deadbeef"
+        assert lm.pages.len() == 1u64
+        let lp = lm.pages[0]
+        assert lp.source_path == "/site/content/posts/a.md"
+        assert lp.out_rel == "posts/a/index.html"
+        assert lp.url_path == "/posts/a/"
+        assert lp.frontmatter_hash == "11111111"
+        assert lp.body_hash == "22222222"
+        assert lp.output_hash == "33333333"
+        assert lp.checked_layouts.len() == 2u64 && lp.checked_layouts[0] == "posts/single"
+        assert lp.used_partials.len() == 1u64 && lp.used_partials[0] == "header"
+        assert lp.used_data_keys.len() == 1u64 && lp.used_data_keys[0] == "projects"
+        assert lp.used_collections
+        assert lp.asset_deps.len() == 1u64 && lp.asset_deps[0] == "/site/assets/app.css"
+        assert lm.outputs.len() == 2u64 && lm.outputs[1] == "posts/a/index.html"
+    }
+}

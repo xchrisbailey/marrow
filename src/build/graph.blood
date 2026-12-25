@@ -118,6 +118,79 @@ pub fn manifest_from_value(v: marrow.value.Value) -> BuildManifest {
     m
 }
 
+priv fn cursor_to_str_vec(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let cur = c
+    let out: Vec<str> = []
+    while cur.next_elem()? is .Some(el) {
+        out.push(el.as_str()?)
+    }
+    out
+}
+
+priv fn parse_manifest_cursor(src: [u8]) -> BuildManifest fails { std.json.Bad } {
+    let m = BuildManifest {}
+    let cur = std.json.Cursor.new(src)
+    while cur.next_field()? is .Some(fld) {
+        let key = std.text.from_utf8_slice(fld.key_raw) ?? ""
+        if key == "version" {
+            let v = fld.value.as_u64()?
+            if v > 0u64 {
+                m.version = v
+            }
+        } else if key == "config_hash" {
+            m.config_hash = fld.value.as_str()?
+        } else if key == "pages" {
+            let pc = fld.value
+            while pc.next_elem()? is .Some(item) {
+                let rec = PageRecord {
+                    source_path: "",
+                    out_rel: "",
+                    url_path: "",
+                    frontmatter_hash: "",
+                    body_hash: "",
+                    output_hash: "",
+                    checked_layouts: [],
+                    used_partials: [],
+                    used_data_keys: [],
+                    used_collections: false,
+                    asset_deps: [],
+                }
+                let ic = item
+                while ic.next_field()? is .Some(pf) {
+                    let pk = std.text.from_utf8_slice(pf.key_raw) ?? ""
+                    if pk == "source_path" {
+                        rec.source_path = pf.value.as_str()?
+                    } else if pk == "out_rel" {
+                        rec.out_rel = pf.value.as_str()?
+                    } else if pk == "url_path" {
+                        rec.url_path = pf.value.as_str()?
+                    } else if pk == "frontmatter_hash" {
+                        rec.frontmatter_hash = pf.value.as_str()?
+                    } else if pk == "body_hash" {
+                        rec.body_hash = pf.value.as_str()?
+                    } else if pk == "output_hash" {
+                        rec.output_hash = pf.value.as_str()?
+                    } else if pk == "checked_layouts" {
+                        rec.checked_layouts = cursor_to_str_vec(pf.value)?
+                    } else if pk == "used_partials" {
+                        rec.used_partials = cursor_to_str_vec(pf.value)?
+                    } else if pk == "used_data_keys" {
+                        rec.used_data_keys = cursor_to_str_vec(pf.value)?
+                    } else if pk == "used_collections" {
+                        rec.used_collections = pf.value.as_bool()?
+                    } else if pk == "asset_deps" {
+                        rec.asset_deps = cursor_to_str_vec(pf.value)?
+                    }
+                }
+                m.pages.push(move rec)
+            }
+        } else if key == "outputs" {
+            m.outputs = cursor_to_str_vec(fld.value)?
+        }
+    }
+    m
+}
+
 pub fn load_manifest(root: str) -> Option<BuildManifest> needs { std.sys.Fs } {
     let path = std.path.join(root, ".marrow/cache/manifest.json")
     let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
@@ -130,22 +203,69 @@ pub fn load_manifest(root: str) -> Option<BuildManifest> needs { std.sys.Fs } {
         std.sys.IoError { .. } => return .None
         std.Malformed { .. } => return .None
     }
-    let val = try {
-        marrow.value.parse_json(text)?
+    let raw: [u8] = text
+    try {
+        .Some(parse_manifest_cursor(raw)?)
     } catch {
-        marrow.value.ParseError { .. } => return .None
+        std.json.Bad { .. } => .None
     }
-    .Some(manifest_from_value(val))
+}
+
+priv fn push_json_str_vec(xs: [str], mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for i in 0u64..xs.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        std.json.push_str_with(mut out, xs[i], std.json.PutStrOptions {})
+    }
+    out.push_byte(']')
 }
 
 pub fn save_manifest(root: str, m: BuildManifest) needs { std.sys.Fs } {
     let cache_dir = std.path.join(root, ".marrow/cache")
     let path = std.path.join(cache_dir, "manifest.json")
-    let json = marrow.value.to_json(manifest_to_value(m))
-    let bytes = std.bytes.of_str(json)
+    let out = std.bytes.Bytes.with_capacity(256u64 + m.pages.len() * 256u64)
+    out.push_str("{\"version\":")
+    out.push_u64(m.version)
+    out.push_str(",\"config_hash\":")
+    std.json.push_str_with(mut out, m.config_hash, std.json.PutStrOptions {})
+    out.push_str(",\"pages\":[")
+    for i in 0u64..m.pages.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let p = m.pages[i]
+        out.push_str("{\"source_path\":")
+        std.json.push_str_with(mut out, p.source_path, std.json.PutStrOptions {})
+        out.push_str(",\"out_rel\":")
+        std.json.push_str_with(mut out, p.out_rel, std.json.PutStrOptions {})
+        out.push_str(",\"url_path\":")
+        std.json.push_str_with(mut out, p.url_path, std.json.PutStrOptions {})
+        out.push_str(",\"frontmatter_hash\":")
+        std.json.push_str_with(mut out, p.frontmatter_hash, std.json.PutStrOptions {})
+        out.push_str(",\"body_hash\":")
+        std.json.push_str_with(mut out, p.body_hash, std.json.PutStrOptions {})
+        out.push_str(",\"output_hash\":")
+        std.json.push_str_with(mut out, p.output_hash, std.json.PutStrOptions {})
+        out.push_str(",\"checked_layouts\":")
+        push_json_str_vec(p.checked_layouts.view_of(), mut out)
+        out.push_str(",\"used_partials\":")
+        push_json_str_vec(p.used_partials.view_of(), mut out)
+        out.push_str(",\"used_data_keys\":")
+        push_json_str_vec(p.used_data_keys.view_of(), mut out)
+        out.push_str(",\"used_collections\":")
+        if p.used_collections { out.push_str("true") } else { out.push_str("false") }
+        out.push_str(",\"asset_deps\":")
+        push_json_str_vec(p.asset_deps.view_of(), mut out)
+        out.push_byte('}')
+    }
+    out.push_str("],\"outputs\":")
+    push_json_str_vec(m.outputs.view_of(), mut out)
+    out.push_byte('}')
     let _ = try {
         std.sys.Fs.make_dir_all(cache_dir)?
-        marrow.util.write_fast_bytes(path, bytes.view_of())?
+        marrow.util.write_fast_bytes(path, out.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false
