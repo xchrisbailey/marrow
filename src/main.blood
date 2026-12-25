@@ -46,6 +46,17 @@ pub enum Cli {
         @cli.Command(long: "open", help: "Open the dev server URL in the default browser")
         open: bool,
     },
+    /// Publish or unpublish a content file by flipping its frontmatter draft flag.
+    Publish {
+        @cli.Command(positional: true, help: "Target content path (e.g. posts/my-post)")
+        target: str,
+        @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
+        root: str,
+        @cli.Command(long: "unpublish", help: "Set draft: true instead of draft: false")
+        unpublish: bool,
+        @cli.Command(long: "bump-date", alias: "today", help: "Update frontmatter date to today (UTC)")
+        bump_date: bool,
+    },
     /// Scaffold a new content file from an archetype.
     New {
         @cli.Command(positional: true, help: "Target content path (e.g. posts/my-post)")
@@ -54,6 +65,16 @@ pub enum Cli {
         root: str,
         @cli.Command(short: "t", long: "title", help: "Page title (defaults to humanized slug)", default: "")
         title: str,
+        @cli.Command(long: "tags", help: "Comma-separated tags (e.g. blood,perf)", default: "")
+        tags: str,
+        @cli.Command(long: "archetype", help: "Explicit archetype name override", default: "")
+        archetype: str,
+        @cli.Command(long: "bundle", help: "Create a leaf page bundle (<target>/index.md)")
+        bundle: bool,
+        @cli.Command(long: "publish", help: "Create with draft: false instead of draft: true")
+        publish: bool,
+        @cli.Command(long: "edit", help: "Open created file in $$VISUAL or $$EDITOR")
+        edit: bool,
         @cli.Command(long: "force", help: "Overwrite existing file if present")
         force: bool,
     },
@@ -62,11 +83,49 @@ pub enum Cli {
         @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
         root: str,
     },
-    /// Scaffold a minimal Marrow project directory.
+    /// Scaffold a starter Marrow project directory.
     Init {
         @cli.Command(positional: true, help: "Target directory", default: ".")
         dir: str,
+        @cli.Command(long: "template", help: "Starter template: minimal, blog, or docs", default: "minimal")
+        template: str,
+        @cli.Command(short: "t", long: "title", help: "Site title (defaults to directory name)", default: "")
+        title: str,
+        @cli.Command(long: "git", help: "Initialize a git repository in the new project")
+        git: bool,
+        @cli.Command(long: "force", help: "Allow writing into a non-empty directory")
+        force: bool,
     },
+}
+
+priv fn open_in_editor(path: str) needs { std.sys.Env, std.sys.Process } {
+    let editor = match std.sys.Env.var("VISUAL") {
+        .Some(v) => if !v.trim().is_empty() { v.trim() } else { "" }
+        .None => ""
+    }
+    if editor.is_empty() {
+        editor = match std.sys.Env.var("EDITOR") {
+            .Some(v) => if !v.trim().is_empty() { v.trim() } else { "" }
+            .None => ""
+        }
+    }
+    if editor.is_empty() {
+        return
+    }
+    let cmd = std.sys.Command {
+        program: editor,
+        args: [path.clone()],
+        cwd: "",
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 0u64,
+    }
+    let _ = try {
+        let _ = std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
 }
 
 priv fn println_out(s: str) needs { std.sys.Stdio } {
@@ -79,7 +138,7 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
     }
 }
 
-pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, http.Client } {
+pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, http.Client } {
     match cmd {
         .Build { root, out, minify, drafts, clean, strict, compress } => {
             let opts = marrow.builder.BuildOptions {
@@ -150,22 +209,48 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
                 }
             }
         }
-        .New { target, root, title, force } => {
-            let nopts = marrow.scaffold.NewOptions {
+        .Publish { target, root, unpublish, bump_date } => {
+            let popts = marrow.scaffold.PublishOptions {
                 root: root.clone(),
                 target: target.clone(),
-                title: title.clone(),
-                force: force,
+                unpublish: unpublish,
+                bump_date: bump_date,
             }
-            let created = try {
-                marrow.scaffold.new_content(nopts)?
+            let updated = try {
+                marrow.scaffold.publish_content(popts)?
             } catch {
                 e => {
                     std.sys.Stdio.eprintln("error: ${e.format()}")
                     return 1u8
                 }
             }
-            println_out("created $created")
+            let verb = if unpublish { "unpublished" } else { "published" }
+            println_out("$verb $updated")
+            0u8
+        }
+        .New { target, root, title, tags, archetype, bundle, publish, edit, force } => {
+            let nopts = marrow.scaffold.NewOptions {
+                root: root.clone(),
+                target: target.clone(),
+                title: title.clone(),
+                force: force,
+                bundle: bundle,
+                publish: publish,
+                tags: tags.clone(),
+                archetype: archetype.clone(),
+            }
+            let res = try {
+                marrow.scaffold.new_content_detailed(nopts)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    return 1u8
+                }
+            }
+            println_out("created ${res.file_path} -> ${res.url_path}")
+            if edit {
+                open_in_editor(res.file_path)
+            }
             0u8
         }
         .Clean { root } => {
@@ -184,20 +269,37 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
             println_out("marrow cleaned $root")
             0u8
         }
-        .Init { dir } => {
-            let ok = try {
-                marrow.scaffold.init_site(dir)?
-                true
+        .Init { dir, template, title, git, force } => {
+            let tpl = try {
+                marrow.scaffold.parse_init_template(template)?
             } catch {
                 e => {
                     std.sys.Stdio.eprintln("error: ${e.format()}")
-                    false
+                    return 1u8
                 }
             }
-            if !ok {
-                return 1u8
+            let iopts = marrow.scaffold.InitOptions {
+                dir: dir.clone(),
+                template: tpl,
+                title: title.clone(),
+                force: force,
+                git_init: git,
             }
-            println_out("marrow initialized starter site in $dir")
+            let created = try {
+                marrow.scaffold.init_site_with_opts(iopts)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    return 1u8
+                }
+            }
+            println_out("marrow initialized $template site in $dir (${created.len()} files)")
+            println_out("")
+            println_out("Next steps:")
+            if dir != "." && dir != "./" {
+                println_out("  cd $dir")
+            }
+            println_out("  marrow dev --open")
             0u8
         }
     }

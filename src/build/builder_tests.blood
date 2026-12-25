@@ -199,7 +199,7 @@ test "dev mode includes drafts and injects live-reload script" {
 
 test "init_site, build_site, and clean_site roundtrip" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
-        marrow.scaffold.init_site("/starter")?
+        let _ = marrow.scaffold.init_site_with_opts(marrow.scaffold.InitOptions { dir: "/starter", today_override: "2026-12-24" })?
         let rep = build_site(BuildOptions { root: "/starter", today_override: "2026-12-24" })?
         assert rep.pages_rendered == 2u64
         assert rep.feeds_written == 1u64
@@ -1006,7 +1006,7 @@ test "v3 phase 6: marrow new archetypes, built-in fallback, and overwrite protec
         std.sys.Fs.make_dir_all("/p6/archetypes")?
         std.sys.write_text("/p6/archetypes/posts.md", "---\ntitle: \"{{ title }}\"\nslug: \"{{ slug }}\"\ndate: {{ date }}\nsection: {{ section }}\n---\n\nCustom post archetype.\n")?
 
-        let p1 = marrow.scaffold.new_content(marrow.scaffold.NewOptions { root: "/p6", target: "posts/hello-world", today_override: "2026-12-25" })?
+        let p1 = marrow.scaffold.new_content_detailed(marrow.scaffold.NewOptions { root: "/p6", target: "posts/hello-world", today_override: "2026-12-25" })?.file_path
         assert p1 == "/p6/content/posts/hello-world.md"
         let body1 = std.sys.Fs.read_text(p1)?
         assert body1.contains("title: \"Hello World\"")
@@ -1017,7 +1017,7 @@ test "v3 phase 6: marrow new archetypes, built-in fallback, and overwrite protec
 
         // Refuses overwrite without --force
         let blocked = try {
-            let _ = marrow.scaffold.new_content(marrow.scaffold.NewOptions { root: "/p6", target: "posts/hello-world", today_override: "2026-12-25" })?
+            let _ = marrow.scaffold.new_content_detailed(marrow.scaffold.NewOptions { root: "/p6", target: "posts/hello-world", today_override: "2026-12-25" })?
             false
         } catch {
             marrow.scaffold.ScaffoldError { stage, message } => stage == "new" && message.contains("--force")
@@ -1025,12 +1025,12 @@ test "v3 phase 6: marrow new archetypes, built-in fallback, and overwrite protec
         assert blocked
 
         // Succeeds with --force and custom --title
-        let p1_force = marrow.scaffold.new_content(marrow.scaffold.NewOptions { root: "/p6", target: "posts/hello-world", title: "Custom Title", force: true, today_override: "2026-12-25" })?
+        let p1_force = marrow.scaffold.new_content_detailed(marrow.scaffold.NewOptions { root: "/p6", target: "posts/hello-world", title: "Custom Title", force: true, today_override: "2026-12-25" })?.file_path
         let body1_f = std.sys.Fs.read_text(p1_force)?
         assert body1_f.contains("title: \"Custom Title\"")
 
         // Built-in fallback when no section or default archetype matches
-        let p2 = marrow.scaffold.new_content(marrow.scaffold.NewOptions { root: "/p6", target: "notes/quick-note", today_override: "2026-12-25" })?
+        let p2 = marrow.scaffold.new_content_detailed(marrow.scaffold.NewOptions { root: "/p6", target: "notes/quick-note", today_override: "2026-12-25" })?.file_path
         let body2 = std.sys.Fs.read_text(p2)?
         assert body2.contains("title: \"Quick Note\"")
         assert body2.contains("date: 2026-12-25")
@@ -1253,5 +1253,112 @@ test "phase 5: streaming save_manifest and load_manifest roundtrip" {
         assert lp.used_collections
         assert lp.asset_deps.len() == 1u64 && lp.asset_deps[0] == "/site/assets/app.css"
         assert lm.outputs.len() == 2u64 && lm.outputs[1] == "posts/a/index.html"
+    }
+}
+
+test "qol phase 1: init templates (blog, docs), non-empty guard, new flags, and publish" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        // 1. Blog template builds cleanly with tags & RSS
+        let _ = marrow.scaffold.init_site_with_opts(marrow.scaffold.InitOptions {
+            dir: "/my-blog",
+            template: .Blog,
+            today_override: "2026-12-25",
+        })?
+        assert std.sys.Fs.exists("/my-blog/.gitignore")?
+        assert std.sys.Fs.exists("/my-blog/archetypes/posts.md")?
+        let blog_rep = build_site(BuildOptions { root: "/my-blog", today_override: "2026-12-25" })?
+        assert blog_rep.pages_rendered >= 6u64
+        assert blog_rep.feeds_written == 1u64
+        let blog_home = std.sys.Fs.read_text("/my-blog/public/index.html")?
+        assert blog_home.contains("My Blog")
+        assert blog_home.contains("/posts/hello/")
+
+        // Non-empty directory guard refuses without --force
+        let blocked = try {
+            let _ = marrow.scaffold.init_site_with_opts(marrow.scaffold.InitOptions {
+                dir: "/my-blog",
+                template: .Minimal,
+                today_override: "2026-12-25",
+            })?
+            false
+        } catch {
+            marrow.scaffold.ScaffoldError { stage, message } => stage == "init" && message.contains("--force")
+        }
+        assert blocked
+
+        // 2. Docs template builds cleanly with search index
+        let _ = marrow.scaffold.init_site_with_opts(marrow.scaffold.InitOptions {
+            dir: "/my-docs",
+            template: .Docs,
+            title: "Widget Docs",
+            today_override: "2026-12-25",
+        })?
+        let docs_rep = build_site(BuildOptions { root: "/my-docs", today_override: "2026-12-25" })?
+        assert docs_rep.pages_rendered == 3u64
+        assert std.sys.Fs.exists("/my-docs/public/search-index.json")?
+        let docs_start = std.sys.Fs.read_text("/my-docs/public/docs/getting-started/index.html")?
+        assert docs_start.contains("Widget Docs")
+
+        // 3. New with --bundle, --tags, --publish, and custom archetype
+        let nres = marrow.scaffold.new_content_detailed(marrow.scaffold.NewOptions {
+            root: "/my-blog",
+            target: "posts/photo-essay",
+            tags: "photos, travel",
+            bundle: true,
+            publish: true,
+            today_override: "2026-12-25",
+        })?
+        assert nres.file_path == "/my-blog/content/posts/photo-essay/index.md"
+        assert nres.url_path == "/posts/photo-essay/"
+        let nb = std.sys.Fs.read_text(nres.file_path)?
+        assert nb.contains("title: \"Photo Essay\"")
+        assert nb.contains("draft: false")
+        assert nb.contains("tags: [photos, travel]")
+
+        // Extension-aware archetype for .hbs
+        std.sys.write_text("/my-blog/archetypes/pages.hbs", "---\ntitle: \"{{ title }}\"\ndraft: {{ draft }}\n---\n<section>{{ title }}</section>")?
+        let hres = marrow.scaffold.new_content_detailed(marrow.scaffold.NewOptions {
+            root: "/my-blog",
+            target: "pages/about.hbs",
+            today_override: "2026-12-25",
+        })?
+        let hb = std.sys.Fs.read_text(hres.file_path)?
+        assert hb.contains("<section>About</section>")
+
+        // 4. Publish, unpublish, bump date, and insert missing draft:
+        let draft_res = marrow.scaffold.new_content_detailed(marrow.scaffold.NewOptions {
+            root: "/my-blog",
+            target: "posts/upcoming",
+            today_override: "2026-01-01",
+        })?
+        let p_path = marrow.scaffold.publish_content(marrow.scaffold.PublishOptions {
+            root: "/my-blog",
+            target: "posts/upcoming",
+            bump_date: true,
+            today_override: "2026-12-25",
+        })?
+        assert p_path == draft_res.file_path
+        let pub_text = std.sys.Fs.read_text(p_path)?
+        assert pub_text.contains("draft: false")
+        assert pub_text.contains("date: 2026-12-25")
+
+        let _ = marrow.scaffold.publish_content(marrow.scaffold.PublishOptions {
+            root: "/my-blog",
+            target: "posts/upcoming",
+            unpublish: true,
+            today_override: "2026-12-25",
+        })?
+        let unpub_text = std.sys.Fs.read_text(p_path)?
+        assert unpub_text.contains("draft: true")
+
+        std.sys.write_text("/my-blog/content/posts/no-draft.md", "---\ntitle: No Draft\n---\n\nKeep body verbatim.\n")?
+        let _ = marrow.scaffold.publish_content(marrow.scaffold.PublishOptions {
+            root: "/my-blog",
+            target: "posts/no-draft",
+            today_override: "2026-12-25",
+        })?
+        let nd_text = std.sys.Fs.read_text("/my-blog/content/posts/no-draft.md")?
+        assert nd_text.contains("draft: false")
+        assert nd_text.contains("Keep body verbatim.\n")
     }
 }
