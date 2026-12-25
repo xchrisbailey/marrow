@@ -338,3 +338,96 @@ test "phase C: page toc, word_count, reading_time, auto-excerpt, prev/next, and 
         assert second_v2.contains("<aside class=\"v2-warn\">Heads Up</aside>")
     }
 }
+
+test "phase D: pagination, auto taxonomies, from_data routes, and aliases + _redirects" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/pd/content/posts")?
+        std.sys.Fs.make_dir_all("/pd/content/platform")?
+        std.sys.Fs.make_dir_all("/pd/layouts/tags")?
+        std.sys.Fs.make_dir_all("/pd/data")?
+
+        std.sys.write_text("/pd/marrow.toml", """
+[site]
+title = "PhaseD"
+url = "https://phased.test/"
+
+[redirects]
+file = true
+""")?
+        std.sys.write_text("/pd/data/projects.json", """
+{
+  "platformOptions": [
+    { "value": "mac", "label": "macOS" },
+    { "value": "iphone", "label": "iPhone" },
+    { "value": "web", "label": "Web" }
+  ]
+}
+""")?
+        std.sys.write_text("/pd/layouts/html.hbs", "<!doctype html><html><head><title>{{ $$page.title }}</title></head><body>{{{ $$page.content }}}</body></html>")?
+        std.sys.write_text("/pd/layouts/tags/list.hbs", "<ul class=\"tags\">{{#each $$terms as t}}<li><a href=\"{{ t.path }}\">{{ t.name }}:{{ t.count }}</a></li>{{/each}}</ul>")?
+        std.sys.write_text("/pd/layouts/tags/single.hbs", "<h1>Tag {{ $$term.name }}</h1><ul>{{#each $$term.pages as p}}<li>{{ p.title }}</li>{{/each}}</ul>")?
+
+        // Data-driven route template -> 3 pages
+        std.sys.write_text("/pd/content/platform/item.hbs", "---\nfrom_data: \"projects.platformOptions\"\npermalink: \"/platform/{{ item.value }}/\"\ntitle: \"{{ item.label }}\"\n---\n<p>Platform {{ item.label }} ({{ index }})</p>")?
+
+        // Paginated section index -> 5 posts with paginate_by: 2 => 3 pages (/posts/, /posts/page/2/, /posts/page/3/)
+        std.sys.write_text("/pd/content/posts/index.hbs", "---\ntitle: Posts\npaginate_by: 2\n---\n<section data-p=\"{{ $$paginator.page }}/{{ $$paginator.total_pages }}\" data-total=\"{{ $$paginator.total_items }}\">{{#each $$paginator.items as post}}<span>{{ post.title }}</span>{{/each}}{{#if $$paginator.prev_url}}<a class=\"prev\" href=\"{{ $$paginator.prev_url }}\">Prev</a>{{/if}}{{#if $$paginator.next_url}}<a class=\"next\" href=\"{{ $$paginator.next_url }}\">Next</a>{{/if}}</section>")?
+
+        std.sys.write_text("/pd/content/posts/p1.md", "---\ntitle: P1\ndate: 2026-01-01\ntags: [Blood, SSG]\naliases: [\"/old-p1/\", \"/legacy.html\"]\n---\nOne")?
+        std.sys.write_text("/pd/content/posts/p2.md", "---\ntitle: P2\ndate: 2026-01-02\ntags: [Blood]\n---\nTwo")?
+        std.sys.write_text("/pd/content/posts/p3.md", "---\ntitle: P3\ndate: 2026-01-03\ntags: [Web]\n---\nThree")?
+        std.sys.write_text("/pd/content/posts/p4.md", "---\ntitle: P4\ndate: 2026-01-04\ntags: [Blood]\n---\nFour")?
+        std.sys.write_text("/pd/content/posts/p5.md", "---\ntitle: P5\ndate: 2026-01-05\ntags: [SSG]\n---\nFive")?
+
+        let rep = build_site(BuildOptions { root: "/pd", today_override: "2026-12-24" })?
+        assert rep.pages_rendered == 15u64
+
+        // 1. Verify data-driven routes
+        let mac = std.sys.Fs.read_text("/pd/public/platform/mac/index.html")?
+        assert mac.contains("<title>macOS</title>")
+        assert mac.contains("<p>Platform macOS (0)</p>")
+        let web = std.sys.Fs.read_text("/pd/public/platform/web/index.html")?
+        assert web.contains("<title>Web</title>")
+        assert web.contains("<p>Platform Web (2)</p>")
+
+        // 2. Verify pagination (newest first: P5,P4 on p1; P3,P2 on p2; P1 on p3)
+        let pg1 = std.sys.Fs.read_text("/pd/public/posts/index.html")?
+        assert pg1.contains("data-p=\"1/3\" data-total=\"5\"")
+        assert pg1.contains("<span>P5</span><span>P4</span>")
+        assert !pg1.contains("class=\"prev\"")
+        assert pg1.contains("class=\"next\" href=\"/posts/page/2/\"")
+
+        let pg2 = std.sys.Fs.read_text("/pd/public/posts/page/2/index.html")?
+        assert pg2.contains("data-p=\"2/3\" data-total=\"5\"")
+        assert pg2.contains("<span>P3</span><span>P2</span>")
+        assert pg2.contains("class=\"prev\" href=\"/posts/\"")
+        assert pg2.contains("class=\"next\" href=\"/posts/page/3/\"")
+
+        let pg3 = std.sys.Fs.read_text("/pd/public/posts/page/3/index.html")?
+        assert pg3.contains("data-p=\"3/3\" data-total=\"5\"")
+        assert pg3.contains("<span>P1</span>")
+        assert pg3.contains("class=\"prev\" href=\"/posts/page/2/\"")
+        assert !pg3.contains("class=\"next\"")
+
+        // 3. Verify auto-generated taxonomy pages
+        let tags_list = std.sys.Fs.read_text("/pd/public/tags/index.html")?
+        assert tags_list.contains("href=\"/tags/blood/\">Blood:3</a>")
+        assert tags_list.contains("href=\"/tags/ssg/\">SSG:2</a>")
+        assert tags_list.contains("href=\"/tags/web/\">Web:1</a>")
+        let blood_tag = std.sys.Fs.read_text("/pd/public/tags/blood/index.html")?
+        assert blood_tag.contains("<h1>Tag Blood</h1>")
+        assert blood_tag.contains("<li>P4</li>")
+        assert blood_tag.contains("<li>P2</li>")
+        assert blood_tag.contains("<li>P1</li>")
+
+        // 4. Verify aliases HTML redirect stubs + _redirects file
+        let old_p1 = std.sys.Fs.read_text("/pd/public/old-p1/index.html")?
+        assert old_p1.contains("http-equiv=\"refresh\" content=\"0; url=/posts/p1/\"")
+        assert old_p1.contains("rel=\"canonical\" href=\"https://phased.test/posts/p1/\"")
+        let legacy = std.sys.Fs.read_text("/pd/public/legacy.html")?
+        assert legacy.contains("url=/posts/p1/")
+        let redirects = std.sys.Fs.read_text("/pd/public/_redirects")?
+        assert redirects.contains("/old-p1/ /posts/p1/ 301")
+        assert redirects.contains("/legacy.html /posts/p1/ 301")
+    }
+}

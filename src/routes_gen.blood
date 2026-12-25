@@ -1,0 +1,558 @@
+namespace marrow.builder
+
+priv fn render_mini_template(
+    tpl: str,
+    source_name: str,
+    extra: marrow.value.Value,
+    parsed_partials: Map<str, Vec<marrow.template.Node>>,
+) -> str fails { BuildError } {
+    if !tpl.contains("{{") {
+        return tpl.clone()
+    }
+    let nodes = try {
+        marrow.template.parse_template(tpl, source_name)?
+    } catch {
+        te => fail BuildError { stage: "routes", message: te.format() }
+    }
+    let locals = marrow.template.PageLocals {
+        page: marrow.value.empty_obj(),
+        page_content: "",
+        has_page_content: false,
+        section: marrow.value.from_list([]),
+        extra: extra.clone(),
+    }
+    let out = try {
+        marrow.template.render_parsed(
+            nodes.view_of(),
+            source_name,
+            marrow.value.empty_obj(),
+            locals,
+            parsed_partials,
+            tpl.len() + 32u64,
+        )?
+    } catch {
+        te => fail BuildError { stage: "routes", message: te.format() }
+    }
+    out.html
+}
+
+priv fn top_data_key(path: str) -> str {
+    let dot_opt: Option<u64> = try {
+        .Some(path.find(".")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    match dot_opt {
+        .Some(at) => {
+            let v: view str = path[0..at]
+            v.to_owned()
+        }
+        .None => path.clone()
+    }
+}
+
+priv fn default_item_slug(item: marrow.value.Value, idx: u64) -> str {
+    for key in ["slug", "value", "id", "key", "name"] {
+        if item.get_view(key) is .Some(v) {
+            let s = v.to_display_str().trim()
+            if !s.is_empty() {
+                return marrow.markdown.slugify_heading(s)
+            }
+        }
+    }
+    let ns: str = ""
+    std.text.push_u64(mut ns, idx + 1u64)
+    ns
+}
+
+/// Expands template pages with `from_data` / `paginate_data` frontmatter into N concrete pages.
+pub fn expand_data_routes(
+    pages: Vec<marrow.router.PageEntry>,
+    data_root: marrow.value.Value,
+    site_url: str,
+    parsed_partials: Map<str, Vec<marrow.template.Node>>,
+) -> Vec<marrow.router.PageEntry> fails { BuildError } {
+    let out: Vec<marrow.router.PageEntry> = []
+    let seen_outputs: Map<str, str> = Map.new()
+
+    for page in pages {
+        if page.from_data.is_empty() {
+            seen_outputs.insert(page.out_rel.clone(), page.source_path.clone())
+            out.push(page.clone())
+            continue
+        }
+
+        let items: Vec<marrow.value.Value> = match data_root.get_path_view(page.from_data) {
+            .Some(v) => match v {
+                .List { items: xs } => xs.clone()
+                .Obj { entries } => {
+                    let list: Vec<marrow.value.Value> = []
+                    for e in entries {
+                        let o = marrow.value.empty_obj()
+                        o.set("key", marrow.value.from_str(e.key.clone()))
+                        o.set("value", e.value.clone())
+                        list.push(move o)
+                    }
+                    move list
+                }
+                _ => fail BuildError {
+                    stage: "routes",
+                    message: "from_data '${page.from_data}' in ${page.rel_path} did not resolve to a list or object",
+                }
+            }
+            .None => fail BuildError {
+                stage: "routes",
+                message: "from_data '${page.from_data}' in ${page.rel_path} not found in data/",
+            }
+        }
+
+        let dkey = top_data_key(page.from_data)
+        for idx in 0u64..items.len() {
+            let item = items[idx].clone()
+            let extra = marrow.value.empty_obj()
+            extra.set("item", item.clone())
+            extra.set("$$item", item.clone())
+            extra.set("index", marrow.value.from_int(idx.to_i64()))
+
+            let rendered_perm = if !page.raw_permalink.is_empty() {
+                render_mini_template(page.raw_permalink, page.rel_path, extra, parsed_partials)?
+            } else {
+                let islg = default_item_slug(item, idx)
+                if page.section.is_empty() { "/$islg/" } else { "/${page.section}/$islg/" }
+            }
+            let (url_path, out_rel, url) = marrow.router.permalink_to_paths(site_url, rendered_perm)
+            if seen_outputs.lookup(out_rel) is .Some(prev_src) {
+                fail BuildError {
+                    stage: "routes",
+                    message: "route collision for '$out_rel': $prev_src and ${page.source_path}",
+                }
+            }
+            seen_outputs.insert(out_rel.clone(), page.source_path.clone())
+
+            let title = render_mini_template(page.title, page.rel_path, extra, parsed_partials)?
+            let summary = render_mini_template(page.summary, page.rel_path, extra, parsed_partials)?
+            let slug = default_item_slug(item, idx)
+
+            let gen = page.clone()
+            gen.url_path = move url_path
+            gen.out_rel = move out_rel
+            gen.url = move url
+            gen.slug = move slug
+            gen.title = move title
+            gen.summary = move summary
+            gen.is_section_index = false
+            gen.from_data = ""
+            gen.extra_globals = move extra
+            gen.extra_data_keys = [dkey.clone()]
+            out.push(move gen)
+        }
+    }
+
+    out.sort_by { a, b => marrow.value.cmp_str(a.url_path, b.url_path) }
+    out
+}
+
+priv fn sort_pages_newest_first(mut list: Vec<marrow.router.PageEntry>) {
+    list.sort_by { a, b =>
+        let da = marrow.template.format_iso_date(a.date)
+        let db = marrow.template.format_iso_date(b.date)
+        let ord = marrow.value.cmp_str(db, da)
+        if ord != .Equal {
+            ord
+        } else {
+            marrow.value.cmp_str(a.url_path, b.url_path)
+        }
+    }
+}
+
+priv fn join_site_url(site_url: str, url_path: str) -> str {
+    let base = marrow.config.normalize_site_url(site_url)
+    if base.is_empty() {
+        return url_path.clone()
+    }
+    let stripped: view str = base[0..(base.len() - 1u64)]
+    if url_path.starts_with("/") {
+        "$stripped$url_path"
+    } else {
+        "$stripped/$url_path"
+    }
+}
+
+/// Generates `/tags/` and `/tags/<slug>/` taxonomy pages when `layouts/tags/list.hbs`,
+/// `layouts/tags/single.hbs`, or `[taxonomies] tags = true` is present.
+pub fn append_taxonomy_pages(
+    mut pages: Vec<marrow.router.PageEntry>,
+    cfg: marrow.config.Config,
+    tpl_store: marrow.layouts.TemplateStore,
+) {
+    let has_list_layout = tpl_store.layouts.contains("tags/list")
+    let has_single_layout = tpl_store.layouts.contains("tags/single")
+    if !has_list_layout && !has_single_layout && !cfg.taxonomies_tags {
+        return
+    }
+
+    let existing_urls: Set<str> = Set.new()
+    for p in pages {
+        existing_urls.insert(p.url_path.clone())
+    }
+
+    // Group non-index HTML pages by slugified tag
+    let slug_order: Vec<str> = []
+    let slug_name: Map<str, str> = Map.new()
+    let slug_pages: Map<str, Vec<marrow.router.PageEntry>> = Map.new()
+
+    for p in pages {
+        if !p.is_html || p.is_section_index {
+            continue
+        }
+        for raw_tag in p.tags {
+            let sl = marrow.markdown.slugify_heading(raw_tag)
+            if sl.is_empty() {
+                continue
+            }
+            match slug_pages.remove(sl) {
+                .Some(list) => {
+                    list.push(p.clone())
+                    slug_pages.insert(move sl, move list)
+                }
+                .None => {
+                    slug_order.push(sl.clone())
+                    slug_name.insert(sl.clone(), raw_tag.clone())
+                    slug_pages.insert(move sl, [p.clone()])
+                }
+            }
+        }
+    }
+
+    slug_order.sort_by { a, b => marrow.value.cmp_str(a, b) }
+
+    // Build Value representations for all tag terms
+    let terms_vals: Vec<marrow.value.Value> = []
+    let term_page_vals: Map<str, marrow.value.Value> = Map.new()
+
+    for sl in slug_order {
+        let name = slug_name.lookup(sl) ?? sl.clone()
+        let plist = slug_pages.lookup(sl) ?? []
+        sort_pages_newest_first(mut plist)
+        let pvals: Vec<marrow.value.Value> = Vec.with_capacity(plist.len())
+        for tp in plist {
+            pvals.push(marrow.router.page_to_value(tp, ""))
+        }
+        let tpath = "/tags/$sl/"
+        let turl = join_site_url(cfg.site.url, tpath)
+        let term_obj = marrow.value.empty_obj()
+        term_obj.set("name", marrow.value.from_str(name.clone()))
+        term_obj.set("slug", marrow.value.from_str(sl.clone()))
+        term_obj.set("path", marrow.value.from_str(move tpath))
+        term_obj.set("url", marrow.value.from_str(move turl))
+        term_obj.set("count", marrow.value.from_int(pvals.len().to_i64()))
+        term_obj.set("pages", marrow.value.from_list(move pvals))
+        term_page_vals.insert(sl.clone(), term_obj.clone())
+        terms_vals.push(move term_obj)
+    }
+
+    let want_list = has_list_layout || cfg.taxonomies_tags
+    let want_single = has_single_layout || cfg.taxonomies_tags
+
+    if want_list && !existing_urls.contains("/tags/") {
+        let tax_obj = marrow.value.empty_obj()
+        tax_obj.set("name", marrow.value.from_str("tags"))
+        tax_obj.set("terms", marrow.value.from_list(terms_vals.clone()))
+        let extra = marrow.value.empty_obj()
+        extra.set("$$taxonomy", move tax_obj)
+        extra.set("$$terms", marrow.value.from_list(move terms_vals))
+
+        let default_body = if has_list_layout {
+            ""
+        } else {
+            "<h1>Tags</h1><ul>{{#each $$terms as t}}<li><a href=\"{{ t.path }}\">{{ t.name }} ({{ t.count }})</a></li>{{/each}}</ul>"
+        }
+        let layout_key = if has_list_layout { "tags/list" } else { "" }
+
+        pages.push(marrow.router.PageEntry {
+            source_path: "<taxonomy:tags>",
+            rel_path: "tags/index.hbs",
+            out_rel: "tags/index.html",
+            url_path: "/tags/",
+            url: join_site_url(cfg.site.url, "/tags/"),
+            section: "tags",
+            slug: "tags",
+            kind: .Template,
+            is_html: true,
+            is_section_index: true,
+            title: "Tags",
+            summary: "",
+            date: "",
+            draft: false,
+            layout: layout_key,
+            tags: [],
+            params: marrow.value.empty_obj(),
+            body: default_body,
+            raw_frontmatter: "",
+            body_start_line: 1u64,
+            extra_globals: move extra,
+        })
+    }
+
+    if want_single {
+        for sl in slug_order {
+            let tpath = "/tags/$sl/"
+            if existing_urls.contains(tpath) {
+                continue
+            }
+            let name = slug_name.lookup(sl) ?? sl.clone()
+            let term_val = term_page_vals.lookup(sl) ?? marrow.value.empty_obj()
+            let extra = marrow.value.empty_obj()
+            extra.set("$$term", move term_val)
+
+            let default_body = if has_single_layout {
+                ""
+            } else {
+                "<h1>Tag: {{ $$term.name }}</h1><ul>{{#each $$term.pages as p}}<li><a href=\"{{ p.path }}\">{{ p.title }}</a></li>{{/each}}</ul>"
+            }
+            let layout_key = if has_single_layout { "tags/single" } else { "" }
+
+            pages.push(marrow.router.PageEntry {
+                source_path: "<taxonomy:tags/$sl>",
+                rel_path: "tags/$sl.hbs",
+                out_rel: "tags/$sl/index.html",
+                url_path: tpath.clone(),
+                url: join_site_url(cfg.site.url, tpath),
+                section: "tags",
+                slug: sl.clone(),
+                kind: .Template,
+                is_html: true,
+                is_section_index: false,
+                title: move name,
+                summary: "",
+                date: "",
+                draft: false,
+                layout: layout_key,
+                tags: [],
+                params: marrow.value.empty_obj(),
+                body: default_body,
+                raw_frontmatter: "",
+                body_start_line: 1u64,
+                paginate_by: cfg.taxonomy_paginate_by,
+                extra_globals: move extra,
+            })
+        }
+    }
+}
+
+priv fn paginated_url_for(base_url: str, page_num: u64) -> (str, str) {
+    if page_num <= 1u64 {
+        let stripped = if base_url == "/" {
+            ""
+        } else if base_url.starts_with("/") {
+            let v: view str = base_url[1..base_url.len()]
+            v.to_owned()
+        } else {
+            base_url.clone()
+        }
+        let out_rel = if stripped.is_empty() {
+            "index.html"
+        } else if stripped.ends_with("/") {
+            "${stripped}index.html"
+        } else {
+            "$stripped/index.html"
+        }
+        return (base_url.clone(), move out_rel)
+    }
+    let ns: str = ""
+    std.text.push_u64(mut ns, page_num)
+    let prefix = if base_url.ends_with("/") { base_url.clone() } else { "$base_url/" }
+    let upath = "${prefix}page/$ns/"
+    let stripped: view str = upath[1..upath.len()]
+    let out_rel = "${stripped}index.html"
+    (move upath, move out_rel)
+}
+
+/// Splits paginated pages (via frontmatter `paginate_by` or config `[pagination]`) into
+/// `/<section>/`, `/<section>/page/2/`, ... exposing `$$paginator.{items, page, total_pages, total_items, prev_url, next_url}`.
+pub fn expand_paginated_pages(
+    pages: Vec<marrow.router.PageEntry>,
+    cfg: marrow.config.Config,
+) -> Vec<marrow.router.PageEntry> {
+    // Pre-collect content pages (sorted newest first) for section/global pagination
+    let all_content: Vec<marrow.router.PageEntry> = []
+    for p in pages {
+        if p.is_html && !p.is_section_index && p.section != "tags" {
+            all_content.push(p.clone())
+        }
+    }
+    sort_pages_newest_first(mut all_content)
+
+    let out: Vec<marrow.router.PageEntry> = []
+    for p in pages {
+        let eff_per_page = if p.paginate_by > 0u64 {
+            p.paginate_by
+        } else if p.is_section_index && !p.section.is_empty() && p.section != "tags" {
+            match cfg.section_paginate_by.lookup(p.section) {
+                .Some(n) => n
+                .None => cfg.paginate_by
+            }
+        } else {
+            0u64
+        }
+
+        if eff_per_page == 0u64 {
+            out.push(p.clone())
+            continue
+        }
+
+        // Gather items to paginate
+        let all_items: Vec<marrow.value.Value> = []
+        let has_term_pages = match p.extra_globals.get_view("$$term") {
+            .Some(tv) => match tv.get_view("pages") {
+                .Some(pv) => match pv {
+                    .List { items } => {
+                        for it in items {
+                            all_items.push(it.clone())
+                        }
+                        true
+                    }
+                    _ => false
+                }
+                .None => false
+            }
+            .None => false
+        }
+
+        if !has_term_pages {
+            let target_sec = if !p.paginate_section.is_empty() {
+                p.paginate_section.clone()
+            } else {
+                p.section.clone()
+            }
+            for cp in all_content {
+                if !target_sec.is_empty() && cp.section != target_sec {
+                    continue
+                }
+                all_items.push(marrow.router.page_to_value(cp, ""))
+            }
+        }
+
+        let total_items = all_items.len()
+        let total_pages = if total_items == 0u64 {
+            1u64
+        } else {
+            (total_items + eff_per_page - 1u64) / eff_per_page
+        }
+
+        let base_url = p.url_path.clone()
+        for pg in 1u64..(total_pages + 1u64) {
+            let start = (pg - 1u64) * eff_per_page
+            let end_raw = start + eff_per_page
+            let end = if end_raw > total_items { total_items } else { end_raw }
+            let slice_items: Vec<marrow.value.Value> = []
+            if start < end {
+                for i in start..end {
+                    slice_items.push(all_items[i].clone())
+                }
+            }
+
+            let (upath, orel) = paginated_url_for(base_url, pg)
+            let prev_val = if pg > 1u64 {
+                let (pu, _) = paginated_url_for(base_url, pg - 1u64)
+                marrow.value.from_str(move pu)
+            } else {
+                marrow.value.null()
+            }
+            let next_val = if pg < total_pages {
+                let (nu, _) = paginated_url_for(base_url, pg + 1u64)
+                marrow.value.from_str(move nu)
+            } else {
+                marrow.value.null()
+            }
+
+            let pag_obj = marrow.value.empty_obj()
+            pag_obj.set("items", marrow.value.from_list(move slice_items))
+            pag_obj.set("page", marrow.value.from_int(pg.to_i64()))
+            pag_obj.set("per_page", marrow.value.from_int(eff_per_page.to_i64()))
+            pag_obj.set("total_pages", marrow.value.from_int(total_pages.to_i64()))
+            pag_obj.set("total_items", marrow.value.from_int(total_items.to_i64()))
+            pag_obj.set("prev_url", move prev_val)
+            pag_obj.set("next_url", move next_val)
+
+            let gen = p.clone()
+            gen.url_path = upath.clone()
+            gen.out_rel = move orel
+            gen.url = join_site_url(cfg.site.url, upath)
+            gen.extra_globals.set("$$paginator", move pag_obj)
+            out.push(move gen)
+        }
+    }
+
+    out
+}
+
+priv fn alias_to_out_rel(alias_raw: str) -> (str, str) {
+    let p = if alias_raw.starts_with("/") { alias_raw.clone() } else { "/$alias_raw" }
+    let stripped: view str = p[1..p.len()]
+    let s_own = stripped.to_owned()
+    if p == "/" {
+        ("/", "index.html")
+    } else if p.ends_with("/") {
+        (move p, "${s_own}index.html")
+    } else if s_own.contains(".") {
+        (move p, move s_own)
+    } else {
+        ("$p/", "$s_own/index.html")
+    }
+}
+
+priv fn render_redirect_stub(target_url: str, canonical_url: str) -> str {
+    let t_esc = marrow.highlight.html_escape(target_url)
+    let c_esc = marrow.highlight.html_escape(canonical_url)
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n<title>Redirecting to $t_esc</title>\n<link rel=\"canonical\" href=\"$c_esc\" />\n<meta http-equiv=\"refresh\" content=\"0; url=$t_esc\" />\n<meta name=\"robots\" content=\"noindex\" />\n</head>\n<body>\n<p>Redirecting to <a href=\"$t_esc\">$t_esc</a>...</p>\n</body>\n</html>\n"
+}
+
+/// Emits HTML `<meta http-equiv="refresh">` redirect stubs for every frontmatter `aliases` entry,
+/// and an optional `_redirects` file (Cloudflare Pages / Netlify format) when enabled in config.
+pub fn emit_alias_redirects(
+    pages: [marrow.router.PageEntry],
+    cfg: marrow.config.Config,
+    out_dir: str,
+    mut reg: marrow.assets.AssetRegistry,
+) needs { std.sys.Fs } fails { BuildError } {
+    let red_lines = std.bytes.Bytes.new()
+    let count = 0u64
+
+    for p in pages {
+        if p.aliases.is_empty() {
+            continue
+        }
+        let target_rel = p.url_path.clone()
+        let canonical = if !p.url.is_empty() { p.url.clone() } else { target_rel.clone() }
+        for raw_alias in p.aliases {
+            let (alias_url, alias_out_rel) = alias_to_out_rel(raw_alias)
+            if alias_out_rel == p.out_rel || reg.outputs.contains(alias_out_rel) {
+                continue
+            }
+            let stub_html = render_redirect_stub(target_rel, canonical)
+            let bytes = std.bytes.of_str(stub_html)
+            try {
+                marrow.assets.write_output_bytes(out_dir, alias_out_rel, bytes.view_of())?
+            } catch {
+                ae => fail BuildError { stage: "aliases", message: ae.format() }
+            }
+            reg.outputs.insert(move alias_out_rel)
+            red_lines.push_str(alias_url)
+            red_lines.push_byte(' ')
+            red_lines.push_str(target_rel)
+            red_lines.push_str(" 301\n")
+            count += 1u64
+        }
+    }
+
+    if cfg.emit_redirects_file && count > 0u64 && !reg.outputs.contains("_redirects") {
+        let bytes = std.bytes.Bytes.into_vec(move red_lines)
+        try {
+            marrow.assets.write_output_bytes(out_dir, "_redirects", bytes.view_of())?
+        } catch {
+            ae => fail BuildError { stage: "aliases", message: ae.format() }
+        }
+        let _ = reg.outputs.insert("_redirects")
+    }
+}

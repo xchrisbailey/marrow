@@ -42,6 +42,13 @@ pub struct PageEntry {
     pub excerpt: str = ""
     pub prev: Option<PageLink> = .None
     pub next: Option<PageLink> = .None
+    pub aliases: Vec<str> = []
+    pub paginate_by: u64 = 0u64
+    pub paginate_section: str = ""
+    pub from_data: str = ""
+    pub raw_permalink: str = ""
+    pub extra_globals: marrow.value.Value = marrow.value.empty_obj()
+    pub extra_data_keys: Vec<str> = []
 }
 
 pub struct RouteCollection {
@@ -277,6 +284,44 @@ pub fn discover(root: str, site_url: str, include_drafts: bool) -> RouteCollecti
             .Some(v) => v.as_str() ?? ""
             .None => ""
         }
+        let from_data = match fm.meta.get("from_data") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match fm.meta.get("paginate_data") {
+                .Some(v2) => v2.as_str() ?? ""
+                .None => ""
+            }
+        }
+        let paginate_by = match fm.meta.get("paginate_by") {
+            .Some(v) => match v.as_int() {
+                .Some(n) => if n > 0 { n.to_u64() } else { 0u64 }
+                .None => 0u64
+            }
+            .None => 0u64
+        }
+        let paginate_section = match fm.meta.get("paginate_section") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        let aliases: Vec<str> = []
+        if fm.meta.get("aliases") is .Some(aval) {
+            match aval {
+                .List { items } => {
+                    for it in items {
+                        let al = it.to_display_str().trim()
+                        if !al.is_empty() {
+                            aliases.push(move al)
+                        }
+                    }
+                }
+                .Str { v: al } => {
+                    let t = al.trim()
+                    if !t.is_empty() {
+                        aliases.push(move t)
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let is_double_ext_non_html = kind == .Template && has_dot(stem) && !stem.ends_with(".html") && !stem.ends_with(".htm")
         let is_html = !is_double_ext_non_html
@@ -323,14 +368,16 @@ pub fn discover(root: str, site_url: str, include_drafts: bool) -> RouteCollecti
             }
         }
 
-        if seen_outputs.lookup(out_rel) is .Some(prev_src) {
-            fail .Collision {
-                out_rel: move out_rel,
-                first_src: move prev_src,
-                second_src: full.clone(),
+        if from_data.is_empty() {
+            if seen_outputs.lookup(out_rel) is .Some(prev_src) {
+                fail .Collision {
+                    out_rel: move out_rel,
+                    first_src: move prev_src,
+                    second_src: full.clone(),
+                }
             }
+            seen_outputs.insert(out_rel.clone(), full.clone())
         }
-        seen_outputs.insert(out_rel.clone(), full.clone())
 
         let url = join_url(site_url, url_path)
 
@@ -355,6 +402,11 @@ pub fn discover(root: str, site_url: str, include_drafts: bool) -> RouteCollecti
             body: move fm.body,
             raw_frontmatter: move fm.raw_frontmatter,
             body_start_line: fm.body_start_line,
+            aliases: move aliases,
+            paginate_by: paginate_by,
+            paginate_section: move paginate_section,
+            from_data: move from_data,
+            raw_permalink: move custom_permalink,
         })
     }
 
@@ -442,6 +494,25 @@ pub fn compute_section_neighbors(mut pages: Vec<PageEntry>) {
             }
         }
     }
+}
+
+pub fn permalink_to_paths(site_url: str, raw_perm: str) -> (str, str, str) {
+    let p = if raw_perm.starts_with("/") { raw_perm.clone() } else { "/$raw_perm" }
+    let url_path = p.clone()
+    let out_rel: str = ""
+    let stripped: view str = p[1..p.len()]
+    if p == "/" {
+        out_rel = "index.html"
+    } else if p.ends_with("/") {
+        out_rel = "${stripped}index.html"
+    } else if has_dot(stripped.to_owned()) {
+        out_rel = stripped.to_owned()
+    } else {
+        out_rel = "$stripped/index.html"
+        url_path = "$p/"
+    }
+    let url = join_url(site_url, url_path)
+    (move url_path, move out_rel, move url)
 }
 
 pub fn page_to_value(p: PageEntry, content_html: str) -> marrow.value.Value {

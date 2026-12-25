@@ -48,6 +48,11 @@ pub struct Config {
     pub jpeg_quality: u32 = 82u32
     pub js_bundler: JsBundler = .Auto
     pub feeds: Vec<FeedConfig> = []
+    pub paginate_by: u64 = 0u64
+    pub section_paginate_by: Map<str, u64> = Map.new()
+    pub taxonomies_tags: bool = false
+    pub taxonomy_paginate_by: u64 = 0u64
+    pub emit_redirects_file: bool = false
 }
 
 pub enum ConfigError {
@@ -281,6 +286,58 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
                 }
             }
             _ => fail .InvalidValue { field: "feeds", message: "expected array of tables" }
+        }
+    }
+
+    if root.get("pagination") is .Some(pag_val) {
+        if pag_val.get("paginate_by") is .Some(v) {
+            if v.as_int() is .Some(n) {
+                if n > 0 {
+                    cfg.paginate_by = n.to_u64()
+                }
+            }
+        }
+        if pag_val.get("sections") is .Some(secs_val) {
+            match secs_val {
+                .Obj { entries } => {
+                    for e in entries {
+                        if e.value.as_int() is .Some(n) {
+                            if n > 0 {
+                                cfg.section_paginate_by.insert(e.key.clone(), n.to_u64())
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if root.get("taxonomies") is .Some(tax_val) {
+        if tax_val.get("tags") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.taxonomies_tags = b
+            }
+        }
+        if tax_val.get("paginate_by") is .Some(v) {
+            if v.as_int() is .Some(n) {
+                if n > 0 {
+                    cfg.taxonomy_paginate_by = n.to_u64()
+                }
+            }
+        }
+    }
+
+    if root.get("redirects") is .Some(red_val) {
+        if red_val.get("file") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.emit_redirects_file = b
+            }
+        }
+        if red_val.get("cloudflare") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.emit_redirects_file = b
+            }
         }
     }
 

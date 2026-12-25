@@ -165,7 +165,10 @@ priv fn render_page_pure(
     let used_partials_seen: Set<str> = Set.new()
     let used_data_keys: Vec<str> = []
     let used_data_seen: Set<str> = Set.new()
-    let used_collections = false
+    for edk in page.extra_data_keys {
+        push_unique(mut used_data_keys, mut used_data_seen, edk)
+    }
+    let used_collections = page.source_path.starts_with("<taxonomy:") || page.extra_globals.get_view("$$paginator") is .Some(_)
 
     let sec_val = if !page.section.is_empty() {
         match shared_globals.get_view("$$sections") {
@@ -184,7 +187,7 @@ priv fn render_page_pure(
         page_content: "",
         has_page_content: false,
         section: move sec_val,
-        extra: marrow.value.empty_obj(),
+        extra: page.extra_globals.clone(),
     }
 
     let md_to_cache: Option<marrow.markdown.MarkdownResult> = .None
@@ -554,34 +557,12 @@ priv fn run_build_core(
         e => fail BuildError { stage: "layouts", message: e.format() }
     }
 
-    // 3. Determine incremental plan
-    let use_incremental = false
-    let dirty_urls: Set<str> = Set.new()
-    let rebuild_feeds = true
-    let css_only = false
-    let prev_records_by_url: Map<str, marrow.graph.PageRecord> = Map.new()
-    let prev_outputs: Vec<str> = []
+    // 2b. Expand data-driven routes (`from_data` / `paginate_data`) before neighbors & collections
+    routes.pages = expand_data_routes(routes.pages, data_res.root, cfg.site.url, tpl_store.parsed_partials)?
+    marrow.router.compute_section_neighbors(mut routes.pages)
 
-    if !opts.clean {
-        if prev_manifest is .Some(pm) {
-            prev_outputs = pm.outputs.clone()
-            for r in pm.pages {
-                prev_records_by_url.insert(r.url_path.clone(), r.clone())
-            }
-            if !changed_paths.is_empty() {
-                let plan = marrow.graph.plan_incremental(pm, changed_paths, routes.pages.view_of(), opts.root, cfg_hash)
-                if !plan.full_rebuild {
-                    use_incremental = true
-                    dirty_urls = move plan.dirty_urls
-                    rebuild_feeds = plan.rebuild_feeds
-                    css_only = plan.css_only
-                }
-            }
-        }
-    }
-
-    // 4. Pre-render non-shortcode Markdown pages (with disk cache + parallel misses)
-    // so TOC, word_count, reading_time, and auto-excerpt/summary populate $page and $pages/$sections!
+    // 3. Pre-render non-shortcode Markdown pages (with disk cache + parallel misses)
+    // so TOC, word_count, reading_time, and auto-excerpt/summary populate $page, taxonomies, and pagination!
     let md_opts = marrow.markdown.MarkdownOptions {
         heading_ids: cfg.heading_ids,
         unsafe_html: cfg.unsafe_html,
@@ -590,7 +571,7 @@ priv fn run_build_core(
     }
     let reg = marrow.assets.new_registry(opts.root, cfg)
 
-    let pre_md_by_idx: Map<u64, marrow.markdown.MarkdownResult> = Map.new()
+    let pre_md_by_url: Map<str, marrow.markdown.MarkdownResult> = Map.new()
     let md_miss_indices: Vec<u64> = []
     let md_miss_hashes: Vec<str> = []
 
@@ -599,8 +580,6 @@ priv fn run_build_core(
             continue
         }
         if routes.pages[i].body.contains("{{<") {
-            // Shortcode Markdown pages render after shared_globals/partials are ready;
-            // still populate approximate word_count/reading_time upfront for collection views.
             let wc = marrow.markdown.count_words_plain(routes.pages[i].body)
             routes.pages[i].word_count = wc
             routes.pages[i].reading_time = marrow.markdown.reading_time_minutes(wc)
@@ -616,7 +595,7 @@ priv fn run_build_core(
                 if routes.pages[i].summary.is_empty() {
                     routes.pages[i].summary = cached.excerpt.clone()
                 }
-                pre_md_by_idx.insert(i, move cached)
+                pre_md_by_url.insert(routes.pages[i].url_path.clone(), move cached)
             }
             .None => {
                 md_miss_indices.push(i)
@@ -648,11 +627,41 @@ priv fn run_build_core(
             if routes.pages[p_idx].summary.is_empty() {
                 routes.pages[p_idx].summary = res.excerpt.clone()
             }
-            pre_md_by_idx.insert(p_idx, move res)
+            pre_md_by_url.insert(routes.pages[p_idx].url_path.clone(), move res)
         }
     }
 
-    // Build shared template globals ONCE (borrowed across every page and layout)
+    // 3b. Auto-generate taxonomy pages (`/tags/` and `/tags/<slug>/`) and pagination (`/page/2/`, ...)
+    append_taxonomy_pages(mut routes.pages, cfg, tpl_store)
+    routes.pages = expand_paginated_pages(routes.pages, cfg)
+
+    // 3c. Determine incremental plan
+    let use_incremental = false
+    let dirty_urls: Set<str> = Set.new()
+    let rebuild_feeds = true
+    let css_only = false
+    let prev_records_by_url: Map<str, marrow.graph.PageRecord> = Map.new()
+    let prev_outputs: Vec<str> = []
+
+    if !opts.clean {
+        if prev_manifest is .Some(pm) {
+            prev_outputs = pm.outputs.clone()
+            for r in pm.pages {
+                prev_records_by_url.insert(r.url_path.clone(), r.clone())
+            }
+            if !changed_paths.is_empty() {
+                let plan = marrow.graph.plan_incremental(pm, changed_paths, routes.pages.view_of(), opts.root, cfg_hash)
+                if !plan.full_rebuild {
+                    use_incremental = true
+                    dirty_urls = move plan.dirty_urls
+                    rebuild_feeds = plan.rebuild_feeds
+                    css_only = plan.css_only
+                }
+            }
+        }
+    }
+
+    // 4. Build shared template globals ONCE (borrowed across every page and layout)
     let collections = marrow.router.build_collection_values(routes.pages.view_of())
     let site_val = cfg.site_value()
     let build_val = marrow.value.empty_obj()
@@ -692,7 +701,7 @@ priv fn run_build_core(
             }
         }
         let body_hash = marrow.assets.hash_str_hex8(page.body)
-        let cached_md: Option<marrow.markdown.MarkdownResult> = pre_md_by_idx.remove(p_idx)
+        let cached_md: Option<marrow.markdown.MarkdownResult> = pre_md_by_url.remove(page.url_path)
         work_items.push(PageRenderWork {
             page_idx: p_idx,
             body_hash: move body_hash,
@@ -795,6 +804,9 @@ priv fn run_build_core(
             asset_deps: move asset_deps,
         })
     }
+
+    // 5b. Emit HTML redirect stubs (and optional _redirects) for frontmatter `aliases`
+    emit_alias_redirects(routes.pages.view_of(), cfg, out_dir, mut reg)?
 
     // 6. Generate RSS / Atom feeds
     let feeds_written = 0u64
