@@ -67,11 +67,22 @@ priv fn default_item_slug(item: marrow.value.Value, idx: u64) -> str {
 
 /// Expands template pages with `from_data` / `paginate_data` frontmatter into N concrete pages.
 pub fn expand_data_routes(
-    pages: Vec<marrow.router.PageEntry>,
+    move pages: Vec<marrow.router.PageEntry>,
     data_root: marrow.value.Value,
     site_url: str,
     parsed_partials: Map<str, Vec<marrow.template.Node>>,
 ) -> Vec<marrow.router.PageEntry> fails { BuildError } {
+    let has_from_data = for p in pages {
+        if !p.from_data.is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_from_data {
+        return pages
+    }
+
     let out: Vec<marrow.router.PageEntry> = []
     let seen_outputs: Map<str, str> = Map.new()
 
@@ -210,21 +221,40 @@ pub fn append_taxonomy_pages(
     cfg: marrow.config.Config,
     tpl_store: marrow.layouts.TemplateStore,
 ) {
+    append_taxonomy_pages_with_refs(
+        mut pages,
+        cfg,
+        tpl_store,
+        marrow.template.TemplateRefs {
+            uses_taxonomy_global: true,
+            uses_term_pages_on_list: true,
+        },
+    )
+}
+
+pub fn append_taxonomy_pages_with_refs(
+    mut pages: Vec<marrow.router.PageEntry>,
+    cfg: marrow.config.Config,
+    tpl_store: marrow.layouts.TemplateStore,
+    refs: marrow.template.TemplateRefs,
+) {
     let active_taxes = effective_taxonomies(cfg, tpl_store)
     if active_taxes.is_empty() {
         return
     }
 
+    let orig_len = pages.len()
     let existing_urls: Set<str> = Set.new()
-    for p in pages {
+    let source_indices: Vec<u64> = []
+    let iso_dates: Vec<str> = Vec.with_capacity(orig_len)
+    for i in 0u64..orig_len {
+        let p = pages[i]
         existing_urls.insert(p.url_path.clone())
-    }
-
-    // Snapshot original content pages so one taxonomy's generated pages don't leak into another
-    let source_pages: Vec<marrow.router.PageEntry> = []
-    for p in pages {
         if p.is_html && !p.is_section_index && !p.source_path.starts_with("<taxonomy:") {
-            source_pages.push(p.clone())
+            source_indices.push(i)
+            iso_dates.push(marrow.util.format_iso_date(p.date))
+        } else {
+            iso_dates.push("")
         }
     }
 
@@ -238,10 +268,10 @@ pub fn append_taxonomy_pages(
 
         let slug_order: Vec<str> = []
         let slug_name: Map<str, str> = Map.new()
-        let slug_pages: Map<str, Vec<marrow.router.PageEntry>> = Map.new()
+        let slug_pages: Map<str, Vec<u64>> = Map.new()
 
-        for p in source_pages {
-            let terms = marrow.router.extract_taxonomy_terms(p, tname)
+        for pi in source_indices {
+            let terms = marrow.router.extract_taxonomy_terms(pages[pi], tname)
             for raw_term in terms {
                 let sl = marrow.util.slugify_heading(raw_term)
                 if sl.is_empty() {
@@ -249,13 +279,13 @@ pub fn append_taxonomy_pages(
                 }
                 match slug_pages.remove(sl) {
                     .Some(list) => {
-                        list.push(p.clone())
+                        list.push(pi)
                         slug_pages.insert(move sl, move list)
                     }
                     .None => {
                         slug_order.push(sl.clone())
                         slug_name.insert(sl.clone(), raw_term.clone())
-                        slug_pages.insert(move sl, [p.clone()])
+                        slug_pages.insert(move sl, [pi])
                     }
                 }
             }
@@ -263,42 +293,67 @@ pub fn append_taxonomy_pages(
 
         slug_order.sort_by { a, b => marrow.util.cmp_str(a, b) }
 
-        let terms_vals: Vec<marrow.value.Value> = []
-        let term_page_vals: Map<str, marrow.value.Value> = Map.new()
+        let list_url = "/$tname/"
+        let need_list_page = !existing_urls.contains(list_url)
+        let terms_vals: Vec<marrow.value.Value> = if need_list_page { Vec.with_capacity(slug_order.len()) } else { [] }
+        let term_objs: Vec<marrow.value.Value> = Vec.with_capacity(slug_order.len())
 
         for sl in slug_order {
             let name = slug_name.lookup(sl) ?? sl.clone()
-            let plist = slug_pages.lookup(sl) ?? []
+            let plist = slug_pages.remove(sl) ?? []
             if tax.ordered {
-                plist.sort_by { a, b => marrow.router.cmp_series_pages(a, b) }
+                plist.sort_by { ai, bi => marrow.router.cmp_series_pages(pages[ai], pages[bi]) }
             } else {
-                sort_pages_newest_first(mut plist)
+                plist.sort_by { ai, bi =>
+                    let ord = marrow.util.cmp_str(iso_dates[bi], iso_dates[ai])
+                    if ord != .Equal {
+                        ord
+                    } else {
+                        marrow.util.cmp_str(pages[ai].url_path, pages[bi].url_path)
+                    }
+                }
             }
+            let pcount = plist.len().to_i64()
             let pvals: Vec<marrow.value.Value> = Vec.with_capacity(plist.len())
-            for tp in plist {
-                pvals.push(marrow.router.page_to_summary_value(tp))
+            for pi in plist {
+                pvals.push(marrow.router.page_to_summary_value(pages[pi]))
             }
             let tpath = "/$tname/$sl/"
             let turl = marrow.util.join_site_url(cfg.site.url, tpath)
+
+            if need_list_page && !refs.uses_term_pages_on_list {
+                let meta_obj = marrow.value.empty_obj()
+                meta_obj.set("name", marrow.value.from_str(name.clone()))
+                meta_obj.set("slug", marrow.value.from_str(sl.clone()))
+                meta_obj.set("path", marrow.value.from_str(tpath.clone()))
+                meta_obj.set("url", marrow.value.from_str(turl.clone()))
+                meta_obj.set("count", marrow.value.from_int(pcount))
+                terms_vals.push(move meta_obj)
+            }
+
             let term_obj = marrow.value.empty_obj()
-            term_obj.set("name", marrow.value.from_str(name.clone()))
+            term_obj.set("name", marrow.value.from_str(move name))
             term_obj.set("slug", marrow.value.from_str(sl.clone()))
             term_obj.set("path", marrow.value.from_str(move tpath))
             term_obj.set("url", marrow.value.from_str(move turl))
-            term_obj.set("count", marrow.value.from_int(pvals.len().to_i64()))
+            term_obj.set("count", marrow.value.from_int(pcount))
             term_obj.set("pages", marrow.value.from_list(move pvals))
-            term_page_vals.insert(sl.clone(), term_obj.clone())
-            terms_vals.push(move term_obj)
+
+            if need_list_page && refs.uses_term_pages_on_list {
+                terms_vals.push(term_obj.clone())
+            }
+            term_objs.push(move term_obj)
         }
 
-        let list_url = "/$tname/"
-        if !existing_urls.contains(list_url) {
+        if need_list_page {
             existing_urls.insert(list_url.clone())
-            let tax_obj = marrow.value.empty_obj()
-            tax_obj.set("name", marrow.value.from_str(tname.clone()))
-            tax_obj.set("terms", marrow.value.from_list(terms_vals.clone()))
             let extra = marrow.value.empty_obj()
-            extra.set("$$taxonomy", move tax_obj)
+            if refs.uses_taxonomy_global {
+                let tax_obj = marrow.value.empty_obj()
+                tax_obj.set("name", marrow.value.from_str(tname.clone()))
+                tax_obj.set("terms", marrow.value.from_list(terms_vals.clone()))
+                extra.set("$$taxonomy", move tax_obj)
+            }
             extra.set("$$terms", marrow.value.from_list(move terms_vals))
 
             let default_body = if has_list_layout {
@@ -333,14 +388,16 @@ pub fn append_taxonomy_pages(
             })
         }
 
-        for sl in slug_order {
+        let ti = 0u64
+        for term_val in move term_objs {
+            let sl = slug_order[ti]
+            ti += 1u64
             let tpath = "/$tname/$sl/"
             if existing_urls.contains(tpath) {
                 continue
             }
             existing_urls.insert(tpath.clone())
             let name = slug_name.lookup(sl) ?? sl.clone()
-            let term_val = term_page_vals.lookup(sl) ?? marrow.value.empty_obj()
             let extra = marrow.value.empty_obj()
             extra.set("$$term", move term_val)
 
@@ -408,33 +465,58 @@ priv fn paginated_url_for(base_url: str, page_num: u64) -> (str, str) {
     (move upath, move out_rel)
 }
 
+priv fn effective_paginate_by(p: marrow.router.PageEntry, cfg: marrow.config.Config) -> u64 {
+    if p.paginate_by > 0u64 {
+        p.paginate_by
+    } else if p.is_section_index && !p.section.is_empty() && !p.source_path.starts_with("<taxonomy:") {
+        match cfg.section_paginate_by.lookup(p.section) {
+            .Some(n) => n
+            .None => cfg.paginate_by
+        }
+    } else {
+        0u64
+    }
+}
+
+pub fn has_paginated_pages(pages: [marrow.router.PageEntry], cfg: marrow.config.Config) -> bool {
+    for p in pages {
+        if effective_paginate_by(p, cfg) > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
 /// Splits paginated pages (via frontmatter `paginate_by` or config `[pagination]`) into
 /// `/<section>/`, `/<section>/page/2/`, ... exposing `$$paginator.{items, page, total_pages, total_items, prev_url, next_url}`.
 pub fn expand_paginated_pages(
-    pages: Vec<marrow.router.PageEntry>,
+    move pages: Vec<marrow.router.PageEntry>,
     cfg: marrow.config.Config,
 ) -> Vec<marrow.router.PageEntry> {
-    // Pre-collect content pages (sorted newest first) for section/global pagination
-    let all_content: Vec<marrow.router.PageEntry> = []
-    for p in pages {
+    if !has_paginated_pages(pages.view_of(), cfg) {
+        return pages
+    }
+
+    // Pre-collect content page indices (sorted newest first) for section/global pagination
+    let all_content_ranked: Vec<(u64, str)> = []
+    for i in 0u64..pages.len() {
+        let p = pages[i]
         if p.is_html && !p.is_section_index && !p.source_path.starts_with("<taxonomy:") {
-            all_content.push(p.clone())
+            all_content_ranked.push((i, marrow.util.format_iso_date(p.date)))
         }
     }
-    sort_pages_newest_first(mut all_content)
+    all_content_ranked.sort_by { a, b =>
+        let ord = marrow.util.cmp_str(b.1, a.1)
+        if ord != .Equal {
+            ord
+        } else {
+            marrow.util.cmp_str(pages[a.0].url_path, pages[b.0].url_path)
+        }
+    }
 
     let out: Vec<marrow.router.PageEntry> = []
     for p in pages {
-        let eff_per_page = if p.paginate_by > 0u64 {
-            p.paginate_by
-        } else if p.is_section_index && !p.section.is_empty() && !p.source_path.starts_with("<taxonomy:") {
-            match cfg.section_paginate_by.lookup(p.section) {
-                .Some(n) => n
-                .None => cfg.paginate_by
-            }
-        } else {
-            0u64
-        }
+        let eff_per_page = effective_paginate_by(p, cfg)
 
         if eff_per_page == 0u64 {
             out.push(p.clone())
@@ -465,7 +547,8 @@ pub fn expand_paginated_pages(
             } else {
                 p.section.clone()
             }
-            for cp in all_content {
+            for entry in all_content_ranked {
+                let cp = pages[entry.0]
                 if !target_sec.is_empty() && cp.section != target_sec {
                     continue
                 }

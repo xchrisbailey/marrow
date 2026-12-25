@@ -70,8 +70,8 @@ pub fn render_mermaid_block(code: str) -> Option<str> {
     let .Some(svg) = svg_opt else {
         return .None
     }
-    let raw_bytes = std.bytes.of_str(trimmed)
-    let h = std.hash.xxh64(raw_bytes.view_of(), 0u64)
+    let raw_bytes: [u8] = trimmed
+    let h = std.hash.xxh64(raw_bytes, 0u64)
     let prefix = "m-${hex_u64_8(h)}"
     let scoped = scope_svg_ids(svg, prefix)
     .Some("<figure class=\"mermaid\">$scoped</figure>\n")

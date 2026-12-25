@@ -12,16 +12,34 @@ pub fn hash_bytes_hex8(bytes: [u8]) -> str {
             shift -= 4u64
         }
     }
-    b.to_str() ?? "00000000"
+    std.bytes.Bytes.into_str_lossy(move b)
 }
 
 pub fn hash_str_hex8(s: str) -> str {
-    let b = std.bytes.of_str(s)
-    hash_bytes_hex8(b.view_of())
+    let raw: [u8] = s
+    hash_bytes_hex8(raw)
+}
+
+pub fn ensure_leaf_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Exists {
+                return
+            }
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
 }
 
 pub fn write_fast_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, bytes)?
+}
+
+pub fn write_fast_str(path: str, s: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: [u8] = s
+    write_fast_bytes(path, raw)?
 }

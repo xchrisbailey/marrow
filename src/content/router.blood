@@ -50,6 +50,8 @@ pub struct PageEntry {
     pub body: str
     pub raw_frontmatter: str
     pub body_start_line: u64
+    pub body_hash: str = ""
+    pub frontmatter_hash: str = ""
     pub toc: Vec<marrow.markdown.TocEntry> = []
     pub word_count: u64 = 0u64
     pub reading_time: u64 = 0u64
@@ -217,7 +219,295 @@ priv fn strip_first_segment(dir: str) -> str {
     }
 }
 
-priv fn discover(root: str, site_url: str, include_drafts: bool) -> RouteCollection needs { std.sys.Fs } fails { RouteError } {
+const PAR_DISCOVER_THRESHOLD: u64 = 16u64
+
+struct ContentFileWork {
+    full: str
+    rel: str
+    dir: str
+    stem: str
+    kind: PageKind
+}
+
+struct DiscoveredPage {
+    page: Option<PageEntry>
+    err: Option<RouteError>
+}
+
+priv fn parse_content_file(
+    w: ContentFileWork,
+    site_url: str,
+    include_drafts: bool,
+    i18n: marrow.config.I18nConfig,
+) -> DiscoveredPage needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(w.full)?
+    } catch {
+        std.sys.IoError { .. } => return DiscoveredPage {
+            page: .None,
+            err: .Some(.ReadFailed { path: w.full.clone(), message: "I/O error" }),
+        }
+        std.Malformed { .. } => return DiscoveredPage {
+            page: .None,
+            err: .Some(.ReadFailed { path: w.full.clone(), message: "invalid UTF-8" }),
+        }
+    }
+
+    let fm = try {
+        marrow.frontmatter.split(text)?
+    } catch {
+        e => return DiscoveredPage {
+            page: .None,
+            err: .Some(.FrontmatterFailed { path: w.full.clone(), message: e.format() }),
+        }
+    }
+
+    let draft = match fm.meta.get("draft") {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+    if draft && !include_drafts {
+        return DiscoveredPage { page: .None, err: .None }
+    }
+
+    let title = match fm.meta.get("title") {
+        .Some(v) => v.to_display_str()
+        .None => ""
+    }
+    let summary = match fm.meta.get("summary") {
+        .Some(v) => v.to_display_str()
+        .None => match fm.meta.get("description") {
+            .Some(v2) => v2.to_display_str()
+            .None => ""
+        }
+    }
+    let date = match fm.meta.get("date") {
+        .Some(v) => v.to_display_str()
+        .None => ""
+    }
+    let layout = match fm.meta.get("layout") {
+        .Some(v) => match v {
+            .Bool { v: b } => if !b { "false" } else { "" }
+            _ => v.to_display_str()
+        }
+        .None => ""
+    }
+    let tags: Vec<str> = []
+    if fm.meta.get("tags") is .Some(tval) {
+        match tval {
+            .List { items } => {
+                for it in items {
+                    let ts = it.to_display_str().trim()
+                    if !ts.is_empty() {
+                        tags.push(move ts)
+                    }
+                }
+            }
+            .Str { v: ts } => {
+                for part in ts.split(",") {
+                    let p = part.trim()
+                    if !p.is_empty() {
+                        tags.push(move p)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Determine output route
+    let custom_slug = match fm.meta.get("slug") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let custom_permalink = match fm.meta.get("permalink") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let from_data = match fm.meta.get("from_data") {
+        .Some(v) => v.as_str() ?? ""
+        .None => match fm.meta.get("paginate_data") {
+            .Some(v2) => v2.as_str() ?? ""
+            .None => ""
+        }
+    }
+    let paginate_by = match fm.meta.get("paginate_by") {
+        .Some(v) => match v.as_int() {
+            .Some(n) => if n > 0 { n.to_u64() } else { 0u64 }
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+    let paginate_section = match fm.meta.get("paginate_section") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let aliases: Vec<str> = []
+    if fm.meta.get("aliases") is .Some(aval) {
+        match aval {
+            .List { items } => {
+                for it in items {
+                    let al = it.to_display_str().trim()
+                    if !al.is_empty() {
+                        aliases.push(move al)
+                    }
+                }
+            }
+            .Str { v: al } => {
+                let t = al.trim()
+                if !t.is_empty() {
+                    aliases.push(move t)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let is_double_ext_non_html = w.kind == .Template && has_dot(w.stem) && !w.stem.ends_with(".html") && !w.stem.ends_with(".htm")
+    let is_html = !is_double_ext_non_html
+
+    // Detect i18n language from directory prefix (content/fr/...) or filename suffix (about.fr.md)
+    let page_lang: str = if i18n.enabled { i18n.default_lang.clone() } else { "" }
+    let logical_dir = w.dir.clone()
+    let logical_stem = w.stem.clone()
+    if i18n.enabled && is_html {
+        let dir_first = first_segment(w.dir)
+        if !dir_first.is_empty() && is_configured_lang(i18n, dir_first) {
+            page_lang = move dir_first
+            logical_dir = strip_first_segment(w.dir)
+        } else if has_dot(w.stem) {
+            let (base_st, lang_cand) = split_last_dot(w.stem)
+            if !base_st.is_empty() && is_configured_lang(i18n, lang_cand) {
+                page_lang = move lang_cand
+                logical_stem = move base_st
+            }
+        }
+    }
+    if fm.meta.get("lang") is .Some(lv) {
+        if lv.as_str() is .Some(ls) {
+            if !ls.trim().is_empty() {
+                page_lang = ls.trim()
+            }
+        }
+    }
+    let custom_tkey = match fm.meta.get("translation_key") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let translation_key = if !custom_tkey.is_empty() {
+        move custom_tkey
+    } else if logical_dir.is_empty() {
+        logical_stem.clone()
+    } else {
+        "$logical_dir/$logical_stem"
+    }
+
+    let section = first_segment(logical_dir)
+    let is_leaf_bundle = is_html && !logical_dir.is_empty() && logical_stem == "index" && logical_dir.contains("/")
+    let eff_slug = if !custom_slug.is_empty() {
+        custom_slug.clone()
+    } else if is_leaf_bundle {
+        last_segment(logical_dir)
+    } else {
+        logical_stem.clone()
+    }
+    let is_section_index = is_html && !logical_dir.is_empty() && logical_stem == "index" && !logical_dir.contains("/")
+    let bundle_dir = if is_html && !w.dir.is_empty() && logical_stem == "index" { w.dir.clone() } else { "" }
+
+    let out_rel: str = ""
+    let url_path: str = ""
+
+    if !custom_permalink.is_empty() {
+        let p = if custom_permalink.starts_with("/") { custom_permalink.clone() } else { "/$custom_permalink" }
+        url_path = p.clone()
+        let stripped: view str = p[1..p.len()]
+        if p == "/" {
+            out_rel = "index.html"
+        } else if p.ends_with("/") {
+            out_rel = "${stripped}index.html"
+        } else if has_dot(stripped.to_owned()) {
+            out_rel = stripped.to_owned()
+        } else {
+            out_rel = "$stripped/index.html"
+            url_path = "$p/"
+        }
+    } else if is_double_ext_non_html {
+        // e.g. robots.txt.hbs -> robots.txt, musings/feed.xml.hbs -> musings/feed.xml
+        out_rel = if w.dir.is_empty() { w.stem.clone() } else { "${w.dir}/${w.stem}" }
+        url_path = "/$out_rel"
+    } else if logical_stem == "index" {
+        if logical_dir.is_empty() {
+            out_rel = "index.html"
+            url_path = "/"
+        } else {
+            out_rel = "$logical_dir/index.html"
+            url_path = "/$logical_dir/"
+        }
+    } else {
+        if logical_dir.is_empty() {
+            out_rel = "$eff_slug/index.html"
+            url_path = "/$eff_slug/"
+        } else {
+            out_rel = "$logical_dir/$eff_slug/index.html"
+            url_path = "/$logical_dir/$eff_slug/"
+        }
+    }
+
+    // Prefix localized routes with /<lang>/ when non-default language (or prefix_default = true)
+    if i18n.enabled && is_html && custom_permalink.is_empty() && !page_lang.is_empty() {
+        if page_lang != i18n.default_lang || i18n.prefix_default {
+            if url_path == "/" {
+                url_path = "/$page_lang/"
+                out_rel = "$page_lang/index.html"
+            } else {
+                url_path = "/$page_lang$url_path"
+                out_rel = "$page_lang/$out_rel"
+            }
+        }
+    }
+
+    let url = marrow.util.join_site_url(site_url, url_path)
+    let body_hash = marrow.util.hash_str_hex8(fm.body)
+    let frontmatter_hash = marrow.util.hash_str_hex8(fm.raw_frontmatter)
+
+    DiscoveredPage {
+        page: .Some(PageEntry {
+            source_path: w.full.clone(),
+            rel_path: w.rel.clone(),
+            out_rel: move out_rel,
+            url_path: move url_path,
+            url: move url,
+            section: move section,
+            slug: move eff_slug,
+            kind: w.kind,
+            is_html: is_html,
+            is_section_index: is_section_index,
+            title: move title,
+            summary: move summary,
+            date: move date,
+            draft: draft,
+            layout: move layout,
+            tags: move tags,
+            params: move fm.meta,
+            body: move fm.body,
+            raw_frontmatter: move fm.raw_frontmatter,
+            body_start_line: fm.body_start_line,
+            body_hash: move body_hash,
+            frontmatter_hash: move frontmatter_hash,
+            aliases: move aliases,
+            paginate_by: paginate_by,
+            paginate_section: move paginate_section,
+            from_data: move from_data,
+            raw_permalink: move custom_permalink,
+            bundle_dir: move bundle_dir,
+            lang: move page_lang,
+            translation_key: move translation_key,
+        }),
+        err: .None,
+    }
+}
+
+priv fn discover(root: str, site_url: str, include_drafts: bool) -> RouteCollection needs { std.sys.Fs, std.tasks.Tasks } fails { RouteError } {
     discover_with_i18n(root, site_url, include_drafts, marrow.config.I18nConfig {})?
 }
 
@@ -226,7 +516,7 @@ pub fn discover_with_i18n(
     site_url: str,
     include_drafts: bool,
     i18n: marrow.config.I18nConfig,
-) -> RouteCollection needs { std.sys.Fs } fails { RouteError } {
+) -> RouteCollection needs { std.sys.Fs, std.tasks.Tasks } fails { RouteError } {
     let content_dir = std.path.join(root, "content")
     let exists = try {
         std.sys.Fs.exists(content_dir)?
@@ -240,14 +530,13 @@ pub fn discover_with_i18n(
     let raw_files: Vec<(str, str)> = []
     collect_files(content_dir, "", mut raw_files)?
 
-    let pages: Vec<PageEntry> = []
+    let content_work: Vec<ContentFileWork> = []
     let all_files: Vec<str> = []
-    let seen_outputs: Map<str, str> = Map.new()
     let non_content_files: Vec<(str, str, str, bool)> = []
 
-    for pair in raw_files {
-        let full = pair.0.clone()
-        let rel = pair.1.clone()
+    for pair in move raw_files {
+        let full = move pair.0
+        let rel = move pair.1
         let (dir, filename) = split_dir_and_name(rel)
         let (stem, ext) = split_last_dot(filename)
 
@@ -268,267 +557,46 @@ pub fn discover_with_i18n(
         }
 
         all_files.push(full.clone())
-
-        let text = try {
-            std.sys.Fs.read_text(full)?
-        } catch {
-            std.sys.IoError { .. } => fail .ReadFailed { path: full.clone(), message: "I/O error" }
-            std.Malformed { .. } => fail .ReadFailed { path: full.clone(), message: "invalid UTF-8" }
-        }
-
-        let fm = try {
-            marrow.frontmatter.split(text)?
-        } catch {
-            e => fail .FrontmatterFailed { path: full.clone(), message: e.format() }
-        }
-
-        let draft = match fm.meta.get("draft") {
-            .Some(v) => v.as_bool() ?? false
-            .None => false
-        }
-        if draft && !include_drafts {
-            continue
-        }
-
-        let title = match fm.meta.get("title") {
-            .Some(v) => v.to_display_str()
-            .None => ""
-        }
-        let summary = match fm.meta.get("summary") {
-            .Some(v) => v.to_display_str()
-            .None => match fm.meta.get("description") {
-                .Some(v2) => v2.to_display_str()
-                .None => ""
-            }
-        }
-        let date = match fm.meta.get("date") {
-            .Some(v) => v.to_display_str()
-            .None => ""
-        }
-        let layout = match fm.meta.get("layout") {
-            .Some(v) => match v {
-                .Bool { v: b } => if !b { "false" } else { "" }
-                _ => v.to_display_str()
-            }
-            .None => ""
-        }
-        let tags: Vec<str> = []
-        if fm.meta.get("tags") is .Some(tval) {
-            match tval {
-                .List { items } => {
-                    for it in items {
-                        let ts = it.to_display_str().trim()
-                        if !ts.is_empty() {
-                            tags.push(move ts)
-                        }
-                    }
-                }
-                .Str { v: ts } => {
-                    for part in ts.split(",") {
-                        let p = part.trim()
-                        if !p.is_empty() {
-                            tags.push(move p)
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // Determine output route
-        let custom_slug = match fm.meta.get("slug") {
-            .Some(v) => v.as_str() ?? ""
-            .None => ""
-        }
-        let custom_permalink = match fm.meta.get("permalink") {
-            .Some(v) => v.as_str() ?? ""
-            .None => ""
-        }
-        let from_data = match fm.meta.get("from_data") {
-            .Some(v) => v.as_str() ?? ""
-            .None => match fm.meta.get("paginate_data") {
-                .Some(v2) => v2.as_str() ?? ""
-                .None => ""
-            }
-        }
-        let paginate_by = match fm.meta.get("paginate_by") {
-            .Some(v) => match v.as_int() {
-                .Some(n) => if n > 0 { n.to_u64() } else { 0u64 }
-                .None => 0u64
-            }
-            .None => 0u64
-        }
-        let paginate_section = match fm.meta.get("paginate_section") {
-            .Some(v) => v.as_str() ?? ""
-            .None => ""
-        }
-        let aliases: Vec<str> = []
-        if fm.meta.get("aliases") is .Some(aval) {
-            match aval {
-                .List { items } => {
-                    for it in items {
-                        let al = it.to_display_str().trim()
-                        if !al.is_empty() {
-                            aliases.push(move al)
-                        }
-                    }
-                }
-                .Str { v: al } => {
-                    let t = al.trim()
-                    if !t.is_empty() {
-                        aliases.push(move t)
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let is_double_ext_non_html = kind == .Template && has_dot(stem) && !stem.ends_with(".html") && !stem.ends_with(".htm")
-        let is_html = !is_double_ext_non_html
-
-        // Detect i18n language from directory prefix (content/fr/...) or filename suffix (about.fr.md)
-        let page_lang: str = if i18n.enabled { i18n.default_lang.clone() } else { "" }
-        let logical_dir = dir.clone()
-        let logical_stem = stem.clone()
-        if i18n.enabled && is_html {
-            let dir_first = first_segment(dir)
-            if !dir_first.is_empty() && is_configured_lang(i18n, dir_first) {
-                page_lang = move dir_first
-                logical_dir = strip_first_segment(dir)
-            } else if has_dot(stem) {
-                let (base_st, lang_cand) = split_last_dot(stem)
-                if !base_st.is_empty() && is_configured_lang(i18n, lang_cand) {
-                    page_lang = move lang_cand
-                    logical_stem = move base_st
-                }
-            }
-        }
-        if fm.meta.get("lang") is .Some(lv) {
-            if lv.as_str() is .Some(ls) {
-                if !ls.trim().is_empty() {
-                    page_lang = ls.trim()
-                }
-            }
-        }
-        let custom_tkey = match fm.meta.get("translation_key") {
-            .Some(v) => v.as_str() ?? ""
-            .None => ""
-        }
-        let translation_key = if !custom_tkey.is_empty() {
-            move custom_tkey
-        } else if logical_dir.is_empty() {
-            logical_stem.clone()
-        } else {
-            "$logical_dir/$logical_stem"
-        }
-
-        let section = first_segment(logical_dir)
-        let is_leaf_bundle = is_html && !logical_dir.is_empty() && logical_stem == "index" && logical_dir.contains("/")
-        let eff_slug = if !custom_slug.is_empty() {
-            custom_slug.clone()
-        } else if is_leaf_bundle {
-            last_segment(logical_dir)
-        } else {
-            logical_stem.clone()
-        }
-        let is_section_index = is_html && !logical_dir.is_empty() && logical_stem == "index" && !logical_dir.contains("/")
-        let bundle_dir = if is_html && !dir.is_empty() && logical_stem == "index" { dir.clone() } else { "" }
-
-        let out_rel: str = ""
-        let url_path: str = ""
-
-        if !custom_permalink.is_empty() {
-            let p = if custom_permalink.starts_with("/") { custom_permalink.clone() } else { "/$custom_permalink" }
-            url_path = p.clone()
-            let stripped: view str = p[1..p.len()]
-            if p == "/" {
-                out_rel = "index.html"
-            } else if p.ends_with("/") {
-                out_rel = "${stripped}index.html"
-            } else if has_dot(stripped.to_owned()) {
-                out_rel = stripped.to_owned()
-            } else {
-                out_rel = "$stripped/index.html"
-                url_path = "$p/"
-            }
-        } else if is_double_ext_non_html {
-            // e.g. robots.txt.hbs -> robots.txt, musings/feed.xml.hbs -> musings/feed.xml
-            out_rel = if dir.is_empty() { stem.clone() } else { "$dir/$stem" }
-            url_path = "/$out_rel"
-        } else if logical_stem == "index" {
-            if logical_dir.is_empty() {
-                out_rel = "index.html"
-                url_path = "/"
-            } else {
-                out_rel = "$logical_dir/index.html"
-                url_path = "/$logical_dir/"
-            }
-        } else {
-            if logical_dir.is_empty() {
-                out_rel = "$eff_slug/index.html"
-                url_path = "/$eff_slug/"
-            } else {
-                out_rel = "$logical_dir/$eff_slug/index.html"
-                url_path = "/$logical_dir/$eff_slug/"
-            }
-        }
-
-        // Prefix localized routes with /<lang>/ when non-default language (or prefix_default = true)
-        if i18n.enabled && is_html && custom_permalink.is_empty() && !page_lang.is_empty() {
-            if page_lang != i18n.default_lang || i18n.prefix_default {
-                if url_path == "/" {
-                    url_path = "/$page_lang/"
-                    out_rel = "$page_lang/index.html"
-                } else {
-                    url_path = "/$page_lang$url_path"
-                    out_rel = "$page_lang/$out_rel"
-                }
-            }
-        }
-
-        if from_data.is_empty() {
-            if seen_outputs.lookup(out_rel) is .Some(prev_src) {
-                fail .Collision {
-                    out_rel: move out_rel,
-                    first_src: move prev_src,
-                    second_src: full.clone(),
-                }
-            }
-            seen_outputs.insert(out_rel.clone(), full.clone())
-        }
-
-        let url = marrow.util.join_site_url(site_url, url_path)
-
-        pages.push(PageEntry {
-            source_path: move full,
-            rel_path: move rel,
-            out_rel: move out_rel,
-            url_path: move url_path,
-            url: move url,
-            section: move section,
-            slug: move eff_slug,
+        content_work.push(ContentFileWork {
+            full: move full,
+            rel: move rel,
+            dir: move dir,
+            stem: move stem,
             kind: kind,
-            is_html: is_html,
-            is_section_index: is_section_index,
-            title: move title,
-            summary: move summary,
-            date: move date,
-            draft: draft,
-            layout: move layout,
-            tags: move tags,
-            params: move fm.meta,
-            body: move fm.body,
-            raw_frontmatter: move fm.raw_frontmatter,
-            body_start_line: fm.body_start_line,
-            aliases: move aliases,
-            paginate_by: paginate_by,
-            paginate_section: move paginate_section,
-            from_data: move from_data,
-            raw_permalink: move custom_permalink,
-            bundle_dir: move bundle_dir,
-            lang: move page_lang,
-            translation_key: move translation_key,
         })
+    }
+
+    let discovered: Vec<DiscoveredPage> = if content_work.len() >= PAR_DISCOVER_THRESHOLD {
+        std.tasks.par_map(content_work.view_of()) { w =>
+            parse_content_file(w, site_url, include_drafts, i18n)
+        }
+    } else {
+        let seq: Vec<DiscoveredPage> = Vec.with_capacity(content_work.len())
+        for w in content_work {
+            seq.push(parse_content_file(w, site_url, include_drafts, i18n))
+        }
+        move seq
+    }
+
+    let pages: Vec<PageEntry> = Vec.with_capacity(discovered.len())
+    let seen_outputs: Map<str, str> = Map.new()
+
+    for item in move discovered {
+        if item.err is .Some(e) {
+            fail move e
+        }
+        let .Some(p) = item.page else { continue }
+        if p.from_data.is_empty() {
+            if seen_outputs.lookup(p.out_rel) is .Some(prev_src) {
+                fail .Collision {
+                    out_rel: move p.out_rel,
+                    first_src: move prev_src,
+                    second_src: move p.source_path,
+                }
+            }
+            seen_outputs.insert(p.out_rel.clone(), p.source_path.clone())
+        }
+        pages.push(move p)
     }
 
     // Attach co-located non-content assets to matching index.* bundle pages

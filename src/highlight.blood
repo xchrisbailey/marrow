@@ -72,7 +72,7 @@ pub fn highlight_code(lang: str, code: str) -> str {
         out.push_str(">")
         marrow.util.html_escape_into(code, mut out)
         out.push_str("</code></pre>\n")
-        return out.to_str() ?? ""
+        return std.bytes.Bytes.into_str_lossy(move out)
     }
 
     out.push_str("<pre class=\"marrow-code\"><code class=\"language-")
@@ -100,27 +100,24 @@ pub fn highlight_code(lang: str, code: str) -> str {
         let cursor = 0u64
         for sp in spans {
             if sp.start > cursor && sp.start <= line_str.len() {
-                let gap: view str = line_str[cursor..sp.start]
-                marrow.util.html_escape_into(gap.to_owned(), mut out)
+                marrow.util.html_escape_range_into(line_str, cursor, sp.start, mut out)
             }
             if sp.end > sp.start && sp.end <= line_str.len() {
-                let tok_view: view str = line_str[sp.start..sp.end]
                 let cls = tone_class(sp.tone)
                 if !cls.is_empty() {
                     out.push_str("<span class=\"tok-")
                     out.push_str(cls)
                     out.push_str("\">")
-                    marrow.util.html_escape_into(tok_view.to_owned(), mut out)
+                    marrow.util.html_escape_range_into(line_str, sp.start, sp.end, mut out)
                     out.push_str("</span>")
                 } else {
-                    marrow.util.html_escape_into(tok_view.to_owned(), mut out)
+                    marrow.util.html_escape_range_into(line_str, sp.start, sp.end, mut out)
                 }
                 cursor = sp.end
             }
         }
         if cursor < line_str.len() {
-            let tail: view str = line_str[cursor..line_str.len()]
-            marrow.util.html_escape_into(tail.to_owned(), mut out)
+            marrow.util.html_escape_range_into(line_str, cursor, line_str.len(), mut out)
         }
         if has_nl {
             out.push_byte('\n')
@@ -131,7 +128,7 @@ pub fn highlight_code(lang: str, code: str) -> str {
     }
 
     out.push_str("</code></pre>\n")
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn plain_code(lang: str, code: str) -> str {
@@ -146,7 +143,7 @@ pub fn plain_code(lang: str, code: str) -> str {
     out.push_str(">")
     marrow.util.html_escape_into(code, mut out)
     out.push_str("</code></pre>\n")
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub struct CodeBlockMeta {
@@ -385,27 +382,24 @@ pub fn highlight_code_meta(meta: CodeBlockMeta, code: str, highlight_enabled: bo
             let cursor = 0u64
             for sp in spans {
                 if sp.start > cursor && sp.start <= line_str.len() {
-                    let gap: view str = line_str[cursor..sp.start]
-                    marrow.util.html_escape_into(gap.to_owned(), mut out)
+                    marrow.util.html_escape_range_into(line_str, cursor, sp.start, mut out)
                 }
                 if sp.end > sp.start && sp.end <= line_str.len() {
-                    let tok_view: view str = line_str[sp.start..sp.end]
                     let cls = tone_class(sp.tone)
                     if !cls.is_empty() {
                         out.push_str("<span class=\"tok-")
                         out.push_str(cls)
                         out.push_str("\">")
-                        marrow.util.html_escape_into(tok_view.to_owned(), mut out)
+                        marrow.util.html_escape_range_into(line_str, sp.start, sp.end, mut out)
                         out.push_str("</span>")
                     } else {
-                        marrow.util.html_escape_into(tok_view.to_owned(), mut out)
+                        marrow.util.html_escape_range_into(line_str, sp.start, sp.end, mut out)
                     }
                     cursor = sp.end
                 }
             }
             if cursor < line_str.len() {
-                let tail: view str = line_str[cursor..line_str.len()]
-                marrow.util.html_escape_into(tail.to_owned(), mut out)
+                marrow.util.html_escape_range_into(line_str, cursor, line_str.len(), mut out)
             }
         } else {
             marrow.util.html_escape_into(line_str, mut out)
@@ -428,5 +422,5 @@ pub fn highlight_code_meta(meta: CodeBlockMeta, code: str, highlight_enabled: bo
         out.push_str("</figure>")
     }
     out.push_byte('\n')
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str_lossy(move out)
 }

@@ -53,9 +53,9 @@ pub fn emit_alias_redirects(
                 continue
             }
             let stub_html = render_redirect_stub(target_rel, canonical)
-            let bytes = std.bytes.of_str(stub_html)
+            let raw_bytes: [u8] = stub_html
             try {
-                marrow.assets.write_output_bytes(out_dir, alias_out_rel, bytes.view_of())?
+                marrow.assets.write_output_bytes(out_dir, alias_out_rel, raw_bytes)?
             } catch {
                 ae => fail EmitError { stage: "aliases", message: ae.format() }
             }

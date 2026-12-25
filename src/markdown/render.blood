@@ -705,7 +705,7 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
         }
     }
 
-    let final_html = out.to_str() ?? ""
+    let final_html = std.bytes.Bytes.into_str_lossy(move out)
     if !math_slots.is_empty() {
         final_html = restore_math_slots(move final_html, math_slots.view_of())
     }

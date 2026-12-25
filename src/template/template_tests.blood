@@ -239,3 +239,32 @@ test "lazy section borrow via PageLocals.section_name" {
     let out = render_parsed(nodes.view_of(), "sec.hbs", g, locals, empty_partials, 64u64)?
     assert out.html == "[SecA][SecB]"
 }
+
+test "phase 4: scan_nodes_refs detects collections, related, taxonomy, and non-term pages" {
+    let refs_empty = TemplateRefs {}
+    let n_empty = parse_template("<h1>{{ $$page.title }}</h1>{{{ $$page.content }}}", "plain.hbs")?
+    scan_nodes_refs(n_empty.view_of(), mut refs_empty)
+    assert !refs_empty.uses_pages
+    assert !refs_empty.uses_sections
+    assert !refs_empty.uses_tags
+    assert !refs_empty.uses_taxonomies
+    assert !refs_empty.uses_related
+    assert !refs_empty.uses_taxonomy_global
+    assert !refs_empty.uses_term_pages_on_list
+
+    let refs_term = TemplateRefs {}
+    let n_term = parse_template("{{#each $$term.pages as p}}{{ p.title }}{{/each}}", "term.hbs")?
+    scan_nodes_refs(n_term.view_of(), mut refs_term)
+    assert !refs_term.uses_term_pages_on_list
+
+    let refs_all = TemplateRefs {}
+    let n_all = parse_template("{{#each $$pages as p}}{{ p.title }}{{/each}}{{#each $$section as s}}{{/each}}{{#each $$tags.rust as t}}{{/each}}{{#each $$taxonomies.cats as c}}{{/each}}{{#each $$page.related as r}}{{/each}}{{ $$taxonomy.name }}{{#each $$terms as tm}}{{#each tm.pages as tp}}{{/each}}{{/each}}", "all.hbs")?
+    scan_nodes_refs(n_all.view_of(), mut refs_all)
+    assert refs_all.uses_pages
+    assert refs_all.uses_sections
+    assert refs_all.uses_tags
+    assert refs_all.uses_taxonomies
+    assert refs_all.uses_related
+    assert refs_all.uses_taxonomy_global
+    assert refs_all.uses_term_pages_on_list
+}
