@@ -1,0 +1,95 @@
+namespace marrow.util
+
+pub fn use_color(fd: i32) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if !std.sys.Stdio.is_tty(fd) {
+        return false
+    }
+    match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => v.is_empty()
+        .None => true
+    }
+}
+
+priv fn wrap_ansi(code: str, s: str, color: bool) -> str {
+    if !color {
+        return s.clone()
+    }
+    let esc = std.text.from_utf8_slice([27u8]) ?? ""
+    "${esc}[${code}m${s}${esc}[0m"
+}
+
+pub fn style_green(s: str, color: bool) -> str {
+    wrap_ansi("32", s, color)
+}
+
+pub fn style_red(s: str, color: bool) -> str {
+    wrap_ansi("31", s, color)
+}
+
+pub fn style_yellow(s: str, color: bool) -> str {
+    wrap_ansi("33", s, color)
+}
+
+pub fn style_cyan(s: str, color: bool) -> str {
+    wrap_ansi("36", s, color)
+}
+
+pub fn style_bold(s: str, color: bool) -> str {
+    wrap_ansi("1", s, color)
+}
+
+pub fn style_dim(s: str, color: bool) -> str {
+    wrap_ansi("2", s, color)
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if bytes < 1024u64 {
+        out.push_u64(bytes)
+        out.push_str(" B")
+    } else if bytes < 1_048_576u64 {
+        let tenths = (bytes * 10u64 + 512u64) / 1024u64
+        out.push_u64(tenths / 10u64)
+        out.push_byte('.')
+        out.push_u64(tenths % 10u64)
+        out.push_str(" KB")
+    } else {
+        let tenths = (bytes * 10u64 + 524_288u64) / 1_048_576u64
+        out.push_u64(tenths / 10u64)
+        out.push_byte('.')
+        out.push_u64(tenths % 10u64)
+        out.push_str(" MB")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Wildcard glob matcher supporting `*` (matches any sequence of bytes).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pn = pattern.len()
+    let tn = text.len()
+    let pi = 0u64
+    let ti = 0u64
+    let star_pi = pn + 1u64
+    let star_ti = 0u64
+
+    while ti < tn {
+        if pi < pn && pattern.byte(pi) == text.byte(ti) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pn && pattern.byte(pi) == '*' {
+            star_pi = pi
+            star_ti = ti
+            pi += 1u64
+        } else if star_pi <= pn {
+            pi = star_pi + 1u64
+            star_ti += 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pattern.byte(pi) == '*' {
+        pi += 1u64
+    }
+    pi == pn
+}

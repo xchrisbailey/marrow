@@ -5,7 +5,7 @@ namespace marrow
 pub enum Cli {
     /// Build the static site into the output directory.
     Build {
-        @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
+        @cli.Command(short: "r", long: "root", help: "Project root directory (auto-discovers marrow.toml if omitted)", default: "")
         root: str,
         @cli.Command(short: "o", long: "out", help: "Override output directory", default: "")
         out: str,
@@ -19,10 +19,12 @@ pub enum Cli {
         strict: bool,
         @cli.Command(long: "compress", help: "Emit .gz and .zst pre-compressed sibling files")
         compress: bool,
+        @cli.Command(long: "json", help: "Emit build report as JSON")
+        json: bool,
     },
     /// Build and validate internal links, images, and heading fragments.
     Check {
-        @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
+        @cli.Command(short: "r", long: "root", help: "Project root directory (auto-discovers marrow.toml if omitted)", default: "")
         root: str,
         @cli.Command(short: "o", long: "out", help: "Override output directory", default: "")
         out: str,
@@ -32,10 +34,12 @@ pub enum Cli {
         strict: bool,
         @cli.Command(long: "external", help: "Also validate external http:// and https:// links")
         external: bool,
+        @cli.Command(long: "json", help: "Emit check report as JSON")
+        json: bool,
     },
     /// Serve the site locally with file watching and live reload.
     Dev {
-        @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
+        @cli.Command(short: "r", long: "root", help: "Project root directory (auto-discovers marrow.toml if omitted)", default: "")
         root: str,
         @cli.Command(long: "host", help: "Bind address", default: "127.0.0.1")
         host: str,
@@ -50,7 +54,7 @@ pub enum Cli {
     Publish {
         @cli.Command(positional: true, help: "Target content path (e.g. posts/my-post)")
         target: str,
-        @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
+        @cli.Command(short: "r", long: "root", help: "Project root directory (auto-discovers marrow.toml if omitted)", default: "")
         root: str,
         @cli.Command(long: "unpublish", help: "Set draft: true instead of draft: false")
         unpublish: bool,
@@ -61,7 +65,7 @@ pub enum Cli {
     New {
         @cli.Command(positional: true, help: "Target content path (e.g. posts/my-post)")
         target: str,
-        @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
+        @cli.Command(short: "r", long: "root", help: "Project root directory (auto-discovers marrow.toml if omitted)", default: "")
         root: str,
         @cli.Command(short: "t", long: "title", help: "Page title (defaults to humanized slug)", default: "")
         title: str,
@@ -80,8 +84,13 @@ pub enum Cli {
     },
     /// Remove generated output directory and incremental cache.
     Clean {
-        @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
+        @cli.Command(short: "r", long: "root", help: "Project root directory (auto-discovers marrow.toml if omitted)", default: "")
         root: str,
+    },
+    /// Print shell completion script (bash, zsh, or fish).
+    Completions {
+        @cli.Command(positional: true, help: "Shell name: bash, zsh, or fish")
+        shell: str,
     },
     /// Scaffold a starter Marrow project directory.
     Init {
@@ -138,11 +147,75 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
     }
 }
 
+priv fn print_warnings(warnings: [str], color_err: bool) needs { std.sys.Stdio } {
+    for w in warnings {
+        let prefix = marrow.util.style_yellow("warning:", color_err)
+        std.sys.Stdio.eprintln("$prefix $w")
+    }
+}
+
+priv fn build_report_to_json(report: marrow.builder.BuildReport) -> str {
+    let obj = marrow.value.empty_obj()
+    obj.set("ok", marrow.value.from_bool(true))
+    obj.set("pages_rendered", marrow.value.from_int(report.pages_rendered.to_i64()))
+    obj.set("pages_skipped", marrow.value.from_int(report.pages_skipped.to_i64()))
+    obj.set("feeds_written", marrow.value.from_int(report.feeds_written.to_i64()))
+    obj.set("assets_emitted", marrow.value.from_int(report.assets_emitted.to_i64()))
+    obj.set("static_copied", marrow.value.from_int(report.static_copied.to_i64()))
+    obj.set("stale_removed", marrow.value.from_int(report.stale_removed.to_i64()))
+    obj.set("elapsed_ms", marrow.value.from_int(report.elapsed_ms.to_i64()))
+    let warns: Vec<marrow.value.Value> = Vec.with_capacity(report.warnings.len())
+    for w in report.warnings {
+        warns.push(marrow.value.from_str(w.clone()))
+    }
+    obj.set("warnings", marrow.value.from_list(move warns))
+    marrow.value.to_json(obj)
+}
+
+priv fn check_report_to_json(report: marrow.checker.CheckReport) -> str {
+    let obj = marrow.value.empty_obj()
+    obj.set("ok", marrow.value.from_bool(report.broken.is_empty()))
+    obj.set("pages_checked", marrow.value.from_int(report.pages_checked.to_i64()))
+    obj.set("links_checked", marrow.value.from_int(report.links_checked.to_i64()))
+    obj.set("external_links_checked", marrow.value.from_int(report.external_links_checked.to_i64()))
+    obj.set("external_cache_hits", marrow.value.from_int(report.external_cache_hits.to_i64()))
+    let broken_vals: Vec<marrow.value.Value> = Vec.with_capacity(report.broken.len())
+    for b in report.broken {
+        let bo = marrow.value.empty_obj()
+        bo.set("source_page", marrow.value.from_str(b.source_page.clone()))
+        bo.set("kind", marrow.value.from_str(b.kind.clone()))
+        bo.set("target", marrow.value.from_str(b.target.clone()))
+        bo.set("reason", marrow.value.from_str(b.reason.clone()))
+        broken_vals.push(move bo)
+    }
+    obj.set("broken", marrow.value.from_list(move broken_vals))
+    marrow.value.to_json(obj)
+}
+
+pub fn render_completions(shell_name: str) -> Result<str, str> {
+    let lc = marrow.util.ascii_lower(shell_name.trim())
+    let sh: cli.Shell = if lc == "bash" {
+        .Bash
+    } else if lc == "zsh" {
+        .Zsh
+    } else if lc == "fish" {
+        .Fish
+    } else {
+        return .Err("unknown shell '$shell_name' (expected bash, zsh, or fish)")
+    }
+    let s = cli.root("marrow", "Marrow — fast native static site generator written in Blood.")
+    marrow.Cli.spec(mut s, cli.ROOT_CMD)
+    .Ok(cli.complete(s, sh))
+}
+
 pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, http.Client } {
+    let color_out = marrow.util.use_color(1)
+    let color_err = marrow.util.use_color(2)
     match cmd {
-        .Build { root, out, minify, drafts, clean, strict, compress } => {
+        .Build { root, out, minify, drafts, clean, strict, compress, json } => {
+            let eff_root = marrow.util.find_project_root(root)
             let opts = marrow.builder.BuildOptions {
-                root: root.clone(),
+                root: eff_root,
                 out_dir_override: out.clone(),
                 minify_override: if minify { .Some(true) } else { .None },
                 drafts_override: if drafts { .Some(true) } else { .None },
@@ -155,17 +228,33 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std
                 marrow.builder.build_site(opts)?
             } catch {
                 e => {
-                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    if json {
+                        let eo = marrow.value.empty_obj()
+                        eo.set("ok", marrow.value.from_bool(false))
+                        eo.set("error", marrow.value.from_str(e.format()))
+                        println_out(marrow.value.to_json(eo))
+                    } else {
+                        let prefix = marrow.util.style_red("error:", color_err)
+                        std.sys.Stdio.eprintln("$prefix ${e.format()}")
+                    }
                     return 1u8
                 }
             }
-            println_out("marrow built ${report.pages_rendered} pages, ${report.feeds_written} feeds, ${report.assets_emitted} assets in ${report.elapsed_ms}ms")
+            if json {
+                println_out(build_report_to_json(report))
+            } else {
+                print_warnings(report.warnings.view_of(), color_err)
+                let label = marrow.util.style_green("marrow built", color_out)
+                let time_s = marrow.util.style_dim("${report.elapsed_ms}ms", color_out)
+                println_out("$label ${report.pages_rendered} pages, ${report.feeds_written} feeds, ${report.assets_emitted} assets in $time_s")
+            }
             0u8
         }
-        .Check { root, out, drafts, strict, external } => {
+        .Check { root, out, drafts, strict, external, json } => {
             let _ = strict
+            let eff_root = marrow.util.find_project_root(root)
             let opts = marrow.builder.BuildOptions {
-                root: root.clone(),
+                root: eff_root,
                 out_dir_override: out.clone(),
                 drafts_override: if drafts { .Some(true) } else { .None },
                 dev_mode: false,
@@ -174,27 +263,43 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std
                 marrow.builder.check_site_with_external(opts, external)?
             } catch {
                 e => {
-                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    if json {
+                        let eo = marrow.value.empty_obj()
+                        eo.set("ok", marrow.value.from_bool(false))
+                        eo.set("error", marrow.value.from_str(e.format()))
+                        println_out(marrow.value.to_json(eo))
+                    } else {
+                        let prefix = marrow.util.style_red("error:", color_err)
+                        std.sys.Stdio.eprintln("$prefix ${e.format()}")
+                    }
                     return 1u8
                 }
             }
+            if json {
+                println_out(check_report_to_json(report))
+                return if report.broken.is_empty() { 0u8 } else { 1u8 }
+            }
             if !report.broken.is_empty() {
                 for b in report.broken {
-                    std.sys.Stdio.eprintln(b.format())
+                    let prefix = marrow.util.style_red("broken", color_err)
+                    std.sys.Stdio.eprintln("$prefix [${b.kind}] in ${b.source_page} -> ${b.target} (${b.reason})")
                 }
-                std.sys.Stdio.eprintln("marrow check failed: ${report.broken.len()} broken link(s) across ${report.pages_checked} pages")
+                let fail_lbl = marrow.util.style_red("marrow check failed:", color_err)
+                std.sys.Stdio.eprintln("$fail_lbl ${report.broken.len()} broken link(s) across ${report.pages_checked} pages")
                 return 1u8
             }
+            let ok_lbl = marrow.util.style_green("marrow check ok:", color_out)
             if external {
-                println_out("marrow check ok: ${report.pages_checked} pages, ${report.links_checked} internal links, ${report.external_links_checked} external links (${report.external_cache_hits} cached) verified")
+                println_out("$ok_lbl ${report.pages_checked} pages, ${report.links_checked} internal links, ${report.external_links_checked} external links (${report.external_cache_hits} cached) verified")
             } else {
-                println_out("marrow check ok: ${report.pages_checked} pages, ${report.links_checked} internal links verified")
+                println_out("$ok_lbl ${report.pages_checked} pages, ${report.links_checked} internal links verified")
             }
             0u8
         }
         .Dev { root, host, port, drafts, open } => {
+            let eff_root = marrow.util.find_project_root(root)
             let dopts = marrow.server.DevOptions {
-                root: root.clone(),
+                root: eff_root,
                 host: host.clone(),
                 port: port,
                 drafts: drafts || true,
@@ -204,14 +309,16 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std
                 marrow.server.serve(dopts)?
             } catch {
                 e => {
-                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    let prefix = marrow.util.style_red("error:", color_err)
+                    std.sys.Stdio.eprintln("$prefix ${e.format()}")
                     1u8
                 }
             }
         }
         .Publish { target, root, unpublish, bump_date } => {
+            let eff_root = marrow.util.find_project_root(root)
             let popts = marrow.scaffold.PublishOptions {
-                root: root.clone(),
+                root: eff_root,
                 target: target.clone(),
                 unpublish: unpublish,
                 bump_date: bump_date,
@@ -220,17 +327,20 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std
                 marrow.scaffold.publish_content(popts)?
             } catch {
                 e => {
-                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    let prefix = marrow.util.style_red("error:", color_err)
+                    std.sys.Stdio.eprintln("$prefix ${e.format()}")
                     return 1u8
                 }
             }
             let verb = if unpublish { "unpublished" } else { "published" }
-            println_out("$verb $updated")
+            let styled = marrow.util.style_green(verb, color_out)
+            println_out("$styled $updated")
             0u8
         }
         .New { target, root, title, tags, archetype, bundle, publish, edit, force } => {
+            let eff_root = marrow.util.find_project_root(root)
             let nopts = marrow.scaffold.NewOptions {
-                root: root.clone(),
+                root: eff_root,
                 target: target.clone(),
                 title: title.clone(),
                 force: force,
@@ -243,31 +353,49 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std
                 marrow.scaffold.new_content_detailed(nopts)?
             } catch {
                 e => {
-                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    let prefix = marrow.util.style_red("error:", color_err)
+                    std.sys.Stdio.eprintln("$prefix ${e.format()}")
                     return 1u8
                 }
             }
-            println_out("created ${res.file_path} -> ${res.url_path}")
+            let lbl = marrow.util.style_green("created", color_out)
+            println_out("$lbl ${res.file_path} -> ${res.url_path}")
             if edit {
                 open_in_editor(res.file_path)
             }
             0u8
         }
         .Clean { root } => {
+            let eff_root = marrow.util.find_project_root(root)
             let ok = try {
-                marrow.scaffold.clean_site(root)?
+                marrow.scaffold.clean_site(eff_root)?
                 true
             } catch {
                 e => {
-                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    let prefix = marrow.util.style_red("error:", color_err)
+                    std.sys.Stdio.eprintln("$prefix ${e.format()}")
                     false
                 }
             }
             if !ok {
                 return 1u8
             }
-            println_out("marrow cleaned $root")
+            let cl_lbl = marrow.util.style_green("marrow cleaned", color_out)
+            println_out("$cl_lbl $eff_root")
             0u8
+        }
+        .Completions { shell } => {
+            match render_completions(shell) {
+                .Ok(script) => {
+                    println_out(script)
+                    0u8
+                }
+                .Err(msg) => {
+                    let prefix = marrow.util.style_red("error:", color_err)
+                    std.sys.Stdio.eprintln("$prefix $msg")
+                    1u8
+                }
+            }
         }
         .Init { dir, template, title, git, force } => {
             let tpl = try {

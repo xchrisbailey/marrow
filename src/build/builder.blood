@@ -24,6 +24,7 @@ pub struct BuildReport {
     pub elapsed_ms: u64
     pub css_only: bool
     pub css_urls: Vec<str> = []
+    pub warnings: Vec<str> = []
     pub manifest: marrow.graph.BuildManifest
 }
 
@@ -844,6 +845,7 @@ priv fn run_build_core(
         elapsed_ms: elapsed_ms,
         css_only: css_only,
         css_urls: move css_urls,
+        warnings: cfg.warnings.clone(),
         manifest: move manifest,
     }
 }

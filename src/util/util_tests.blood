@@ -51,3 +51,16 @@ test "path, URL joining, and hashing helpers" {
     assert h.len() == 8u64
     assert h == hash_str_hex8("marrow")
 }
+
+test "qol phase 2: format_bytes, glob_match, and style helpers" {
+    assert format_bytes(512u64) == "512 B"
+    assert format_bytes(2048u64) == "2.0 KB"
+    assert format_bytes(1_572_864u64) == "1.5 MB"
+    assert glob_match("https://example.com/*", "https://example.com/foo/bar")
+    assert glob_match("*.pdf", "docs/manual.pdf")
+    assert glob_match("/legacy/*", "/legacy/old-page/")
+    assert !glob_match("*.pdf", "docs/manual.html")
+    assert style_green("ok", false) == "ok"
+    assert style_green("ok", true).contains("ok")
+    assert style_green("ok", true) != "ok"
+}
