@@ -1,5 +1,7 @@
 namespace marrow
 
+pub const MARROW_VERSION: str = "0.3.0"
+
 /// Marrow — fast native static site generator written in Blood.
 @derive(cli.Command)
 pub enum Cli {
@@ -663,7 +665,7 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Proces
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
     } {
         try {
-            let cmd = cli.parse_versioned<marrow.Cli>("marrow", "0.3.0", std.os.args())?
+            let cmd = cli.parse_versioned<marrow.Cli>("marrow", MARROW_VERSION, std.os.args())?
             run_cli(cmd)
         } catch {
             u => cli.report(u)
