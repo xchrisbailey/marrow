@@ -1,0 +1,70 @@
+namespace marrow.router
+
+test "discover maps clean urls, double extensions, sections, tags, and skips drafts and underscore files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/content/musings")?
+        std.sys.Fs.make_dir_all("/site/content/platform")?
+        std.sys.write_text("/site/content/index.hbs", "---\ntitle: Home\n---\n<h1>Home</h1>")?
+        std.sys.write_text("/site/content/design-system.hbs", "---\ntitle: Guide\n---\n<main></main>")?
+        std.sys.write_text("/site/content/robots.txt.hbs", "User-agent: *\n")?
+        std.sys.write_text("/site/content/sitemap.xml.hbs", "<urlset></urlset>")?
+        std.sys.write_text("/site/content/musings/index.hbs", "---\ntitle: Musings\n---\nlist")?
+        std.sys.write_text("/site/content/musings/post-one.md", "---\ntitle: Post One\ndate: 2026-12-16\ntags: [blood, ssg]\n---\nHello")?
+        std.sys.write_text("/site/content/musings/draft-post.md", "---\ntitle: Draft\ndraft: true\n---\nSecret")?
+        std.sys.write_text("/site/content/musings/_template.md", "---\ntitle: Template\n---\nSkip")?
+        std.sys.write_text("/site/content/platform/mac.hbs", "---\ntitle: Mac\nnoindex: true\n---\nMac")?
+
+        let prod = discover("/site", "https://srcery.computer/", false)?
+        assert prod.pages.len() == 7u64
+        // all_files includes draft-post.md (8 total), excludes _template.md
+        assert prod.all_files.len() == 8u64
+
+        let dev = discover("/site", "https://srcery.computer/", true)?
+        assert dev.pages.len() == 8u64
+
+        let found_robots = false
+        let found_post = false
+        for p in prod.pages {
+            if p.url_path == "/robots.txt" {
+                found_robots = true
+                assert p.out_rel == "robots.txt"
+                assert !p.is_html
+            }
+            if p.url_path == "/musings/post-one/" {
+                found_post = true
+                assert p.out_rel == "musings/post-one/index.html"
+                assert p.url == "https://srcery.computer/musings/post-one/"
+                assert p.section == "musings"
+                assert p.is_html
+                assert !p.is_section_index
+                assert p.tags.len() == 2u64
+            }
+        }
+        assert found_robots
+        assert found_post
+
+        let cols = build_collection_values(prod.pages.view_of())
+        assert cols.pages.len() == 7u64
+        let musings = cols.sections.get("musings") ?? marrow.value.null()
+        assert musings.len() == 2u64
+        let blood_tag = cols.tags.get("blood") ?? marrow.value.null()
+        assert blood_tag.len() == 1u64
+    }
+}
+
+test "discover detects route collisions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/content/about")?
+        std.sys.write_text("/site/content/about.md", "# About")?
+        std.sys.write_text("/site/content/about/index.hbs", "About")?
+
+        let collided = try {
+            let _ = discover("/site", "https://example.com/", false)?
+            false
+        } catch {
+            RouteError.Collision { out_rel, .. } => out_rel == "about/index.html"
+            _ => false
+        }
+        assert collided
+    }
+}

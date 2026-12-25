@@ -1,0 +1,492 @@
+namespace marrow.markdown
+
+pub struct MarkdownOptions {
+    pub heading_ids: bool = true
+    pub unsafe_html: bool = true
+    pub highlight: bool = true
+    pub mermaid: bool = true
+}
+
+pub fn slugify_heading(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let last_dash = true
+    for i in 0u64..text.len() {
+        let ch = text.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32u8)
+            last_dash = false
+        } else if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+            b.push_byte(ch)
+            last_dash = false
+        } else if ch == ' ' || ch == '-' || ch == '_' || ch == '/' {
+            if !last_dash {
+                b.push_byte('-')
+                last_dash = true
+            }
+        }
+    }
+    let s = b.to_str() ?? ""
+    if s.ends_with("-") && s.len() > 0 {
+        let trimmed: view str = s[0..(s.len() - 1u64)]
+        return trimmed.to_owned()
+    }
+    s
+}
+
+priv fn hex_u64_8(h: u64) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    let shift = 28u64
+    for _ in 0u64..8u64 {
+        let nib = (h >> shift) & 0xfu64
+        b.push_byte(digits.byte(nib))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+    b.to_str() ?? "00000000"
+}
+
+pub fn scope_svg_ids(svg: str, prefix: str) -> str {
+    // Collect all id="..." values
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let pos = 0u64
+    let needle = "id=\""
+    loop {
+        let found = try {
+            svg.find_from(needle, pos)?
+        } catch {
+            _ => break
+        }
+        let val_start = found + 4u64
+        let quote_end = try {
+            svg.find_from("\"", val_start)?
+        } catch {
+            _ => break
+        }
+        if quote_end > val_start {
+            // Ensure preceded by whitespace or '<' (not e.g. data-id=")
+            let ok_prev = found == 0u64 || svg.byte(found - 1u64) == ' ' || svg.byte(found - 1u64) == '\t' || svg.byte(found - 1u64) == '\n'
+            if ok_prev {
+                let id_view: view str = svg[val_start..quote_end]
+                let id_str = id_view.to_owned()
+                if !seen.contains(id_str) {
+                    seen.insert(id_str.clone())
+                    ids.push(move id_str)
+                }
+            }
+        }
+        pos = quote_end + 1u64
+    }
+
+    if ids.is_empty() {
+        return svg.clone()
+    }
+
+    let scoped = svg.clone()
+    for id in ids {
+        let next = "$prefix-$id"
+        scoped = scoped.replace("id=\"$id\"", "id=\"$next\"")
+        scoped = scoped.replace("url(#$id)", "url(#$next)")
+        scoped = scoped.replace("href=\"#$id\"", "href=\"#$next\"")
+    }
+    scoped
+}
+
+pub fn render_mermaid_block(code: str) -> Option<str> {
+    let trimmed = code.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let svg = try {
+        mermaid.render_svg_bare(trimmed, mermaid.Style.dark())?
+    } catch {
+        _ => return .None
+    }
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let h = std.hash.xxh64(raw_bytes.view_of(), 0u64)
+    let prefix = "m-${hex_u64_8(h)}"
+    let scoped = scope_svg_ids(svg, prefix)
+    .Some("<figure class=\"mermaid\">$scoped</figure>\n")
+}
+
+priv fn extract_lang(info: str) -> str {
+    let t = info.trim()
+    let i = 0u64
+    while i < t.len() {
+        let ch = t.byte(i)
+        if ch == ' ' || ch == '\t' {
+            break
+        }
+        i += 1u64
+    }
+    let v: view str = t[0..i]
+    v.to_owned()
+}
+
+priv fn slice_str(bytes: [u8], sp: md.Span) -> str {
+    if sp.end <= sp.start || sp.end > bytes.len() {
+        return ""
+    }
+    let sub = bytes[sp.start..sp.end]
+    std.text.from_utf8_slice(sub) ?? ""
+}
+
+priv fn push_bytes_escaped(data: [u8], mut out: std.bytes.Bytes) {
+    let s = std.text.from_utf8_slice(data) ?? ""
+    marrow.highlight.html_escape_into(s, mut out)
+}
+
+priv fn push_inline_tag(tag: md.Tag, close: bool, mut out: std.bytes.Bytes) {
+    if close {
+        out.push_str("</")
+    } else {
+        out.push_str("<")
+    }
+    match tag {
+        .Em => out.push_str("em>")
+        .Strong => out.push_str("strong>")
+        .Del => out.push_str("del>")
+    }
+}
+
+priv fn render_inlines(mut inl: md.Inlines, data: [u8], unsafe_html: bool, mut out: std.bytes.Bytes) {
+    let img_depth = 0u64
+    inl.parse(data) { ev =>
+        match ev {
+            .Text { text } => push_bytes_escaped(text, mut out)
+            .Code { text } => {
+                if img_depth == 0u64 {
+                    out.push_str("<code>")
+                    push_bytes_escaped(text, mut out)
+                    out.push_str("</code>")
+                } else {
+                    push_bytes_escaped(text, mut out)
+                }
+            }
+            .Html { text } => {
+                if img_depth == 0u64 {
+                    if unsafe_html {
+                        out.push_bytes(text)
+                    } else {
+                        push_bytes_escaped(text, mut out)
+                    }
+                }
+            }
+            .Autolink { kind, text, safe } => {
+                let s = std.text.from_utf8_slice(text) ?? ""
+                if img_depth > 0u64 {
+                    marrow.highlight.html_escape_into(s, mut out)
+                } else if safe {
+                    out.push_str("<a href=\"")
+                    match kind {
+                        .Email => out.push_str("mailto:")
+                        .Www => out.push_str("http://")
+                        _ => {}
+                    }
+                    marrow.highlight.html_escape_into(s, mut out)
+                    out.push_str("\">")
+                    marrow.highlight.html_escape_into(s, mut out)
+                    out.push_str("</a>")
+                } else {
+                    marrow.highlight.html_escape_into(s, mut out)
+                }
+            }
+            .Open { tag } => {
+                if img_depth == 0u64 {
+                    push_inline_tag(tag, false, mut out)
+                }
+            }
+            .Close { tag } => {
+                if img_depth == 0u64 {
+                    push_inline_tag(tag, true, mut out)
+                }
+            }
+            .Link { dest, title, safe } => {
+                if img_depth == 0u64 {
+                    out.push_str("<a href=\"")
+                    if safe {
+                        push_bytes_escaped(dest, mut out)
+                    }
+                    out.push_str("\"")
+                    if title is .Some(t) {
+                        out.push_str(" title=\"")
+                        push_bytes_escaped(t, mut out)
+                        out.push_str("\"")
+                    }
+                    out.push_str(">")
+                }
+            }
+            .EndLink => {
+                if img_depth == 0u64 {
+                    out.push_str("</a>")
+                }
+            }
+            .Image { dest, title, safe } => {
+                if img_depth == 0u64 {
+                    out.push_str("<img src=\"")
+                    if safe {
+                        push_bytes_escaped(dest, mut out)
+                    }
+                    out.push_str("\"")
+                    if title is .Some(t) {
+                        out.push_str(" title=\"")
+                        push_bytes_escaped(t, mut out)
+                        out.push_str("\"")
+                    }
+                    out.push_str(" alt=\"")
+                }
+                img_depth += 1u64
+            }
+            .EndImage => {
+                if img_depth > 0u64 {
+                    img_depth -= 1u64
+                    if img_depth == 0u64 {
+                        out.push_str("\" />")
+                    }
+                }
+            }
+            .Break { kind } => {
+                if img_depth > 0u64 {
+                    out.push_byte(' ')
+                } else {
+                    match kind {
+                        .Hard => out.push_str("<br />\n")
+                        .Soft => out.push_byte('\n')
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_plain_text(mut inl: md.Inlines, data: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    inl.parse(data) { ev =>
+        match ev {
+            .Text { text } => b.push_bytes(text)
+            .Code { text } => b.push_bytes(text)
+            .Autolink { text, .. } => b.push_bytes(text)
+            .Break { .. } => b.push_byte(' ')
+            _ => {}
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn align_attr(a: md.Align) -> str {
+    match a {
+        .None => ""
+        .Left => " style=\"text-align:left\""
+        .Right => " style=\"text-align:right\""
+        .Center => " style=\"text-align:center\""
+    }
+}
+
+priv fn render_table(mut inl: md.Inlines, table_bytes: [u8], columns: [md.TableColumn], layout: md.TableLayout, unsafe_html: bool, mut out: std.bytes.Bytes) {
+    let col_count = layout.end - layout.start
+    if col_count == 0u64 {
+        return
+    }
+    out.push_str("<table>\n<thead>\n<tr>\n")
+    for ci in layout.start..layout.end {
+        let col = columns[ci]
+        out.push_str("<th")
+        out.push_str(align_attr(col.align))
+        out.push_str(">")
+        if col.cell.end > col.cell.start && col.cell.end <= table_bytes.len() {
+            let cell_data = table_bytes[col.cell.start..col.cell.end]
+            render_inlines(mut inl, cell_data, unsafe_html, mut out)
+        }
+        out.push_str("</th>\n")
+    }
+    out.push_str("</tr>\n</thead>\n")
+
+    if layout.body < table_bytes.len() {
+        let body_bytes = table_bytes[layout.body..table_bytes.len()]
+        let body_str = std.text.from_utf8_slice(body_bytes) ?? ""
+        let lines = body_str.lines()
+        let has_rows = false
+        let cell_spans: Vec<md.Span> = []
+        for line in lines {
+            if line.trim().is_empty() {
+                continue
+            }
+            if !has_rows {
+                out.push_str("<tbody>\n")
+                has_rows = true
+            }
+            out.push_str("<tr>\n")
+            cell_spans.clear()
+            let line_bytes = std.bytes.of_str(line)
+            md.split_table_row(line_bytes.view_of(), mut cell_spans)
+            for ci in 0u64..col_count {
+                let col = columns[layout.start + ci]
+                out.push_str("<td")
+                out.push_str(align_attr(col.align))
+                out.push_str(">")
+                if ci < cell_spans.len() {
+                    let sp = cell_spans[ci]
+                    if sp.end > sp.start && sp.end <= line_bytes.len() {
+                        let cell_slice = line_bytes.view_of()[sp.start..sp.end]
+                        let cell_str = (std.text.from_utf8_slice(cell_slice) ?? "").trim()
+                        let cell_trimmed = std.bytes.of_str(cell_str)
+                        render_inlines(mut inl, cell_trimmed.view_of(), unsafe_html, mut out)
+                    }
+                }
+                out.push_str("</td>\n")
+            }
+            out.push_str("</tr>\n")
+        }
+        if has_rows {
+            out.push_str("</tbody>\n")
+        }
+    }
+    out.push_str("</table>\n")
+}
+
+pub fn render(src: str, opts: MarkdownOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len() + 128u64)
+    let slug_counts: Map<str, u64> = Map.new()
+
+    md.parse_events(src, .Gfm) { batch, mut inl =>
+        let events = batch.events
+        let text = batch.text
+        for idx in 0u64..events.len() {
+            let ev = events[idx]
+            match ev {
+                .Quote { count } => {
+                    for _ in 0u64..count {
+                        out.push_str("<blockquote>\n")
+                    }
+                }
+                .EndQuote { count } => {
+                    for _ in 0u64..count {
+                        out.push_str("</blockquote>\n")
+                    }
+                }
+                .Item { kind, position, task } => {
+                    match position {
+                        .First { .. } => match kind {
+                            .Bullet => out.push_str("<ul>\n")
+                            .Ordered { start } => {
+                                if start == 1u64 {
+                                    out.push_str("<ol>\n")
+                                } else {
+                                    out.push_str("<ol start=\"")
+                                    out.push_u64(start)
+                                    out.push_str("\">\n")
+                                }
+                            }
+                        }
+                        .Next => {}
+                    }
+                    out.push_str("<li>")
+                    match task {
+                        .None => {}
+                        .Unchecked => out.push_str("<input type=\"checkbox\" disabled /> ")
+                        .Checked => out.push_str("<input type=\"checkbox\" checked disabled /> ")
+                    }
+                }
+                .EndItem => {
+                    out.push_str("</li>\n")
+                }
+                .EndList { kind, count } => {
+                    for _ in 0u64..count {
+                        out.push_str("</li>\n")
+                        match kind {
+                            .Bullet => out.push_str("</ul>\n")
+                            .Ordered { .. } => out.push_str("</ol>\n")
+                        }
+                    }
+                }
+                .Heading { level, text: hspan } => {
+                    let lvl = if level < 1u64 { 1u64 } else if level > 6u64 { 6u64 } else { level }
+                    let hbytes = if hspan.end <= text.len() && hspan.start <= hspan.end {
+                        text[hspan.start..hspan.end]
+                    } else {
+                        text[0..0]
+                    }
+                    out.push_str("<h")
+                    out.push_u64(lvl)
+                    if opts.heading_ids {
+                        let plain = collect_plain_text(mut inl, hbytes)
+                        let base_slug = slugify_heading(plain)
+                        if !base_slug.is_empty() {
+                            let seen_n = slug_counts.lookup(base_slug) ?? 0u64
+                            let final_slug = if seen_n == 0u64 {
+                                base_slug.clone()
+                            } else {
+                                let num_s: str = ""
+                                std.text.push_u64(mut num_s, seen_n + 1u64)
+                                "$base_slug-$num_s"
+                            }
+                            slug_counts.insert(move base_slug, seen_n + 1u64)
+                            out.push_str(" id=\"")
+                            marrow.highlight.html_escape_into(final_slug, mut out)
+                            out.push_str("\"")
+                        }
+                    }
+                    out.push_str(">")
+                    render_inlines(mut inl, hbytes, opts.unsafe_html, mut out)
+                    out.push_str("</h")
+                    out.push_u64(lvl)
+                    out.push_str(">\n")
+                }
+                .Para { text: pspan, .. } => {
+                    let pbytes = if pspan.end <= text.len() && pspan.start <= pspan.end {
+                        text[pspan.start..pspan.end]
+                    } else {
+                        text[0..0]
+                    }
+                    let tight = md.is_tight_para(events, idx)
+                    if !tight {
+                        out.push_str("<p>")
+                    }
+                    render_inlines(mut inl, pbytes, opts.unsafe_html, mut out)
+                    if !tight {
+                        out.push_str("</p>\n")
+                    }
+                }
+                .Rule => {
+                    out.push_str("<hr />\n")
+                }
+                .Code { info, text: cspan } => {
+                    let info_str = slice_str(text, info)
+                    let lang = extract_lang(info_str)
+                    let code_str = slice_str(text, cspan)
+                    let lc_lang = lang.trim()
+                    if opts.mermaid && (lc_lang == "mermaid" || lc_lang == "MERMAID") {
+                        match render_mermaid_block(code_str) {
+                            .Some(fig) => out.push_str(fig)
+                            .None => out.push_str(marrow.highlight.plain_code(lang, code_str))
+                        }
+                    } else if opts.highlight {
+                        out.push_str(marrow.highlight.highlight_code(lang, code_str))
+                    } else {
+                        out.push_str(marrow.highlight.plain_code(lang, code_str))
+                    }
+                }
+                .Raw { text: rspan } => {
+                    if opts.unsafe_html {
+                        if rspan.end <= text.len() && rspan.start <= rspan.end {
+                            out.push_bytes(text[rspan.start..rspan.end])
+                        }
+                    } else {
+                        let s = slice_str(text, rspan)
+                        marrow.highlight.html_escape_into(s, mut out)
+                    }
+                }
+                .Table { text: tspan, layout } => {
+                    if tspan.end <= text.len() && tspan.start <= tspan.end {
+                        let tbytes = text[tspan.start..tspan.end]
+                        render_table(mut inl, tbytes, batch.columns, layout, opts.unsafe_html, mut out)
+                    }
+                }
+            }
+        }
+    }
+
+    out.to_str() ?? ""
+}

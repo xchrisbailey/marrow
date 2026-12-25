@@ -1,0 +1,25 @@
+namespace marrow.highlight
+
+test "html_escape handles all special characters" {
+    assert html_escape("<a href=\"x\" & 'y'>") == "&lt;a href=&quot;x&quot; &amp; &#39;y&#39;&gt;"
+}
+
+test "highlight_code highlights rust and shell via pkg/syntax" {
+    let rs = highlight_code("rust", "fn main() {\n    let x = 42;\n}\n")
+    assert rs.contains("class=\"marrow-code\"")
+    assert rs.contains("class=\"language-rust\"")
+    assert rs.contains("tok-keyword")
+    assert rs.contains("tok-number")
+
+    let sh = highlight_code("sh", "echo \"hello\" # greet\n")
+    assert sh.contains("class=\"language-sh\"")
+    assert sh.contains("tok-string")
+    assert sh.contains("tok-comment")
+}
+
+test "highlight_code falls back cleanly for unknown languages" {
+    let out = highlight_code("brainfuck", "++><")
+    assert out == "<pre><code class=\"language-brainfuck\">++&gt;&lt;</code></pre>\n"
+    let plain = highlight_code("", "a & b")
+    assert plain == "<pre><code>a &amp; b</code></pre>\n"
+}

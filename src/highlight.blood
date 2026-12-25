@@ -1,0 +1,191 @@
+namespace marrow.highlight
+
+pub fn html_escape_into(s: str, mut out: std.bytes.Bytes) {
+    let n = s.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        let rep = if b == '&' {
+            "&amp;"
+        } else if b == '<' {
+            "&lt;"
+        } else if b == '>' {
+            "&gt;"
+        } else if b == '"' {
+            "&quot;"
+        } else if b == '\'' {
+            "&#39;"
+        } else {
+            ""
+        }
+        if !rep.is_empty() {
+            if i > start {
+                let seg: view str = s[start..i]
+                out.push_str(seg)
+            }
+            out.push_str(rep)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let seg: view str = s[start..n]
+        out.push_str(seg)
+    }
+}
+
+pub fn html_escape(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    html_escape_into(s, mut b)
+    b.to_str() ?? ""
+}
+
+priv fn tone_class(tone: syntax.Tone) -> str {
+    match tone {
+        .Plain => ""
+        .Space => ""
+        .Keyword => "keyword"
+        .StringLit => "string"
+        .Comment => "comment"
+        .Number => "number"
+        .Type => "type"
+        .Function => "function"
+        .Property => "property"
+        .Parameter => "parameter"
+        .Variable => "variable"
+        .Constant => "constant"
+        .Operator => "operator"
+        .Punctuation => "punctuation"
+        .Addition => "addition"
+        .Deletion => "deletion"
+        .Info => "info"
+    }
+}
+
+priv fn normalize_lang(raw: str) -> str {
+    let t = raw.trim()
+    // Lowercase ASCII
+    let b = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0u64..t.len() {
+        let ch = t.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    let lc = b.to_str() ?? ""
+    if lc == "sh" || lc == "bash" || lc == "zsh" || lc == "shell" {
+        return "sh"
+    }
+    if lc == "js" || lc == "ts" || lc == "jsx" || lc == "tsx" || lc == "javascript" || lc == "typescript" {
+        return "js"
+    }
+    if lc == "py" || lc == "python" {
+        return "py"
+    }
+    if lc == "rs" || lc == "rust" {
+        return "rs"
+    }
+    if lc == "c" || lc == "h" || lc == "cpp" || lc == "cc" {
+        return "c"
+    }
+    lc
+}
+
+/// Highlights a fenced code block using Blood's built-in `pkg/syntax` lexer.
+/// Isolated behind this single function so a dedicated Blood syntax highlighter
+/// can later replace the implementation without touching the Markdown pipeline.
+pub fn highlight_code(lang: str, code: str) -> str {
+    let trimmed_lang = lang.trim()
+    let norm = normalize_lang(trimmed_lang)
+    let detected = syntax.lang_from_name(norm)
+
+    let out = std.bytes.Bytes.with_capacity(code.len() + 64u64)
+    if detected == .Plain {
+        out.push_str("<pre><code")
+        if !trimmed_lang.is_empty() {
+            out.push_str(" class=\"language-")
+            html_escape_into(trimmed_lang, mut out)
+            out.push_str("\"")
+        }
+        out.push_str(">")
+        html_escape_into(code, mut out)
+        out.push_str("</code></pre>\n")
+        return out.to_str() ?? ""
+    }
+
+    out.push_str("<pre class=\"marrow-code\"><code class=\"language-")
+    html_escape_into(trimmed_lang, mut out)
+    out.push_str("\">")
+
+    let lexer = syntax.start(norm)
+    let spans: Vec<syntax.Span> = []
+    let n = code.len()
+    let pos = 0u64
+
+    while pos < n {
+        let line_start = pos
+        let line_end = pos
+        while line_end < n && code.byte(line_end) != '\n' {
+            line_end += 1u64
+        }
+        let has_nl = line_end < n && code.byte(line_end) == '\n'
+        let line_view: view str = code[line_start..line_end]
+        let line_str = line_view.to_owned()
+
+        spans.clear()
+        syntax.lex_line(mut lexer, line_str, mut spans)
+
+        let cursor = 0u64
+        for sp in spans {
+            if sp.start > cursor && sp.start <= line_str.len() {
+                let gap: view str = line_str[cursor..sp.start]
+                html_escape_into(gap.to_owned(), mut out)
+            }
+            if sp.end > sp.start && sp.end <= line_str.len() {
+                let tok_view: view str = line_str[sp.start..sp.end]
+                let cls = tone_class(sp.tone)
+                if !cls.is_empty() {
+                    out.push_str("<span class=\"tok-")
+                    out.push_str(cls)
+                    out.push_str("\">")
+                    html_escape_into(tok_view.to_owned(), mut out)
+                    out.push_str("</span>")
+                } else {
+                    html_escape_into(tok_view.to_owned(), mut out)
+                }
+                cursor = sp.end
+            }
+        }
+        if cursor < line_str.len() {
+            let tail: view str = line_str[cursor..line_str.len()]
+            html_escape_into(tail.to_owned(), mut out)
+        }
+        if has_nl {
+            out.push_byte('\n')
+            pos = line_end + 1u64
+        } else {
+            pos = line_end
+        }
+    }
+
+    out.push_str("</code></pre>\n")
+    out.to_str() ?? ""
+}
+
+pub fn plain_code(lang: str, code: str) -> str {
+    let trimmed_lang = lang.trim()
+    let out = std.bytes.Bytes.with_capacity(code.len() + 48u64)
+    out.push_str("<pre><code")
+    if !trimmed_lang.is_empty() {
+        out.push_str(" class=\"language-")
+        html_escape_into(trimmed_lang, mut out)
+        out.push_str("\"")
+    }
+    out.push_str(">")
+    html_escape_into(code, mut out)
+    out.push_str("</code></pre>\n")
+    out.to_str() ?? ""
+}

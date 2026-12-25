@@ -1,0 +1,58 @@
+namespace marrow.markdown
+
+test "renders gfm headings with deduplicated ids, tables, and task lists" {
+    let src = """
+# Intro
+
+## Details
+
+## Details
+
+- [x] Done
+- [ ] Todo
+
+| Name | Speed |
+| :--- | ---: |
+| Marrow | Fast |
+"""
+    let html = render(src, MarkdownOptions {})
+    assert html.contains("<h1 id=\"intro\">Intro</h1>")
+    assert html.contains("<h2 id=\"details\">Details</h2>")
+    assert html.contains("<h2 id=\"details-2\">Details</h2>")
+    assert html.contains("<input type=\"checkbox\" checked disabled /> Done")
+    assert html.contains("<input type=\"checkbox\" disabled /> Todo")
+    assert html.contains("<table>")
+    assert html.contains("<th style=\"text-align:left\">Name</th>")
+    assert html.contains("<th style=\"text-align:right\">Speed</th>")
+    assert html.contains("<td style=\"text-align:right\">Fast</td>")
+}
+
+test "renders mermaid flowchart via pkg/mermaid with scoped svg ids" {
+    let src = "```mermaid\nflowchart LR\n    A[Write] --> B[Build]\n```\n"
+    let html = render(src, MarkdownOptions {})
+    assert html.contains("<figure class=\"mermaid\">")
+    assert html.contains("<svg")
+    assert html.contains("</figure>")
+}
+
+test "falls back to code block for unsupported mermaid diagram" {
+    let src = "```mermaid\nsequenceDiagram\n    Alice->>Bob: Hello\n```\n"
+    let html = render(src, MarkdownOptions {})
+    assert html.contains("<pre><code class=\"language-mermaid\">")
+}
+
+test "highlights fenced code blocks and supports highlight=false" {
+    let src = "```rust\nlet x = 1;\n```\n"
+    let hi = render(src, MarkdownOptions { highlight: true })
+    assert hi.contains("tok-keyword")
+    let plain = render(src, MarkdownOptions { highlight: false })
+    assert plain == "<pre><code class=\"language-rust\">let x = 1;\n</code></pre>\n"
+}
+
+test "scope_svg_ids scopes ids, url(), and href()" {
+    let svg = "<svg><defs><marker id=\"arr\"></marker></defs><path marker-end=\"url(#arr)\" href=\"#arr\" /></svg>"
+    let out = scope_svg_ids(svg, "m-1234")
+    assert out.contains("id=\"m-1234-arr\"")
+    assert out.contains("url(#m-1234-arr)")
+    assert out.contains("href=\"#m-1234-arr\"")
+}
