@@ -750,6 +750,8 @@ priv fn resolve_page_directives(
                     fail marrow.directives.DirectiveError { tag: "feed-link", message: "missing 'path' attribute" }
                 }
                 marrow.feeds.feed_link_html(cfg, path)
+            } else if d.kind == "search" {
+                render_search_widget_html(cfg, d.attrs.view_of())
             } else if d.kind == "og-image" {
                 let tpl = match d.get_attr("template") {
                     .Some(t) => move t
@@ -868,8 +870,9 @@ priv fn run_build_core(
         e => fail BuildError { stage: "layouts", message: e.format() }
     }
 
-    // 2b. Expand data-driven routes (`from_data` / `paginate_data`) before neighbors & collections
+    // 2b. Expand data-driven routes (`from_data` / `paginate_data`) before validation, neighbors & collections
     routes.pages = expand_data_routes(routes.pages, data_res.root, cfg.site.url, tpl_store.parsed_partials)?
+    validate_frontmatter_schemas(routes.pages.view_of(), cfg)?
     marrow.router.compute_section_neighbors(mut routes.pages)
 
     // 3. Pre-render non-shortcode Markdown pages (with disk cache + parallel misses)
@@ -944,7 +947,8 @@ priv fn run_build_core(
         }
     }
 
-    // 3b. Auto-generate taxonomy pages (`/tags/` and `/tags/<slug>/`) and pagination (`/page/2/`, ...)
+    // 3b. Compute ordered series & related content, auto-generate taxonomy pages, and pagination
+    compute_series_and_related(mut routes.pages, cfg)
     append_taxonomy_pages(mut routes.pages, cfg, tpl_store)
     routes.pages = expand_paginated_pages(routes.pages, cfg)
 
@@ -975,7 +979,8 @@ priv fn run_build_core(
     }
 
     // 4. Build shared template globals ONCE (borrowed across every page and layout)
-    let collections = marrow.router.build_collection_values(routes.pages.view_of())
+    let active_tax_cfgs = effective_taxonomies(cfg, tpl_store)
+    let collections = marrow.router.build_collection_values_with_taxonomies(routes.pages.view_of(), active_tax_cfgs.view_of())
     let site_val = cfg.site_value()
     let build_val = marrow.value.empty_obj()
     build_val.set("date", marrow.value.from_str(today.clone()))
@@ -987,6 +992,7 @@ priv fn run_build_core(
     shared_globals.set("$$pages", move collections.pages)
     shared_globals.set("$$sections", move collections.sections)
     shared_globals.set("$$tags", move collections.tags)
+    shared_globals.set("$$taxonomies", move collections.taxonomies)
     shared_globals.set("$$data", move data_res.root)
     shared_globals.set("$$build", move build_val)
 
@@ -1065,6 +1071,7 @@ priv fn run_build_core(
     }
 
     // Expand directives and write changed HTML files in deterministic order
+    let search_html_by_url: Map<str, str> = Map.new()
     for ro in move rendered_outs {
         let page = routes.pages[ro.page_idx]
         let asset_deps: Vec<str> = []
@@ -1111,6 +1118,9 @@ priv fn run_build_core(
         }
         if opts.dev_mode && page.is_html {
             final_html = inject_dev_reload(final_html)
+        }
+        if cfg.search_enabled && page.is_html {
+            search_html_by_url.insert(page.url_path.clone(), final_html.clone())
         }
 
         let html_bytes = std.bytes.of_str(final_html)
@@ -1159,9 +1169,10 @@ priv fn run_build_core(
     // 5b. Emit HTML redirect stubs (and optional _redirects) for frontmatter `aliases`
     emit_alias_redirects(routes.pages.view_of(), cfg, out_dir, mut reg)?
 
-    // 5c. Optional config-driven [sitemap] and [robots] (skipped if user provided custom templates)
+    // 5c. Optional config-driven [sitemap], [robots], and [search] index
     emit_config_sitemap(routes.pages.view_of(), cfg, out_dir, mut reg)?
     emit_config_robots(cfg, out_dir, mut reg)?
+    emit_search_index(routes.pages.view_of(), search_html_by_url, cfg, out_dir, mut reg)?
 
     // 6. Generate RSS / Atom feeds
     let feeds_written = 0u64

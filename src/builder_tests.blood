@@ -831,3 +831,116 @@ formats = ["webp", "original"]
         assert chk.broken.is_empty()
     }
 }
+
+test "v3 phase 4: typed frontmatter schemas, generalized taxonomies, series, related content, and search index" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/p4/content/posts")?
+        std.sys.Fs.make_dir_all("/p4/layouts/posts")?
+        std.sys.Fs.make_dir_all("/p4/layouts/series")?
+
+        std.sys.write_text("/p4/marrow.toml", """
+[site]
+title = "P4"
+url = "https://p4.test/"
+
+[taxonomies]
+names = ["tags", "categories", "authors", "series"]
+
+[collections.posts]
+title = "string"
+date = "date"
+tags = "list<string>"
+featured = "bool?"
+series_order = "int?"
+
+[related]
+limit = 2
+
+[search]
+enabled = true
+""")?
+        std.sys.write_text("/p4/layouts/html.hbs", "<!doctype html><html><body>{{{ $$page.content }}}</body></html>")?
+        std.sys.write_text("/p4/layouts/series/single.hbs", "<div class=\"series-page\"><h1>Series: {{ $$term.name }}</h1><ol>{{#each $$term.pages as p}}<li>{{ p.title }}</li>{{/each}}</ol></div>")?
+        std.sys.write_text("/p4/layouts/posts/single.hbs", """
+<article>
+<h1>{{ $$page.title }}</h1>
+{{#if $$page.series_prev}}<a class="sprev" href="{{ $$page.series_prev.path }}">{{ $$page.series_prev.title }}</a>{{/if}}
+{{#if $$page.series_next}}<a class="snext" href="{{ $$page.series_next.path }}">{{ $$page.series_next.title }}</a>{{/if}}
+<span class="scount">{{ $$page.series_items.length }}</span>
+<ul class="rel">{{#each $$page.related as r}}<li><a href="{{ r.path }}">{{ r.title }}</a></li>{{/each}}</ul>
+{{{ $$page.content }}}
+</article>
+""")?
+        std.sys.write_text("/p4/content/index.hbs", "---\ntitle: Home\n---\n<marrow:search placeholder=\"Find posts...\" />")?
+        std.sys.write_text("/p4/content/posts/part1.md", "---\ntitle: Blood Basics\ndate: 2026-12-01\ntags: [blood, compilers]\ncategories: [engineering]\nauthor: Chris\nseries: Blood Tour\nseries_order: 1\nfeatured: true\n---\n\n## Overview\n\nIntro to Blood programming.\n")?
+        std.sys.write_text("/p4/content/posts/part2.md", "---\ntitle: Blood Ownership\ndate: 2026-12-10\ntags: [blood, compilers]\ncategories: [engineering]\nauthor: Chris\nseries: Blood Tour\nseries_order: 2\n---\n\n## Views\n\nUnderstanding views and moves.\n")?
+        std.sys.write_text("/p4/content/posts/part3.md", "---\ntitle: CSS Tips\ndate: 2026-12-15\ntags: [css]\ncategories: [design]\nauthor: Alex\n---\n\n## Grid\n\nLayout tricks.\n")?
+
+        let rep = build_site(BuildOptions { root: "/p4", today_override: "2026-12-25" })?
+        assert rep.pages_rendered >= 10u64
+
+        // Generalized taxonomies generated
+        assert std.sys.Fs.exists("/p4/public/tags/blood/index.html")?
+        assert std.sys.Fs.exists("/p4/public/categories/engineering/index.html")?
+        assert std.sys.Fs.exists("/p4/public/authors/chris/index.html")?
+        assert std.sys.Fs.exists("/p4/public/series/blood-tour/index.html")?
+
+        // Ordered series single page lists Part 1 before Part 2
+        let series_html = std.sys.Fs.read_text("/p4/public/series/blood-tour/index.html")?
+        let p1_pos = series_html.find("Blood Basics")?
+        let p2_pos = series_html.find("Blood Ownership")?
+        assert p1_pos < p2_pos
+
+        // Series prev/next/items and $page.related scoring
+        let p1_html = std.sys.Fs.read_text("/p4/public/posts/part1/index.html")?
+        assert p1_html.contains("class=\"snext\" href=\"/posts/part2/\"")
+        assert !p1_html.contains("class=\"sprev\"")
+        assert p1_html.contains("<span class=\"scount\">2</span>")
+        // part2 shares 2 tags + category + author + section with part1 -> ranks #1 in related!
+        let r2_pos = p1_html.find("href=\"/posts/part2/\"")?
+        let r3_pos = p1_html.find("href=\"/posts/part3/\"")?
+        assert r2_pos < r3_pos
+
+        let p2_html = std.sys.Fs.read_text("/p4/public/posts/part2/index.html")?
+        assert p2_html.contains("class=\"sprev\" href=\"/posts/part1/\"")
+        assert !p2_html.contains("class=\"snext\"")
+
+        // Search widget and search-index.json
+        let idx_html = std.sys.Fs.read_text("/p4/public/index.html")?
+        assert idx_html.contains("class=\"marrow-search\"")
+        assert idx_html.contains("placeholder=\"Find posts...\"")
+        assert std.sys.Fs.exists("/p4/public/search-index.json")?
+        let sjson = std.sys.Fs.read_text("/p4/public/search-index.json")?
+        let parsed_s = marrow.value.parse_json(sjson)?
+        let found_p1 = match parsed_s {
+            .List { items } => {
+                assert items.len() == 4u64
+                for it in items {
+                    if (it.get("url") ?? marrow.value.null()).as_str() == .Some("/posts/part1/") {
+                        assert (it.get("title") ?? marrow.value.null()).as_str() == .Some("Blood Basics")
+                        assert (it.get("body") ?? marrow.value.null()).to_display_str().contains("Intro to Blood")
+                        break true
+                    }
+                } else { false }
+            }
+            _ => false
+        }
+        assert found_p1
+
+        // Schema validation fails cleanly with file+field diagnostics on bad date / wrong type / missing required field
+        std.sys.write_text("/p4/content/posts/bad.md", "---\ntitle: Broken\ndate: not-a-date\nfeatured: \"yes\"\n---\nBody\n")?
+        let schema_err = try {
+            let _ = build_site(BuildOptions { root: "/p4", today_override: "2026-12-25" })?
+            ""
+        } catch {
+            BuildError { stage, message } => {
+                assert stage == "schema"
+                move message
+            }
+        }
+        assert schema_err.contains("posts/bad.md")
+        assert schema_err.contains("'date'")
+        assert schema_err.contains("'tags'")
+        assert schema_err.contains("'featured'")
+    }
+}

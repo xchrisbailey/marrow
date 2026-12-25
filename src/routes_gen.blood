@@ -178,16 +178,364 @@ priv fn join_site_url(site_url: str, url_path: str) -> str {
     }
 }
 
-/// Generates `/tags/` and `/tags/<slug>/` taxonomy pages when `layouts/tags/list.hbs`,
-/// `layouts/tags/single.hbs`, or `[taxonomies] tags = true` is present.
+priv fn field_type_label(ft: marrow.config.FieldType) -> str {
+    match ft {
+        .String => "string"
+        .Date => "date"
+        .Bool => "bool"
+        .Int => "int"
+        .ListString => "list<string>"
+    }
+}
+
+priv fn value_kind_label(v: marrow.value.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { .. } => "bool"
+        .Int { .. } => "int"
+        .Float { .. } => "float"
+        .Str { .. } => "string"
+        .List { .. } => "list"
+        .Obj { .. } => "object"
+    }
+}
+
+priv fn is_valid_iso_date(s: str) -> bool {
+    let t = s.trim()
+    if t.len() < 10u64 {
+        return false
+    }
+    for i in [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 8u64, 9u64] {
+        let ch = t.byte(i)
+        if ch < '0' || ch > '9' {
+            return false
+        }
+    }
+    if t.byte(4u64) != '-' || t.byte(7u64) != '-' {
+        return false
+    }
+    let m = ((t.byte(5u64) - '0').to_u64() * 10u64) + (t.byte(6u64) - '0').to_u64()
+    let d = ((t.byte(8u64) - '0').to_u64() * 10u64) + (t.byte(9u64) - '0').to_u64()
+    if m < 1u64 || m > 12u64 || d < 1u64 || d > 31u64 {
+        return false
+    }
+    if t.len() == 10u64 {
+        return true
+    }
+    let sep = t.byte(10u64)
+    sep == 'T' || sep == 't' || sep == ' '
+}
+
+priv fn matches_field_type(v: marrow.value.Value, ft: marrow.config.FieldType) -> bool {
+    match ft {
+        .String => v is .Str
+        .Date => match v {
+            .Str { v: s } => is_valid_iso_date(s)
+            _ => false
+        }
+        .Bool => v is .Bool
+        .Int => v is .Int
+        .ListString => match v {
+            .List { items } => {
+                for it in items {
+                    if !(it is .Str) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+/// Validates frontmatter against optional `[collections.<section>]` schemas in `marrow.toml`.
+pub fn validate_frontmatter_schemas(pages: [marrow.router.PageEntry], cfg: marrow.config.Config) fails { BuildError } {
+    if cfg.collection_schemas.is_empty() {
+        return
+    }
+    let errors: Vec<str> = []
+    for p in pages {
+        if !p.is_html || p.is_section_index || p.section.is_empty() || p.source_path.starts_with("<taxonomy:") {
+            continue
+        }
+        if cfg.collection_schemas.get_view(p.section) is .Some(schema) {
+            for field in schema.fields {
+                let expected = field_type_label(field.field_type)
+                match p.params.get_view(field.name) {
+                    .Some(val) => {
+                        if val is .Null {
+                            if field.required {
+                                errors.push("${p.rel_path}: missing required field '${field.name}' (expected $expected)")
+                            }
+                        } else if !matches_field_type(val.to_owned(), field.field_type) {
+                            let got = value_kind_label(val.to_owned())
+                            errors.push("${p.rel_path}: field '${field.name}' expected $expected, got $got")
+                        }
+                    }
+                    .None => {
+                        if field.required {
+                            errors.push("${p.rel_path}: missing required field '${field.name}' (expected $expected)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        let b = std.bytes.Bytes.new()
+        b.push_str("frontmatter schema validation failed with ")
+        b.push_u64(errors.len())
+        b.push_str(" error(s):\n")
+        for err in errors {
+            b.push_str("  - ")
+            b.push_str(err)
+            b.push_byte('\n')
+        }
+        fail BuildError { stage: "schema", message: b.to_str() ?? "frontmatter schema validation failed" }
+    }
+}
+
+priv fn page_series_order(p: marrow.router.PageEntry) -> Option<i64> {
+    for k in ["series_order", "order", "weight"] {
+        if p.params.get_view(k) is .Some(v) {
+            if v.as_int() is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+priv fn cmp_series_pages(a: marrow.router.PageEntry, b: marrow.router.PageEntry) -> std.Ordering {
+    match (page_series_order(a), page_series_order(b)) {
+        (.Some(oa), .Some(ob)) => {
+            if oa < ob { return .Less }
+            if oa > ob { return .Greater }
+        }
+        (.Some(_), .None) => return .Less
+        (.None, .Some(_)) => return .Greater
+        (.None, .None) => {}
+    }
+    let da = marrow.template.format_iso_date(a.date)
+    let db = marrow.template.format_iso_date(b.date)
+    let ord = marrow.value.cmp_str(da, db)
+    if ord != .Equal {
+        ord
+    } else {
+        marrow.value.cmp_str(a.url_path, b.url_path)
+    }
+}
+
+priv fn make_page_link(p: marrow.router.PageEntry) -> marrow.router.PageLink {
+    marrow.router.PageLink {
+        title: p.title.clone(),
+        path: p.url_path.clone(),
+        url: p.url.clone(),
+        date: p.date.clone(),
+        slug: p.slug.clone(),
+    }
+}
+
+/// Computes ordered `series` navigation (`series_prev`, `series_next`, `series_items`)
+/// and top-N related content (`$page.related`) scored by shared taxonomy terms and section.
+pub fn compute_series_and_related(mut pages: Vec<marrow.router.PageEntry>, cfg: marrow.config.Config) {
+    // 1. Ordered series navigation (for any page declaring frontmatter `series`, or ordered taxonomies)
+    let series_slug_order: Vec<str> = []
+    let series_display: Map<str, str> = Map.new()
+    let series_indices: Map<str, Vec<u64>> = Map.new()
+
+    for i in 0u64..pages.len() {
+        pages[i].series_name = ""
+        pages[i].series_prev = .None
+        pages[i].series_next = .None
+        pages[i].series_items = []
+        pages[i].related = []
+        if !pages[i].is_html || pages[i].is_section_index || pages[i].source_path.starts_with("<taxonomy:") {
+            continue
+        }
+        let s_terms = marrow.router.extract_taxonomy_terms(pages[i], "series")
+        if !s_terms.is_empty() {
+            let sname = s_terms[0].clone()
+            let sl = marrow.markdown.slugify_heading(sname)
+            if !sl.is_empty() {
+                pages[i].series_name = sname.clone()
+                match series_indices.remove(sl) {
+                    .Some(list) => {
+                        list.push(i)
+                        series_indices.insert(move sl, move list)
+                    }
+                    .None => {
+                        series_slug_order.push(sl.clone())
+                        series_display.insert(sl.clone(), move sname)
+                        series_indices.insert(move sl, [i])
+                    }
+                }
+            }
+        }
+    }
+
+    for sl in series_slug_order {
+        let idxs = series_indices.lookup(sl) ?? []
+        idxs.sort_by { ai, bi => cmp_series_pages(pages[ai], pages[bi]) }
+        let links: Vec<marrow.router.PageLink> = Vec.with_capacity(idxs.len())
+        for idx in idxs {
+            links.push(make_page_link(pages[idx]))
+        }
+        for pos in 0u64..idxs.len() {
+            let cur_i = idxs[pos]
+            pages[cur_i].series_items = links.clone()
+            if pos > 0u64 {
+                pages[cur_i].series_prev = .Some(links[pos - 1u64].clone())
+            }
+            if pos + 1u64 < idxs.len() {
+                pages[cur_i].series_next = .Some(links[pos + 1u64].clone())
+            }
+        }
+    }
+
+    // 2. Auto-computed related content ($page.related)
+    if cfg.related_limit == 0u64 {
+        return
+    }
+    let content_idxs: Vec<u64> = []
+    let page_terms: Vec<Vec<str>> = []
+    let extra_tax_names: Vec<str> = []
+    for tc in cfg.taxonomies {
+        if tc.name != "tags" {
+            extra_tax_names.push(tc.name.clone())
+        }
+    }
+
+    for i in 0u64..pages.len() {
+        if !pages[i].is_html || pages[i].is_section_index || pages[i].source_path.starts_with("<taxonomy:") {
+            continue
+        }
+        content_idxs.push(i)
+        let terms: Vec<str> = []
+        let seen_t: Set<str> = Set.new()
+        for t in pages[i].tags {
+            let sl = marrow.markdown.slugify_heading(t)
+            if !sl.is_empty() && !seen_t.contains(sl) {
+                seen_t.insert(sl.clone())
+                terms.push(move sl)
+            }
+        }
+        for tname in extra_tax_names {
+            for t in marrow.router.extract_taxonomy_terms(pages[i], tname) {
+                let sl = "$tname:${marrow.markdown.slugify_heading(t)}"
+                if !seen_t.contains(sl) {
+                    seen_t.insert(sl.clone())
+                    terms.push(move sl)
+                }
+            }
+        }
+        page_terms.push(move terms)
+    }
+
+    if content_idxs.len() < 2u64 {
+        return
+    }
+
+    for ci in 0u64..content_idxs.len() {
+        let pi = content_idxs[ci]
+        let scored: Vec<(u64, u64)> = []
+        for cj in 0u64..content_idxs.len() {
+            if ci == cj {
+                continue
+            }
+            let pj = content_idxs[cj]
+            let score = 0u64
+            if !pages[pi].section.is_empty() && pages[pi].section == pages[pj].section {
+                score += 1u64
+            }
+            for ta in page_terms[ci] {
+                for tb in page_terms[cj] {
+                    if ta == tb {
+                        score += 3u64
+                        break
+                    }
+                }
+            }
+            if score > 0u64 {
+                scored.push((score, pj))
+            }
+        }
+        if scored.is_empty() {
+            continue
+        }
+        scored.sort_by { a, b =>
+            if a.0 > b.0 {
+                .Less
+            } else if a.0 < b.0 {
+                .Greater
+            } else {
+                let da = marrow.template.format_iso_date(pages[a.1].date)
+                let db = marrow.template.format_iso_date(pages[b.1].date)
+                let ord = marrow.value.cmp_str(db, da)
+                if ord != .Equal {
+                    ord
+                } else {
+                    marrow.value.cmp_str(pages[a.1].url_path, pages[b.1].url_path)
+                }
+            }
+        }
+        let take = if scored.len() > cfg.related_limit { cfg.related_limit } else { scored.len() }
+        let rel_links: Vec<marrow.router.PageLink> = Vec.with_capacity(take)
+        for k in 0u64..take {
+            rel_links.push(make_page_link(pages[scored[k].1]))
+        }
+        pages[pi].related = move rel_links
+    }
+}
+
+priv fn capitalize_first(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let ch = s.byte(0u64)
+    if ch >= 'a' && ch <= 'z' {
+        let b = std.bytes.Bytes.with_capacity(s.len())
+        b.push_byte(ch - 32u8)
+        if s.len() > 1u64 {
+            let rest: view str = s[1..s.len()]
+            b.push_str(rest)
+        }
+        return b.to_str() ?? s.clone()
+    }
+    s.clone()
+}
+
+pub fn effective_taxonomies(cfg: marrow.config.Config, tpl_store: marrow.layouts.TemplateStore) -> Vec<marrow.config.TaxonomyConfig> {
+    let list: Vec<marrow.config.TaxonomyConfig> = []
+    let seen: Set<str> = Set.new()
+    for tc in cfg.taxonomies {
+        if !seen.contains(tc.name) {
+            seen.insert(tc.name.clone())
+            list.push(tc.clone())
+        }
+    }
+    let wants_tags = cfg.taxonomies_tags || tpl_store.layouts.contains("tags/list") || tpl_store.layouts.contains("tags/single")
+    if wants_tags && !seen.contains("tags") {
+        seen.insert("tags")
+        list.push(marrow.config.TaxonomyConfig {
+            name: "tags",
+            ordered: false,
+            paginate_by: cfg.taxonomy_paginate_by,
+        })
+    }
+    list
+}
+
+/// Generates `/<tax>/` and `/<tax>/<slug>/` taxonomy pages for all configured taxonomies
+/// (preserving backward compatibility with auto `/tags/` when `layouts/tags/*` or `[taxonomies] tags = true`).
 pub fn append_taxonomy_pages(
     mut pages: Vec<marrow.router.PageEntry>,
     cfg: marrow.config.Config,
     tpl_store: marrow.layouts.TemplateStore,
 ) {
-    let has_list_layout = tpl_store.layouts.contains("tags/list")
-    let has_single_layout = tpl_store.layouts.contains("tags/single")
-    if !has_list_layout && !has_single_layout && !cfg.taxonomies_tags {
+    let active_taxes = effective_taxonomies(cfg, tpl_store)
+    if active_taxes.is_empty() {
         return
     }
 
@@ -196,110 +544,125 @@ pub fn append_taxonomy_pages(
         existing_urls.insert(p.url_path.clone())
     }
 
-    // Group non-index HTML pages by slugified tag
-    let slug_order: Vec<str> = []
-    let slug_name: Map<str, str> = Map.new()
-    let slug_pages: Map<str, Vec<marrow.router.PageEntry>> = Map.new()
-
+    // Snapshot original content pages so one taxonomy's generated pages don't leak into another
+    let source_pages: Vec<marrow.router.PageEntry> = []
     for p in pages {
-        if !p.is_html || p.is_section_index {
-            continue
+        if p.is_html && !p.is_section_index && !p.source_path.starts_with("<taxonomy:") {
+            source_pages.push(p.clone())
         }
-        for raw_tag in p.tags {
-            let sl = marrow.markdown.slugify_heading(raw_tag)
-            if sl.is_empty() {
-                continue
-            }
-            match slug_pages.remove(sl) {
-                .Some(list) => {
-                    list.push(p.clone())
-                    slug_pages.insert(move sl, move list)
+    }
+
+    for tax in active_taxes {
+        let tname = tax.name.clone()
+        let title_label = capitalize_first(tname)
+        let list_layout_key = "$tname/list"
+        let single_layout_key = "$tname/single"
+        let has_list_layout = tpl_store.layouts.contains(list_layout_key)
+        let has_single_layout = tpl_store.layouts.contains(single_layout_key)
+
+        let slug_order: Vec<str> = []
+        let slug_name: Map<str, str> = Map.new()
+        let slug_pages: Map<str, Vec<marrow.router.PageEntry>> = Map.new()
+
+        for p in source_pages {
+            let terms = marrow.router.extract_taxonomy_terms(p, tname)
+            for raw_term in terms {
+                let sl = marrow.markdown.slugify_heading(raw_term)
+                if sl.is_empty() {
+                    continue
                 }
-                .None => {
-                    slug_order.push(sl.clone())
-                    slug_name.insert(sl.clone(), raw_tag.clone())
-                    slug_pages.insert(move sl, [p.clone()])
+                match slug_pages.remove(sl) {
+                    .Some(list) => {
+                        list.push(p.clone())
+                        slug_pages.insert(move sl, move list)
+                    }
+                    .None => {
+                        slug_order.push(sl.clone())
+                        slug_name.insert(sl.clone(), raw_term.clone())
+                        slug_pages.insert(move sl, [p.clone()])
+                    }
                 }
             }
         }
-    }
 
-    slug_order.sort_by { a, b => marrow.value.cmp_str(a, b) }
+        slug_order.sort_by { a, b => marrow.value.cmp_str(a, b) }
 
-    // Build Value representations for all tag terms
-    let terms_vals: Vec<marrow.value.Value> = []
-    let term_page_vals: Map<str, marrow.value.Value> = Map.new()
+        let terms_vals: Vec<marrow.value.Value> = []
+        let term_page_vals: Map<str, marrow.value.Value> = Map.new()
 
-    for sl in slug_order {
-        let name = slug_name.lookup(sl) ?? sl.clone()
-        let plist = slug_pages.lookup(sl) ?? []
-        sort_pages_newest_first(mut plist)
-        let pvals: Vec<marrow.value.Value> = Vec.with_capacity(plist.len())
-        for tp in plist {
-            pvals.push(marrow.router.page_to_value(tp, ""))
-        }
-        let tpath = "/tags/$sl/"
-        let turl = join_site_url(cfg.site.url, tpath)
-        let term_obj = marrow.value.empty_obj()
-        term_obj.set("name", marrow.value.from_str(name.clone()))
-        term_obj.set("slug", marrow.value.from_str(sl.clone()))
-        term_obj.set("path", marrow.value.from_str(move tpath))
-        term_obj.set("url", marrow.value.from_str(move turl))
-        term_obj.set("count", marrow.value.from_int(pvals.len().to_i64()))
-        term_obj.set("pages", marrow.value.from_list(move pvals))
-        term_page_vals.insert(sl.clone(), term_obj.clone())
-        terms_vals.push(move term_obj)
-    }
-
-    let want_list = has_list_layout || cfg.taxonomies_tags
-    let want_single = has_single_layout || cfg.taxonomies_tags
-
-    if want_list && !existing_urls.contains("/tags/") {
-        let tax_obj = marrow.value.empty_obj()
-        tax_obj.set("name", marrow.value.from_str("tags"))
-        tax_obj.set("terms", marrow.value.from_list(terms_vals.clone()))
-        let extra = marrow.value.empty_obj()
-        extra.set("$$taxonomy", move tax_obj)
-        extra.set("$$terms", marrow.value.from_list(move terms_vals))
-
-        let default_body = if has_list_layout {
-            ""
-        } else {
-            "<h1>Tags</h1><ul>{{#each $$terms as t}}<li><a href=\"{{ t.path }}\">{{ t.name }} ({{ t.count }})</a></li>{{/each}}</ul>"
-        }
-        let layout_key = if has_list_layout { "tags/list" } else { "" }
-
-        pages.push(marrow.router.PageEntry {
-            source_path: "<taxonomy:tags>",
-            rel_path: "tags/index.hbs",
-            out_rel: "tags/index.html",
-            url_path: "/tags/",
-            url: join_site_url(cfg.site.url, "/tags/"),
-            section: "tags",
-            slug: "tags",
-            kind: .Template,
-            is_html: true,
-            is_section_index: true,
-            title: "Tags",
-            summary: "",
-            date: "",
-            draft: false,
-            layout: layout_key,
-            tags: [],
-            params: marrow.value.empty_obj(),
-            body: default_body,
-            raw_frontmatter: "",
-            body_start_line: 1u64,
-            extra_globals: move extra,
-        })
-    }
-
-    if want_single {
         for sl in slug_order {
-            let tpath = "/tags/$sl/"
+            let name = slug_name.lookup(sl) ?? sl.clone()
+            let plist = slug_pages.lookup(sl) ?? []
+            if tax.ordered {
+                plist.sort_by { a, b => cmp_series_pages(a, b) }
+            } else {
+                sort_pages_newest_first(mut plist)
+            }
+            let pvals: Vec<marrow.value.Value> = Vec.with_capacity(plist.len())
+            for tp in plist {
+                pvals.push(marrow.router.page_to_value(tp, ""))
+            }
+            let tpath = "/$tname/$sl/"
+            let turl = join_site_url(cfg.site.url, tpath)
+            let term_obj = marrow.value.empty_obj()
+            term_obj.set("name", marrow.value.from_str(name.clone()))
+            term_obj.set("slug", marrow.value.from_str(sl.clone()))
+            term_obj.set("path", marrow.value.from_str(move tpath))
+            term_obj.set("url", marrow.value.from_str(move turl))
+            term_obj.set("count", marrow.value.from_int(pvals.len().to_i64()))
+            term_obj.set("pages", marrow.value.from_list(move pvals))
+            term_page_vals.insert(sl.clone(), term_obj.clone())
+            terms_vals.push(move term_obj)
+        }
+
+        let list_url = "/$tname/"
+        if !existing_urls.contains(list_url) {
+            existing_urls.insert(list_url.clone())
+            let tax_obj = marrow.value.empty_obj()
+            tax_obj.set("name", marrow.value.from_str(tname.clone()))
+            tax_obj.set("terms", marrow.value.from_list(terms_vals.clone()))
+            let extra = marrow.value.empty_obj()
+            extra.set("$$taxonomy", move tax_obj)
+            extra.set("$$terms", marrow.value.from_list(move terms_vals))
+
+            let default_body = if has_list_layout {
+                ""
+            } else {
+                "<h1>$title_label</h1><ul>{{#each $$terms as t}}<li><a href=\"{{ t.path }}\">{{ t.name }} ({{ t.count }})</a></li>{{/each}}</ul>"
+            }
+            let layout_key = if has_list_layout { list_layout_key.clone() } else { "" }
+
+            pages.push(marrow.router.PageEntry {
+                source_path: "<taxonomy:$tname>",
+                rel_path: "$tname/index.hbs",
+                out_rel: "$tname/index.html",
+                url_path: list_url.clone(),
+                url: join_site_url(cfg.site.url, list_url),
+                section: tname.clone(),
+                slug: tname.clone(),
+                kind: .Template,
+                is_html: true,
+                is_section_index: true,
+                title: title_label.clone(),
+                summary: "",
+                date: "",
+                draft: false,
+                layout: move layout_key,
+                tags: [],
+                params: marrow.value.empty_obj(),
+                body: move default_body,
+                raw_frontmatter: "",
+                body_start_line: 1u64,
+                extra_globals: move extra,
+            })
+        }
+
+        for sl in slug_order {
+            let tpath = "/$tname/$sl/"
             if existing_urls.contains(tpath) {
                 continue
             }
+            existing_urls.insert(tpath.clone())
             let name = slug_name.lookup(sl) ?? sl.clone()
             let term_val = term_page_vals.lookup(sl) ?? marrow.value.empty_obj()
             let extra = marrow.value.empty_obj()
@@ -308,17 +671,18 @@ pub fn append_taxonomy_pages(
             let default_body = if has_single_layout {
                 ""
             } else {
-                "<h1>Tag: {{ $$term.name }}</h1><ul>{{#each $$term.pages as p}}<li><a href=\"{{ p.path }}\">{{ p.title }}</a></li>{{/each}}</ul>"
+                "<h1>$title_label: {{ $$term.name }}</h1><ul>{{#each $$term.pages as p}}<li><a href=\"{{ p.path }}\">{{ p.title }}</a></li>{{/each}}</ul>"
             }
-            let layout_key = if has_single_layout { "tags/single" } else { "" }
+            let layout_key = if has_single_layout { single_layout_key.clone() } else { "" }
+            let eff_pag = if tax.paginate_by > 0u64 { tax.paginate_by } else { cfg.taxonomy_paginate_by }
 
             pages.push(marrow.router.PageEntry {
-                source_path: "<taxonomy:tags/$sl>",
-                rel_path: "tags/$sl.hbs",
-                out_rel: "tags/$sl/index.html",
+                source_path: "<taxonomy:$tname/$sl>",
+                rel_path: "$tname/$sl.hbs",
+                out_rel: "$tname/$sl/index.html",
                 url_path: tpath.clone(),
                 url: join_site_url(cfg.site.url, tpath),
-                section: "tags",
+                section: tname.clone(),
                 slug: sl.clone(),
                 kind: .Template,
                 is_html: true,
@@ -327,13 +691,13 @@ pub fn append_taxonomy_pages(
                 summary: "",
                 date: "",
                 draft: false,
-                layout: layout_key,
+                layout: move layout_key,
                 tags: [],
                 params: marrow.value.empty_obj(),
-                body: default_body,
+                body: move default_body,
                 raw_frontmatter: "",
                 body_start_line: 1u64,
-                paginate_by: cfg.taxonomy_paginate_by,
+                paginate_by: eff_pag,
                 extra_globals: move extra,
             })
         }
@@ -377,7 +741,7 @@ pub fn expand_paginated_pages(
     // Pre-collect content pages (sorted newest first) for section/global pagination
     let all_content: Vec<marrow.router.PageEntry> = []
     for p in pages {
-        if p.is_html && !p.is_section_index && p.section != "tags" {
+        if p.is_html && !p.is_section_index && !p.source_path.starts_with("<taxonomy:") {
             all_content.push(p.clone())
         }
     }
@@ -387,7 +751,7 @@ pub fn expand_paginated_pages(
     for p in pages {
         let eff_per_page = if p.paginate_by > 0u64 {
             p.paginate_by
-        } else if p.is_section_index && !p.section.is_empty() && p.section != "tags" {
+        } else if p.is_section_index && !p.section.is_empty() && !p.source_path.starts_with("<taxonomy:") {
             match cfg.section_paginate_by.lookup(p.section) {
                 .Some(n) => n
                 .None => cfg.paginate_by
@@ -652,4 +1016,178 @@ pub fn emit_config_robots(
         ae => fail BuildError { stage: "robots", message: ae.format() }
     }
     let _ = reg.outputs.insert("robots.txt")
+}
+
+priv fn strip_html_plain_excerpt(html: str, max_len: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(if html.len() < max_len { html.len() } else { max_len + 32u64 })
+    let n = html.len()
+    let i = 0u64
+    let in_tag = false
+    let skip_end: str = ""
+    let pending_sp = false
+
+    while i < n && b.len() < max_len + 32u64 {
+        if !skip_end.is_empty() {
+            let end_opt: Option<u64> = try { .Some(html.find_from(skip_end, i)?) } catch { std.NotFound { .. } => .None }
+            match end_opt {
+                .Some(at) => {
+                    i = at + skip_end.len()
+                    skip_end = ""
+                    continue
+                }
+                .None => break
+            }
+        }
+        let ch = html.byte(i)
+        if ch == '<' {
+            // Check for <script, <style, <svg, <head blocks to skip entirely
+            let rest_n = n - i
+            let check_len = if rest_n > 10u64 { 10u64 } else { rest_n }
+            let probe_v: view str = html[i..(i + check_len)]
+            let lc = marrow.template.ascii_lower(probe_v.to_owned())
+            if lc.starts_with("<script") {
+                skip_end = "</script>"
+                i += 7u64
+                continue
+            } else if lc.starts_with("<style") {
+                skip_end = "</style>"
+                i += 6u64
+                continue
+            } else if lc.starts_with("<svg") {
+                skip_end = "</svg>"
+                i += 4u64
+                continue
+            } else if lc.starts_with("<head") {
+                skip_end = "</head>"
+                i += 5u64
+                continue
+            }
+            in_tag = true
+            if b.len() > 0u64 {
+                pending_sp = true
+            }
+            i += 1u64
+            continue
+        }
+        if in_tag {
+            if ch == '>' {
+                in_tag = false
+            }
+            i += 1u64
+            continue
+        }
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            if b.len() > 0u64 {
+                pending_sp = true
+            }
+            i += 1u64
+            continue
+        }
+        if pending_sp {
+            b.push_byte(' ')
+            pending_sp = false
+        }
+        b.push_byte(ch)
+        i += 1u64
+    }
+
+    let raw = b.to_str() ?? ""
+    if raw.len() <= max_len {
+        return raw
+    }
+    let cut = raw.floor_char_boundary(max_len)
+    let v: view str = raw[0..cut]
+    v.to_owned().trim_end()
+}
+
+/// Emits `search-index.json` when `[search] enabled = true`.
+pub fn emit_search_index(
+    pages: [marrow.router.PageEntry],
+    html_by_url: Map<str, str>,
+    cfg: marrow.config.Config,
+    out_dir: str,
+    mut reg: marrow.assets.AssetRegistry,
+) needs { std.sys.Fs } fails { BuildError } {
+    if !cfg.search_enabled {
+        return
+    }
+    let rel = if cfg.search_path.starts_with("/") {
+        let v: view str = cfg.search_path[1..cfg.search_path.len()]
+        v.to_owned()
+    } else {
+        cfg.search_path.clone()
+    }
+
+    let items: Vec<marrow.value.Value> = []
+    for p in pages {
+        if !p.is_html || p.draft || p.source_path.starts_with("<taxonomy:") {
+            continue
+        }
+        let is_noindex = match p.params.get_view("noindex") {
+            .Some(v) => v.as_bool() ?? false
+            .None => false
+        }
+        let search_off = match p.params.get_view("search") {
+            .Some(v) => !(v.as_bool() ?? true)
+            .None => false
+        }
+        if is_noindex || search_off {
+            continue
+        }
+
+        let eff_summary = if !p.summary.is_empty() { p.summary.clone() } else { p.excerpt.clone() }
+        let tag_vals: Vec<marrow.value.Value> = Vec.with_capacity(p.tags.len())
+        for t in p.tags {
+            tag_vals.push(marrow.value.from_str(t.clone()))
+        }
+        let heading_vals: Vec<marrow.value.Value> = Vec.with_capacity(p.toc.len())
+        for h in p.toc {
+            heading_vals.push(marrow.value.from_str(h.text.clone()))
+        }
+        let body_src = match html_by_url.get_view(p.url_path) {
+            .Some(h) => strip_html_plain_excerpt(h.to_owned(), cfg.search_excerpt_len)
+            .None => strip_html_plain_excerpt(p.body, cfg.search_excerpt_len)
+        }
+
+        let obj = marrow.value.empty_obj()
+        obj.set("title", marrow.value.from_str(p.title.clone()))
+        obj.set("url", marrow.value.from_str(marrow.config.prefix_base_path(cfg.base_path, p.url_path)))
+        obj.set("summary", marrow.value.from_str(move eff_summary))
+        obj.set("section", marrow.value.from_str(p.section.clone()))
+        obj.set("date", marrow.value.from_str(p.date.clone()))
+        obj.set("tags", marrow.value.from_list(move tag_vals))
+        obj.set("headings", marrow.value.from_list(move heading_vals))
+        obj.set("body", marrow.value.from_str(move body_src))
+        items.push(move obj)
+    }
+
+    let root_val = marrow.value.from_list(move items)
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    marrow.value.push_json_into(root_val, mut buf)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    try {
+        marrow.assets.write_output_bytes(out_dir, rel, bytes.view_of())?
+    } catch {
+        ae => fail BuildError { stage: "search", message: ae.format() }
+    }
+    let _ = reg.outputs.insert(move rel)
+}
+
+pub fn render_search_widget_html(cfg: marrow.config.Config, attrs: [marrow.directives.Attr]) -> str {
+    let placeholder = "Search..."
+    let index_url = marrow.config.prefix_base_path(cfg.base_path, cfg.search_path)
+    let limit_s = "8"
+    for a in attrs {
+        if a.name == "placeholder" {
+            placeholder = a.value.clone()
+        } else if a.name == "index" {
+            index_url = a.value.clone()
+        } else if a.name == "limit" {
+            limit_s = a.value.clone()
+        }
+    }
+    let ph_esc = marrow.highlight.html_escape(placeholder)
+    let idx_esc = marrow.highlight.html_escape(index_url)
+    let lim_esc = marrow.highlight.html_escape(limit_s)
+    "<div class=\"marrow-search\" data-index=\"$idx_esc\" data-limit=\"$lim_esc\"><input type=\"search\" class=\"marrow-search-input\" placeholder=\"$ph_esc\" aria-label=\"$ph_esc\" /><ul class=\"marrow-search-results\"></ul></div><script>(()=>{document.querySelectorAll('.marrow-search').forEach(root=>{if(root.dataset.bound)return;root.dataset.bound='1';const inp=root.querySelector('input');const ul=root.querySelector('ul');const lim=parseInt(root.dataset.limit||'8',10)||8;let idx=null;const load=async()=>{if(!idx){const r=await fetch(root.dataset.index||'/search-index.json');idx=await r.json();}return idx;};inp.addEventListener('input',async()=>{const q=inp.value.trim().toLowerCase();ul.innerHTML='';if(!q)return;const docs=await load();const hits=docs.filter(d=>((d.title||'')+' '+(d.summary||'')+' '+(d.tags||[]).join(' ')+' '+(d.headings||[]).join(' ')+' '+(d.body||'')).toLowerCase().includes(q)).slice(0,lim);for(const h of hits){const li=document.createElement('li');const a=document.createElement('a');a.href=h.url;a.textContent=h.title||h.url;li.appendChild(a);ul.appendChild(li);}});});})();</script>"
 }

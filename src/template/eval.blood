@@ -123,7 +123,7 @@ priv fn is_global_only_path(expr: Expr) -> bool {
 priv fn record_path_deps(expr: Expr, mut st: EvalState) {
     match expr {
         .Ident { name } => {
-            if name == "$$pages" || name == "$$sections" || name == "$$tags" {
+            if name == "$$pages" || name == "$$sections" || name == "$$tags" || name == "$$taxonomies" {
                 st.used_collections = true
             }
         }
@@ -134,7 +134,7 @@ priv fn record_path_deps(expr: Expr, mut st: EvalState) {
                         st.used_data_set.insert(field.clone())
                         st.used_data_keys.push(field.clone())
                     }
-                    if name == "$$pages" || name == "$$sections" || name == "$$tags" {
+                    if name == "$$pages" || name == "$$sections" || name == "$$tags" || name == "$$taxonomies" {
                         st.used_collections = true
                     }
                 }
@@ -257,7 +257,7 @@ priv fn eval_expr(
         .Float { v } => marrow.value.from_float(v)
         .Str { v } => marrow.value.from_str(v.clone())
         .Ident { name } => {
-            if name == "$$pages" || name == "$$sections" || name == "$$tags" {
+            if name == "$$pages" || name == "$$sections" || name == "$$tags" || name == "$$taxonomies" {
                 st.used_collections = true
             }
             match lookup_var_view(st.scopes.view_of(), shared, locals, name) {

@@ -57,6 +57,11 @@ pub struct PageEntry {
     pub extra_data_keys: Vec<str> = []
     pub bundle_dir: str = ""
     pub bundle_assets: Vec<BundleAsset> = []
+    pub series_name: str = ""
+    pub series_prev: Option<PageLink> = .None
+    pub series_next: Option<PageLink> = .None
+    pub series_items: Vec<PageLink> = []
+    pub related: Vec<PageLink> = []
 }
 
 pub struct RouteCollection {
@@ -620,6 +625,21 @@ pub fn page_to_value(p: PageEntry, content_html: str) -> marrow.value.Value {
     marrow.value.entries_set(mut entries, "reading_time", marrow.value.from_int(p.reading_time.to_i64()))
     marrow.value.entries_set(mut entries, "prev", page_link_to_value(p.prev))
     marrow.value.entries_set(mut entries, "next", page_link_to_value(p.next))
+    marrow.value.entries_set(mut entries, "series_name", marrow.value.from_str(p.series_name.clone()))
+    marrow.value.entries_set(mut entries, "series_prev", page_link_to_value(p.series_prev))
+    marrow.value.entries_set(mut entries, "series_next", page_link_to_value(p.series_next))
+
+    let s_items: Vec<marrow.value.Value> = Vec.with_capacity(p.series_items.len())
+    for si in p.series_items {
+        s_items.push(page_link_to_value(.Some(si.clone())))
+    }
+    marrow.value.entries_set(mut entries, "series_items", marrow.value.from_list(move s_items))
+
+    let rel_items: Vec<marrow.value.Value> = Vec.with_capacity(p.related.len())
+    for ri in p.related {
+        rel_items.push(page_link_to_value(.Some(ri.clone())))
+    }
+    marrow.value.entries_set(mut entries, "related", marrow.value.from_list(move rel_items))
 
     let tag_vals: Vec<marrow.value.Value> = []
     for t in p.tags {
@@ -630,13 +650,63 @@ pub fn page_to_value(p: PageEntry, content_html: str) -> marrow.value.Value {
     marrow.value.from_obj(move entries)
 }
 
+pub fn extract_taxonomy_terms(p: PageEntry, tax_name: str) -> Vec<str> {
+    if tax_name == "tags" {
+        return p.tags.clone()
+    }
+    let val_opt: Option<marrow.value.Value> = match p.params.get_view(tax_name) {
+        .Some(v) => .Some(v.to_owned())
+        .None => {
+            // Singular fallback for common plural taxonomy names (categories -> category, authors -> author)
+            let singular = if tax_name == "categories" {
+                "category"
+            } else if tax_name == "authors" {
+                "author"
+            } else {
+                ""
+            }
+            if !singular.is_empty() {
+                p.params.get(singular)
+            } else {
+                .None
+            }
+        }
+    }
+    let out: Vec<str> = []
+    if val_opt is .Some(tv) {
+        match tv {
+            .List { items } => {
+                for it in items {
+                    let s = it.to_display_str().trim()
+                    if !s.is_empty() {
+                        out.push(move s)
+                    }
+                }
+            }
+            .Str { v: s } => {
+                let t = s.trim()
+                if !t.is_empty() {
+                    out.push(move t)
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 pub struct CollectionValues {
     pub pages: marrow.value.Value
     pub sections: marrow.value.Value
     pub tags: marrow.value.Value
+    pub taxonomies: marrow.value.Value
 }
 
-pub fn build_collection_values(pages: [PageEntry]) -> CollectionValues {
+priv fn build_collection_values(pages: [PageEntry]) -> CollectionValues {
+    build_collection_values_with_taxonomies(pages, [])
+}
+
+pub fn build_collection_values_with_taxonomies(pages: [PageEntry], tax_configs: [marrow.config.TaxonomyConfig]) -> CollectionValues {
     let page_vals: Vec<marrow.value.Value> = []
     let section_names: Vec<str> = []
     let section_map: Map<str, Vec<marrow.value.Value>> = Map.new()
@@ -683,9 +753,41 @@ pub fn build_collection_values(pages: [PageEntry]) -> CollectionValues {
         marrow.value.entries_set(mut tag_entries, tn.clone(), marrow.value.from_list(move items))
     }
 
+    let tax_root_entries: Vec<marrow.value.Entry> = []
+    for tc in tax_configs {
+        let t_names: Vec<str> = []
+        let t_map: Map<str, Vec<marrow.value.Value>> = Map.new()
+        for pi in 0u64..pages.len() {
+            if !pages[pi].is_html || pages[pi].is_section_index || pages[pi].source_path.starts_with("<taxonomy:") {
+                continue
+            }
+            let terms = extract_taxonomy_terms(pages[pi], tc.name)
+            for term in terms {
+                match t_map.remove(term) {
+                    .Some(list) => {
+                        list.push(page_vals[pi].clone())
+                        t_map.insert(term.clone(), move list)
+                    }
+                    .None => {
+                        t_names.push(term.clone())
+                        t_map.insert(term.clone(), [page_vals[pi].clone()])
+                    }
+                }
+            }
+        }
+        t_names.sort_by { a, b => marrow.value.cmp_str(a, b) }
+        let t_entries: Vec<marrow.value.Entry> = []
+        for tn in t_names {
+            let items = t_map.lookup(tn) ?? []
+            marrow.value.entries_set(mut t_entries, tn.clone(), marrow.value.from_list(move items))
+        }
+        marrow.value.entries_set(mut tax_root_entries, tc.name.clone(), marrow.value.from_obj(move t_entries))
+    }
+
     CollectionValues {
         pages: marrow.value.from_list(move page_vals),
         sections: marrow.value.from_obj(move sec_entries),
         tags: marrow.value.from_obj(move tag_entries),
+        taxonomies: marrow.value.from_obj(move tax_root_entries),
     }
 }

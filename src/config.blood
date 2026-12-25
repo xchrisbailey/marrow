@@ -28,6 +28,32 @@ pub enum AnchorLinks {
     Right
 }
 
+@derive(Copy, Eq)
+pub enum FieldType {
+    String
+    Date
+    Bool
+    Int
+    ListString
+}
+
+pub struct SchemaField {
+    pub name: str
+    pub field_type: FieldType
+    pub required: bool
+}
+
+pub struct CollectionSchema {
+    pub section: str
+    pub fields: Vec<SchemaField>
+}
+
+pub struct TaxonomyConfig {
+    pub name: str
+    pub ordered: bool = false
+    pub paginate_by: u64 = 0u64
+}
+
 pub struct SiteConfig {
     pub title: str = ""
     pub url: str = ""
@@ -73,6 +99,12 @@ pub struct Config {
     pub section_paginate_by: Map<str, u64> = Map.new()
     pub taxonomies_tags: bool = false
     pub taxonomy_paginate_by: u64 = 0u64
+    pub taxonomies: Vec<TaxonomyConfig> = []
+    pub collection_schemas: Map<str, CollectionSchema> = Map.new()
+    pub related_limit: u64 = 5u64
+    pub search_enabled: bool = false
+    pub search_path: str = "/search-index.json"
+    pub search_excerpt_len: u64 = 300u64
     pub emit_redirects_file: bool = false
     pub sitemap_enabled: bool = false
     pub sitemap_path: str = "/sitemap.xml"
@@ -464,6 +496,163 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
                 }
             }
         }
+        let tax_seen: Set<str> = Set.new()
+        if tax_val.get("names") is .Some(nv) {
+            if nv is .List { items } {
+                for it in items {
+                    if it.as_str() is .Some(s) {
+                        let clean = s.trim()
+                        if !clean.is_empty() && !tax_seen.contains(clean) {
+                            tax_seen.insert(clean.clone())
+                            cfg.taxonomies.push(TaxonomyConfig {
+                                name: clean.clone(),
+                                ordered: clean == "series",
+                                paginate_by: cfg.taxonomy_paginate_by,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if tax_val is .Obj { entries } {
+            for e in entries {
+                if e.key == "tags" || e.key == "paginate_by" || e.key == "names" {
+                    continue
+                }
+                match e.value {
+                    .Obj { .. } => {
+                        let t_ordered = match e.value.get("ordered") {
+                            .Some(ov) => ov.as_bool() ?? (e.key == "series")
+                            .None => e.key == "series"
+                        }
+                        let t_pag = match e.value.get("paginate_by") {
+                            .Some(pv) => match pv.as_int() {
+                                .Some(n) => if n > 0 { n.to_u64() } else { 0u64 }
+                                .None => cfg.taxonomy_paginate_by
+                            }
+                            .None => cfg.taxonomy_paginate_by
+                        }
+                        let replaced = for ti in 0u64..cfg.taxonomies.len() {
+                            if cfg.taxonomies[ti].name == e.key {
+                                cfg.taxonomies[ti].ordered = t_ordered
+                                cfg.taxonomies[ti].paginate_by = t_pag
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !replaced {
+                            tax_seen.insert(e.key.clone())
+                            cfg.taxonomies.push(TaxonomyConfig {
+                                name: e.key.clone(),
+                                ordered: t_ordered,
+                                paginate_by: t_pag,
+                            })
+                        }
+                    }
+                    .Bool { v: enabled } => {
+                        if enabled && !tax_seen.contains(e.key) {
+                            tax_seen.insert(e.key.clone())
+                            cfg.taxonomies.push(TaxonomyConfig {
+                                name: e.key.clone(),
+                                ordered: e.key == "series",
+                                paginate_by: cfg.taxonomy_paginate_by,
+                            })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if root.get("collections") is .Some(cols_val) {
+        if cols_val is .Obj { entries } {
+            for ce in entries {
+                let sec_name = ce.key.clone()
+                if ce.value is .Obj { entries: sec_entries } {
+                    let req_set: Set<str> = Set.new()
+                    if ce.value.get("required") is .Some(rv) {
+                        if rv is .List { items } {
+                            for it in items {
+                                if it.as_str() is .Some(s) {
+                                    req_set.insert(s.trim())
+                                }
+                            }
+                        }
+                    }
+                    let fields: Vec<SchemaField> = []
+                    let seen_fields: Set<str> = Set.new()
+
+                    // Parse [collections.<sec>.fields] table if present
+                    if ce.value.get("fields") is .Some(fv) {
+                        if fv is .Obj { entries: f_entries } {
+                            for fe in f_entries {
+                                let sf = parse_schema_field(fe.key, fe.value, req_set.contains(fe.key), !req_set.is_empty())?
+                                seen_fields.insert(fe.key.clone())
+                                fields.push(move sf)
+                            }
+                        }
+                    }
+
+                    // Also support shorthand fields directly on [collections.<sec>]
+                    for se in sec_entries {
+                        if se.key == "required" || se.key == "fields" {
+                            continue
+                        }
+                        if seen_fields.contains(se.key) {
+                            continue
+                        }
+                        let sf = parse_schema_field(se.key, se.value, req_set.contains(se.key), !req_set.is_empty())?
+                        seen_fields.insert(se.key.clone())
+                        fields.push(move sf)
+                    }
+
+                    // Any required field not explicitly typed defaults to string
+                    for rname in req_set.items_view() {
+                        if !seen_fields.contains(rname) {
+                            fields.push(SchemaField { name: rname.clone(), field_type: .String, required: true })
+                        }
+                    }
+
+                    cfg.collection_schemas.insert(sec_name.clone(), CollectionSchema {
+                        section: move sec_name,
+                        fields: move fields,
+                    })
+                }
+            }
+        }
+    }
+
+    if root.get("related") is .Some(rel_val) {
+        if rel_val.get("limit") is .Some(v) {
+            if v.as_int() is .Some(n) {
+                if n >= 0 {
+                    cfg.related_limit = n.to_u64()
+                }
+            }
+        }
+    }
+
+    if root.get("search") is .Some(s_val) {
+        cfg.search_enabled = true
+        if s_val.get("enabled") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.search_enabled = b
+            }
+        }
+        if s_val.get("path") is .Some(v) {
+            if v.as_str() is .Some(s) {
+                cfg.search_path = if s.starts_with("/") { move s } else { "/$s" }
+            }
+        }
+        if s_val.get("excerpt_len") is .Some(v) {
+            if v.as_int() is .Some(n) {
+                if n > 0 {
+                    cfg.search_excerpt_len = n.to_u64()
+                }
+            }
+        }
     }
 
     if root.get("redirects") is .Some(red_val) {
@@ -530,6 +719,67 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     cfg
+}
+
+priv fn parse_field_type(raw: str, field_name: str) -> (FieldType, bool) fails { ConfigError } {
+    let t = raw.trim()
+    let explicit_opt = false
+    let clean = if t.ends_with("?") && t.len() > 1u64 {
+        explicit_opt = true
+        let v: view str = t[0..(t.len() - 1u64)]
+        v.to_owned().trim()
+    } else {
+        t.clone()
+    }
+    let lc = marrow.template.ascii_lower(clean)
+    let ft = if lc == "string" || lc == "str" {
+        FieldType.String
+    } else if lc == "date" {
+        FieldType.Date
+    } else if lc == "bool" || lc == "boolean" {
+        FieldType.Bool
+    } else if lc == "int" || lc == "integer" {
+        FieldType.Int
+    } else if lc == "list<string>" || lc == "list<str>" || lc == "string[]" || lc == "tags" {
+        FieldType.ListString
+    } else {
+        fail .InvalidValue { field: "collections.$field_name", message: "unknown schema field type '$raw' (expected string, date, bool, int, or list<string>)" }
+    }
+    (ft, explicit_opt)
+}
+
+priv fn parse_schema_field(
+    name: str,
+    val: marrow.value.Value,
+    in_required_list: bool,
+    has_required_list: bool,
+) -> SchemaField fails { ConfigError } {
+    match val {
+        .Str { v: ts } => {
+            let (ft, is_opt) = parse_field_type(ts, name)?
+            let req = if is_opt {
+                false
+            } else if has_required_list {
+                in_required_list
+            } else {
+                true
+            }
+            SchemaField { name: name.clone(), field_type: ft, required: req }
+        }
+        .Obj { .. } => {
+            let ts = match val.get("type") {
+                .Some(tv) => tv.as_str() ?? "string"
+                .None => "string"
+            }
+            let (ft, is_opt) = parse_field_type(ts, name)?
+            let req = match val.get("required") {
+                .Some(rv) => rv.as_bool() ?? !is_opt
+                .None => if is_opt { false } else if has_required_list { in_required_list } else { true }
+            }
+            SchemaField { name: name.clone(), field_type: ft, required: req }
+        }
+        _ => fail .InvalidValue { field: "collections.$name", message: "expected type string or { type, required } table" }
+    }
 }
 
 pub fn load(root: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
