@@ -1,4 +1,4 @@
-namespace marrow.feeds
+namespace marrow.emit
 
 priv fn has_tag(tags: [str], want: str) -> bool {
     for t in tags {

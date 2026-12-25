@@ -199,7 +199,7 @@ test "dev mode includes drafts and injects live-reload script" {
 
 test "init_site, build_site, and clean_site roundtrip" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
-        init_site("/starter")?
+        marrow.scaffold.init_site("/starter")?
         let rep = build_site(BuildOptions { root: "/starter", today_override: "2026-12-24" })?
         assert rep.pages_rendered == 2u64
         assert rep.feeds_written == 1u64
@@ -207,7 +207,7 @@ test "init_site, build_site, and clean_site roundtrip" {
         assert std.sys.Fs.exists("/starter/public/posts/hello/index.html")?
         assert std.sys.Fs.exists("/starter/public/posts/feed.xml")?
 
-        clean_site("/starter")?
+        marrow.scaffold.clean_site("/starter")?
         assert !std.sys.Fs.exists("/starter/public")?
         assert !std.sys.Fs.exists("/starter/.marrow")?
     }
@@ -453,7 +453,7 @@ test "phase E: html minifier strips comments, collapses whitespace, preserves pr
   </body>
 </html>
 """
-    let min = minify_html(raw)
+    let min = marrow.emit.minify_html(raw)
     assert !min.contains("remove this comment")
     assert min.contains("<!doctype html><html><head><title>Hello World</title>")
     assert min.contains("<p>Hello <a href=\"/a\">one</a> <a href=\"/b\">two</a></p>")
@@ -1038,7 +1038,7 @@ test "v3 phase 6: marrow new archetypes, built-in fallback, and overwrite protec
         std.sys.Fs.make_dir_all("/p6/archetypes")?
         std.sys.write_text("/p6/archetypes/posts.md", "---\ntitle: \"{{ title }}\"\nslug: \"{{ slug }}\"\ndate: {{ date }}\nsection: {{ section }}\n---\n\nCustom post archetype.\n")?
 
-        let p1 = new_content(NewOptions { root: "/p6", target: "posts/hello-world", today_override: "2026-12-25" })?
+        let p1 = marrow.scaffold.new_content(marrow.scaffold.NewOptions { root: "/p6", target: "posts/hello-world", today_override: "2026-12-25" })?
         assert p1 == "/p6/content/posts/hello-world.md"
         let body1 = std.sys.Fs.read_text(p1)?
         assert body1.contains("title: \"Hello World\"")
@@ -1049,20 +1049,20 @@ test "v3 phase 6: marrow new archetypes, built-in fallback, and overwrite protec
 
         // Refuses overwrite without --force
         let blocked = try {
-            let _ = new_content(NewOptions { root: "/p6", target: "posts/hello-world", today_override: "2026-12-25" })?
+            let _ = marrow.scaffold.new_content(marrow.scaffold.NewOptions { root: "/p6", target: "posts/hello-world", today_override: "2026-12-25" })?
             false
         } catch {
-            BuildError { stage, message } => stage == "new" && message.contains("--force")
+            marrow.scaffold.ScaffoldError { stage, message } => stage == "new" && message.contains("--force")
         }
         assert blocked
 
         // Succeeds with --force and custom --title
-        let p1_force = new_content(NewOptions { root: "/p6", target: "posts/hello-world", title: "Custom Title", force: true, today_override: "2026-12-25" })?
+        let p1_force = marrow.scaffold.new_content(marrow.scaffold.NewOptions { root: "/p6", target: "posts/hello-world", title: "Custom Title", force: true, today_override: "2026-12-25" })?
         let body1_f = std.sys.Fs.read_text(p1_force)?
         assert body1_f.contains("title: \"Custom Title\"")
 
         // Built-in fallback when no section or default archetype matches
-        let p2 = new_content(NewOptions { root: "/p6", target: "notes/quick-note", today_override: "2026-12-25" })?
+        let p2 = marrow.scaffold.new_content(marrow.scaffold.NewOptions { root: "/p6", target: "notes/quick-note", today_override: "2026-12-25" })?
         let body2 = std.sys.Fs.read_text(p2)?
         assert body2.contains("title: \"Quick Note\"")
         assert body2.contains("date: 2026-12-25")

@@ -1,0 +1,292 @@
+namespace marrow.scaffold
+
+pub struct ScaffoldError {
+    pub stage: str
+    pub message: str
+}
+
+pub fn ScaffoldError.format(e: ScaffoldError) -> str {
+    "scaffold error [${e.stage}]: ${e.message}"
+}
+
+pub fn clean_site(root: str) needs { std.sys.Fs } fails { ScaffoldError } {
+    let cfg = try {
+        marrow.config.load(root)?
+    } catch {
+        e => fail ScaffoldError { stage: "config", message: e.format() }
+    }
+    let out_dir = std.path.join(root, cfg.out_dir)
+    let cache_dir = std.path.join(root, ".marrow")
+
+    for target in [out_dir, cache_dir] {
+        let exists = try { std.sys.Fs.exists(target)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            try {
+                std.sys.Fs.remove_tree(target)?
+            } catch {
+                std.sys.IoError { .. } => fail ScaffoldError { stage: "clean", message: "failed to remove $target" }
+            }
+        }
+    }
+}
+
+pub fn init_site(dir: str) needs { std.sys.Fs } fails { ScaffoldError } {
+    let dirs = [
+        dir.clone(),
+        std.path.join(dir, "content/posts"),
+        std.path.join(dir, "layouts/posts"),
+        std.path.join(dir, "partials"),
+        std.path.join(dir, "data"),
+        std.path.join(dir, "assets/styles"),
+        std.path.join(dir, "assets/scripts"),
+    ]
+    for d in dirs {
+        try {
+            std.sys.Fs.make_dir_all(d)?
+        } catch {
+            std.sys.IoError { .. } => fail ScaffoldError { stage: "init", message: "failed to create $d" }
+        }
+    }
+
+    let toml_src = """
+[site]
+title = "My Marrow Site"
+url = "https://example.com/"
+lang = "en"
+description = "Built with Marrow in Blood."
+
+[build]
+out_dir = "public"
+
+[[feeds]]
+path = "/posts/feed.xml"
+format = "rss"
+title = "Posts"
+section = "posts"
+"""
+
+    let layout_html = """
+<!doctype html>
+<html lang="{{ $$site.lang }}">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{{ $$page.title }}</title>
+<marrow:style src="styles/app.css" />
+<marrow:feed-link path="/posts/feed.xml" />
+</head>
+<body>
+{{#partial src="header"}}
+<main>{{{ $$page.content }}}</main>
+<marrow:script src="scripts/app.js" />
+</body>
+</html>
+"""
+
+    let layout_single = """
+<article>
+<h1>{{ $$page.title }}</h1>
+<p><time datetime="{{ $$page.date }}">{{ $$page.date }}</time></p>
+{{{ $$page.content }}}
+</article>
+"""
+
+    let partial_header = """
+<header><a href="/">{{ $$site.title }}</a></header>
+"""
+
+    let index_hbs = """
+---
+title: Home
+---
+<h1>{{ $$site.title }}</h1>
+<p>{{ $$site.description }}</p>
+"""
+
+    let post_md = """
+---
+title: Hello Marrow
+summary: First post built natively in Blood.
+date: 2026-12-24
+---
+
+Welcome to **Marrow**!
+"""
+
+    let app_css = "body { font-family: system-ui, sans-serif; max-width: 68ch; margin: 2rem auto; padding: 0 1rem; }\n"
+    let app_js = "console.log('marrow ready');\n"
+
+    let files = [
+        (std.path.join(dir, "marrow.toml"), toml_src),
+        (std.path.join(dir, "layouts/html.hbs"), layout_html),
+        (std.path.join(dir, "layouts/posts/single.hbs"), layout_single),
+        (std.path.join(dir, "partials/header.hbs"), partial_header),
+        (std.path.join(dir, "content/index.hbs"), index_hbs),
+        (std.path.join(dir, "content/posts/hello.md"), post_md),
+        (std.path.join(dir, "assets/styles/app.css"), app_css),
+        (std.path.join(dir, "assets/scripts/app.js"), app_js),
+    ]
+
+    for pair in files {
+        let path = pair.0.clone()
+        let content = pair.1.clone()
+        try {
+            std.sys.write_text(path, content)?
+        } catch {
+            std.sys.IoError { .. } => fail ScaffoldError { stage: "init", message: "failed to write $path" }
+        }
+    }
+}
+
+pub struct NewOptions {
+    pub root: str
+    pub target: str
+    pub title: str = ""
+    pub force: bool = false
+    pub today_override: str = ""
+}
+
+priv fn humanize_slug(slug: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(slug.len())
+    let cap_next = true
+    for i in 0u64..slug.len() {
+        let ch = slug.byte(i)
+        if ch == '-' || ch == '_' {
+            out.push_byte(' ')
+            cap_next = true
+        } else if cap_next && ch >= 'a' && ch <= 'z' {
+            out.push_byte(ch - 32u8)
+            cap_next = false
+        } else {
+            out.push_byte(ch)
+            cap_next = false
+        }
+    }
+    out.to_str() ?? slug.clone()
+}
+
+struct ArchetypeVars {
+    title: str
+    slug: str
+    date: str
+    section: str
+}
+
+priv fn apply_archetype_vars(tpl: str, vars: ArchetypeVars) -> str {
+    let s = tpl.replace("{{ title }}", vars.title)
+    s = s.replace("{{title}}", vars.title)
+    s = s.replace("{{ slug }}", vars.slug)
+    s = s.replace("{{slug}}", vars.slug)
+    s = s.replace("{{ date }}", vars.date)
+    s = s.replace("{{date}}", vars.date)
+    s = s.replace("{{ section }}", vars.section)
+    s = s.replace("{{section}}", vars.section)
+    s
+}
+
+/// Scaffolds a new content file from `archetypes/<section>.md` (or `archetypes/default.md`
+/// or a built-in fallback), substituting `{{ title }}`, `{{ slug }}`, and `{{ date }}`.
+pub fn new_content(opts: NewOptions) -> str needs { std.sys.Fs, std.sys.Clock } fails { ScaffoldError } {
+    let raw = opts.target.trim()
+    while raw.starts_with("/") {
+        let v: view str = raw[1..raw.len()]
+        raw = v.to_owned()
+    }
+    while raw.ends_with("/") && raw.len() > 0u64 {
+        let v: view str = raw[0..(raw.len() - 1u64)]
+        raw = v.to_owned()
+    }
+    if raw.is_empty() || raw.contains("..") || raw.contains("\\") {
+        fail ScaffoldError { stage: "new", message: "invalid target path '${opts.target}'" }
+    }
+
+    let (rel_file, slug_src) = if raw.ends_with(".md") || raw.ends_with(".markdown") || raw.ends_with(".hbs") || raw.ends_with(".html") {
+        let base = marrow.util.basename_of(raw)
+        let (stem, _) = marrow.util.split_ext(base)
+        (raw.clone(), move stem)
+    } else {
+        ("$raw.md", marrow.util.basename_of(raw))
+    }
+
+    let dir_part = marrow.util.dirname_of(rel_file)
+    let section = if dir_part.is_empty() {
+        ""
+    } else {
+        let slash_opt: Option<u64> = try { .Some(dir_part.find("/")?) } catch { std.NotFound { .. } => .None }
+        match slash_opt {
+            .Some(at) => {
+                let v: view str = dir_part[0..at]
+                v.to_owned()
+            }
+            .None => dir_part.clone()
+        }
+    }
+
+    let out_path = std.path.join(std.path.join(opts.root, "content"), rel_file)
+    let already_exists = try {
+        std.sys.Fs.exists(out_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if already_exists && !opts.force {
+        fail ScaffoldError { stage: "new", message: "file '$out_path' already exists (pass --force to overwrite)" }
+    }
+
+    let title = if !opts.title.trim().is_empty() {
+        opts.title.trim()
+    } else {
+        humanize_slug(slug_src)
+    }
+    let today = marrow.util.today_utc_iso(opts.today_override)
+
+    // Archetype resolution: archetypes/<section>.md -> archetypes/default.md -> built-in fallback
+    let archetype_tpl: str = ""
+    let arch_dir = std.path.join(opts.root, "archetypes")
+    let candidates: Vec<str> = []
+    if !section.is_empty() {
+        candidates.push(std.path.join(arch_dir, "$section.md"))
+    }
+    candidates.push(std.path.join(arch_dir, "default.md"))
+
+    for cand in candidates {
+        let found_opt: Option<str> = try {
+            if std.sys.Fs.exists(cand)? {
+                .Some(std.sys.Fs.read_text(cand)?)
+            } else {
+                .None
+            }
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if found_opt is .Some(t) {
+            archetype_tpl = move t
+            break
+        }
+    }
+    if archetype_tpl.is_empty() {
+        archetype_tpl = "---\ntitle: \"{{ title }}\"\ndate: {{ date }}\ndraft: true\nsummary: \"\"\ntags: []\n---\n\nWrite your content here.\n"
+    }
+
+    let vars = ArchetypeVars {
+        title: move title,
+        slug: move slug_src,
+        date: move today,
+        section: move section,
+    }
+    let rendered = apply_archetype_vars(archetype_tpl, vars)
+    let parent = marrow.util.dirname_of(out_path)
+    if !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => fail ScaffoldError { stage: "new", message: "failed to create directory '$parent'" }
+        }
+    }
+    try {
+        std.sys.write_text(out_path, rendered)?
+    } catch {
+        std.sys.IoError { .. } => fail ScaffoldError { stage: "new", message: "failed to write '$out_path'" }
+    }
+    out_path
+}

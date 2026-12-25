@@ -1,0 +1,177 @@
+namespace marrow.emit
+
+pub struct EmitError {
+    pub stage: str
+    pub message: str
+}
+
+pub fn EmitError.format(e: EmitError) -> str {
+    "emit error [${e.stage}]: ${e.message}"
+}
+
+priv fn alias_to_out_rel(alias_raw: str) -> (str, str) {
+    let p = if alias_raw.starts_with("/") { alias_raw.clone() } else { "/$alias_raw" }
+    let stripped: view str = p[1..p.len()]
+    let s_own = stripped.to_owned()
+    if p == "/" {
+        ("/", "index.html")
+    } else if p.ends_with("/") {
+        (move p, "${s_own}index.html")
+    } else if s_own.contains(".") {
+        (move p, move s_own)
+    } else {
+        ("$p/", "$s_own/index.html")
+    }
+}
+
+priv fn render_redirect_stub(target_url: str, canonical_url: str) -> str {
+    let t_esc = marrow.util.html_escape(target_url)
+    let c_esc = marrow.util.html_escape(canonical_url)
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n<title>Redirecting to $t_esc</title>\n<link rel=\"canonical\" href=\"$c_esc\" />\n<meta http-equiv=\"refresh\" content=\"0; url=$t_esc\" />\n<meta name=\"robots\" content=\"noindex\" />\n</head>\n<body>\n<p>Redirecting to <a href=\"$t_esc\">$t_esc</a>...</p>\n</body>\n</html>\n"
+}
+
+/// Emits HTML `<meta http-equiv="refresh">` redirect stubs for every frontmatter `aliases` entry,
+/// and an optional `_redirects` file (Cloudflare Pages / Netlify format) when enabled in config.
+pub fn emit_alias_redirects(
+    pages: [marrow.router.PageEntry],
+    cfg: marrow.config.Config,
+    out_dir: str,
+    mut reg: marrow.assets.AssetRegistry,
+) needs { std.sys.Fs } fails { EmitError } {
+    let red_lines = std.bytes.Bytes.new()
+    let count = 0u64
+
+    for p in pages {
+        if p.aliases.is_empty() {
+            continue
+        }
+        let target_rel = marrow.util.prefix_base_path(cfg.base_path, p.url_path)
+        let canonical = if !p.url.is_empty() { p.url.clone() } else { target_rel.clone() }
+        for raw_alias in p.aliases {
+            let (alias_url, alias_out_rel) = alias_to_out_rel(raw_alias)
+            if alias_out_rel == p.out_rel || reg.outputs.contains(alias_out_rel) {
+                continue
+            }
+            let stub_html = render_redirect_stub(target_rel, canonical)
+            let bytes = std.bytes.of_str(stub_html)
+            try {
+                marrow.assets.write_output_bytes(out_dir, alias_out_rel, bytes.view_of())?
+            } catch {
+                ae => fail EmitError { stage: "aliases", message: ae.format() }
+            }
+            reg.outputs.insert(move alias_out_rel)
+            red_lines.push_str(marrow.util.prefix_base_path(cfg.base_path, alias_url))
+            red_lines.push_byte(' ')
+            red_lines.push_str(target_rel)
+            red_lines.push_str(" 301\n")
+            count += 1u64
+        }
+    }
+
+    if cfg.emit_redirects_file && count > 0u64 && !reg.outputs.contains("_redirects") {
+        let bytes = std.bytes.Bytes.into_vec(move red_lines)
+        try {
+            marrow.assets.write_output_bytes(out_dir, "_redirects", bytes.view_of())?
+        } catch {
+            ae => fail EmitError { stage: "aliases", message: ae.format() }
+        }
+        let _ = reg.outputs.insert("_redirects")
+    }
+}
+
+/// Optional config-driven `[sitemap]` generator (skipped if user provided custom `content/sitemap.xml.hbs`).
+pub fn emit_config_sitemap(
+    pages: [marrow.router.PageEntry],
+    cfg: marrow.config.Config,
+    out_dir: str,
+    mut reg: marrow.assets.AssetRegistry,
+) needs { std.sys.Fs } fails { EmitError } {
+    if !cfg.sitemap_enabled {
+        return
+    }
+    let rel = if cfg.sitemap_path.starts_with("/") {
+        let v: view str = cfg.sitemap_path[1..cfg.sitemap_path.len()]
+        v.to_owned()
+    } else {
+        cfg.sitemap_path.clone()
+    }
+    if reg.outputs.contains(rel) {
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+    out.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
+    for p in pages {
+        if !p.is_html || p.draft {
+            continue
+        }
+        let is_noindex = match p.params.get_view("noindex") {
+            .Some(v) => v.as_bool() ?? false
+            .None => false
+        }
+        if is_noindex {
+            continue
+        }
+        let loc = if !p.url.is_empty() {
+            p.url.clone()
+        } else {
+            marrow.util.join_site_url(cfg.site.url, marrow.util.prefix_base_path(cfg.base_path, p.url_path))
+        }
+        out.push_str("  <url>\n    <loc>")
+        out.push_str(marrow.util.xml_escape(loc))
+        out.push_str("</loc>\n")
+        if !p.date.is_empty() {
+            let iso = marrow.util.format_iso_date(p.date)
+            if !iso.is_empty() {
+                out.push_str("    <lastmod>")
+                out.push_str(marrow.util.xml_escape(iso))
+                out.push_str("</lastmod>\n")
+            }
+        }
+        out.push_str("  </url>\n")
+    }
+    out.push_str("</urlset>\n")
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    try {
+        marrow.assets.write_output_bytes(out_dir, rel, bytes.view_of())?
+    } catch {
+        ae => fail EmitError { stage: "sitemap", message: ae.format() }
+    }
+    let _ = reg.outputs.insert(move rel)
+}
+
+/// Optional config-driven `[robots]` generator (skipped if user provided custom `content/robots.txt.hbs`).
+pub fn emit_config_robots(
+    cfg: marrow.config.Config,
+    out_dir: str,
+    mut reg: marrow.assets.AssetRegistry,
+) needs { std.sys.Fs } fails { EmitError } {
+    if !cfg.robots_enabled || reg.outputs.contains("robots.txt") {
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("User-agent: *\n")
+    for a in cfg.robots_allow {
+        out.push_str("Allow: ")
+        out.push_str(a)
+        out.push_byte('\n')
+    }
+    for d in cfg.robots_disallow {
+        out.push_str("Disallow: ")
+        out.push_str(d)
+        out.push_byte('\n')
+    }
+    if cfg.robots_sitemap && !cfg.site.url.is_empty() {
+        let sm_url = marrow.util.join_site_url(cfg.site.url, marrow.util.prefix_base_path(cfg.base_path, cfg.sitemap_path))
+        out.push_str("Sitemap: ")
+        out.push_str(sm_url)
+        out.push_byte('\n')
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    try {
+        marrow.assets.write_output_bytes(out_dir, "robots.txt", bytes.view_of())?
+    } catch {
+        ae => fail EmitError { stage: "robots", message: ae.format() }
+    }
+    let _ = reg.outputs.insert("robots.txt")
+}

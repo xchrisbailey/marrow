@@ -1,0 +1,81 @@
+namespace marrow.emit
+
+priv fn is_compressible_rel(rel: str) -> bool {
+    let (_, ext) = marrow.util.split_ext(rel)
+    let lc = marrow.util.ascii_lower(ext)
+    lc == "html" || lc == "css" || lc == "js" || lc == "svg" || lc == "xml" || lc == "json" || lc == "txt"
+}
+
+struct CompressItem {
+    rel: str
+    raw: Vec<u8>
+}
+
+struct CompressOut {
+    rel: str
+    gz: Vec<u8>
+    zst: Vec<u8>
+}
+
+pub fn emit_precompressed_outputs(out_dir: str, mut reg: marrow.assets.AssetRegistry) needs { std.sys.Fs, std.tasks.Tasks } fails { EmitError } {
+    let candidates: Vec<str> = []
+    for rel in reg.outputs.items_view() {
+        if is_compressible_rel(rel) {
+            candidates.push(rel.clone())
+        }
+    }
+    if candidates.is_empty() {
+        return
+    }
+    candidates.sort_by { a, b => marrow.util.cmp_str(a, b) }
+
+    let items: Vec<CompressItem> = []
+    for rel in candidates {
+        let full = std.path.join(out_dir, rel)
+        let bytes = try {
+            std.sys.Fs.read(full)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        if bytes.len() < 256u64 {
+            continue
+        }
+        items.push(CompressItem { rel: rel.clone(), raw: move bytes })
+    }
+    if items.is_empty() {
+        return
+    }
+
+    let compressed: Vec<CompressOut> = if items.len() >= 4u64 {
+        std.tasks.par_map(items.view_of()) { it =>
+            CompressOut {
+                rel: it.rel.clone(),
+                gz: std.compress.gzip.compress(it.raw.view_of()),
+                zst: std.compress.zstd.compress(it.raw.view_of()),
+            }
+        }
+    } else {
+        let seq: Vec<CompressOut> = Vec.with_capacity(items.len())
+        for it in items {
+            seq.push(CompressOut {
+                rel: it.rel.clone(),
+                gz: std.compress.gzip.compress(it.raw.view_of()),
+                zst: std.compress.zstd.compress(it.raw.view_of()),
+            })
+        }
+        move seq
+    }
+
+    for co in move compressed {
+        let gz_rel = "${co.rel}.gz"
+        let zst_rel = "${co.rel}.zst"
+        try {
+            marrow.assets.write_output_bytes(out_dir, gz_rel, co.gz.view_of())?
+            marrow.assets.write_output_bytes(out_dir, zst_rel, co.zst.view_of())?
+        } catch {
+            ae => fail EmitError { stage: "compress", message: ae.format() }
+        }
+        reg.outputs.insert(move gz_rel)
+        reg.outputs.insert(move zst_rel)
+    }
+}

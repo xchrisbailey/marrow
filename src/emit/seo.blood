@@ -1,0 +1,232 @@
+namespace marrow.emit
+
+priv fn seo_attr(attrs: [marrow.directives.Attr], name: str) -> str {
+    for a in attrs {
+        if a.name == name {
+            return a.value.clone()
+        }
+    }
+    ""
+}
+
+priv fn resolve_abs_url(site_url: str, base_path: str, raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() {
+        return ""
+    }
+    if t.starts_with("http://") || t.starts_with("https://") {
+        return t
+    }
+    marrow.util.join_site_url(site_url, marrow.util.prefix_base_path(base_path, t))
+}
+
+/// Emits canonical link, description, OpenGraph, Twitter Card, hreflang alternates,
+/// and Schema.org JSON-LD (`Article` for dated section posts, `WebSite` otherwise).
+pub fn render_seo_html(
+    cfg: marrow.config.Config,
+    page: marrow.router.PageEntry,
+    attrs: [marrow.directives.Attr],
+) -> str {
+    let attr_title = seo_attr(attrs, "title")
+    let attr_desc = seo_attr(attrs, "description")
+    let attr_img = seo_attr(attrs, "image")
+    let attr_type = seo_attr(attrs, "type")
+    let attr_card = seo_attr(attrs, "twitter_card")
+
+    let title = if !attr_title.is_empty() {
+        move attr_title
+    } else if !page.title.is_empty() {
+        page.title.clone()
+    } else {
+        cfg.site.title.clone()
+    }
+    let desc = if !attr_desc.is_empty() {
+        move attr_desc
+    } else if !page.summary.is_empty() {
+        page.summary.clone()
+    } else if !page.excerpt.is_empty() {
+        page.excerpt.clone()
+    } else {
+        cfg.site.description.clone()
+    }
+
+    let raw_img = if !attr_img.is_empty() {
+        move attr_img
+    } else {
+        match page.params.get_view("og_image") {
+            .Some(v) => v.to_display_str()
+            .None => match page.params.get_view("image") {
+                .Some(v2) => v2.to_display_str()
+                .None => ""
+            }
+        }
+    }
+    let og_image = resolve_abs_url(cfg.site.url, cfg.base_path, raw_img)
+
+    let canonical = if !page.url.is_empty() {
+        page.url.clone()
+    } else {
+        resolve_abs_url(cfg.site.url, cfg.base_path, page.url_path)
+    }
+
+    let is_article = !page.section.is_empty() && !page.is_section_index && !page.date.is_empty()
+    let og_type = if !attr_type.is_empty() {
+        move attr_type
+    } else if is_article {
+        "article"
+    } else {
+        "website"
+    }
+    let tw_card = if !attr_card.is_empty() {
+        move attr_card
+    } else if !og_image.is_empty() {
+        "summary_large_image"
+    } else {
+        "summary"
+    }
+    let eff_lang = if !page.lang.is_empty() {
+        page.lang.clone()
+    } else if !cfg.site.lang.is_empty() {
+        cfg.site.lang.clone()
+    } else {
+        "en"
+    }
+
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    if !canonical.is_empty() {
+        out.push_str("<link rel=\"canonical\" href=\"")
+        marrow.util.html_escape_into(canonical, mut out)
+        out.push_str("\" />\n")
+    }
+    if !desc.is_empty() {
+        out.push_str("<meta name=\"description\" content=\"")
+        marrow.util.html_escape_into(desc, mut out)
+        out.push_str("\" />\n")
+    }
+    if !title.is_empty() {
+        out.push_str("<meta property=\"og:title\" content=\"")
+        marrow.util.html_escape_into(title, mut out)
+        out.push_str("\" />\n")
+    }
+    if !desc.is_empty() {
+        out.push_str("<meta property=\"og:description\" content=\"")
+        marrow.util.html_escape_into(desc, mut out)
+        out.push_str("\" />\n")
+    }
+    if !canonical.is_empty() {
+        out.push_str("<meta property=\"og:url\" content=\"")
+        marrow.util.html_escape_into(canonical, mut out)
+        out.push_str("\" />\n")
+    }
+    out.push_str("<meta property=\"og:type\" content=\"")
+    marrow.util.html_escape_into(og_type, mut out)
+    out.push_str("\" />\n")
+    if !cfg.site.title.is_empty() {
+        out.push_str("<meta property=\"og:site_name\" content=\"")
+        marrow.util.html_escape_into(cfg.site.title, mut out)
+        out.push_str("\" />\n")
+    }
+    if !og_image.is_empty() {
+        out.push_str("<meta property=\"og:image\" content=\"")
+        marrow.util.html_escape_into(og_image, mut out)
+        out.push_str("\" />\n")
+    }
+    if is_article && !page.date.is_empty() {
+        let pub_iso = marrow.util.format_rfc3339(page.date)
+        out.push_str("<meta property=\"article:published_time\" content=\"")
+        marrow.util.html_escape_into(pub_iso, mut out)
+        out.push_str("\" />\n")
+    }
+
+    // Twitter Card
+    out.push_str("<meta name=\"twitter:card\" content=\"")
+    marrow.util.html_escape_into(tw_card, mut out)
+    out.push_str("\" />\n")
+    if !title.is_empty() {
+        out.push_str("<meta name=\"twitter:title\" content=\"")
+        marrow.util.html_escape_into(title, mut out)
+        out.push_str("\" />\n")
+    }
+    if !desc.is_empty() {
+        out.push_str("<meta name=\"twitter:description\" content=\"")
+        marrow.util.html_escape_into(desc, mut out)
+        out.push_str("\" />\n")
+    }
+    if !og_image.is_empty() {
+        out.push_str("<meta name=\"twitter:image\" content=\"")
+        marrow.util.html_escape_into(og_image, mut out)
+        out.push_str("\" />\n")
+    }
+
+    // i18n hreflang alternate links
+    if !page.translations.is_empty() {
+        let default_href: str = ""
+        for tr in page.translations {
+            let href = if !tr.url.is_empty() {
+                tr.url.clone()
+            } else {
+                resolve_abs_url(cfg.site.url, cfg.base_path, tr.path)
+            }
+            out.push_str("<link rel=\"alternate\" hreflang=\"")
+            marrow.util.html_escape_into(tr.lang, mut out)
+            out.push_str("\" href=\"")
+            marrow.util.html_escape_into(href, mut out)
+            out.push_str("\" />\n")
+            if tr.is_default {
+                default_href = move href
+            }
+        }
+        if !default_href.is_empty() {
+            out.push_str("<link rel=\"alternate\" hreflang=\"x-default\" href=\"")
+            marrow.util.html_escape_into(default_href, mut out)
+            out.push_str("\" />\n")
+        }
+    }
+
+    // Schema.org JSON-LD
+    let ld = marrow.value.empty_obj()
+    ld.set("@context", marrow.value.from_str("https://schema.org"))
+    if is_article {
+        ld.set("@type", marrow.value.from_str("Article"))
+        ld.set("headline", marrow.value.from_str(title.clone()))
+        if !desc.is_empty() {
+            ld.set("description", marrow.value.from_str(desc.clone()))
+        }
+        if !canonical.is_empty() {
+            ld.set("url", marrow.value.from_str(canonical.clone()))
+        }
+        ld.set("datePublished", marrow.value.from_str(marrow.util.format_rfc3339(page.date)))
+        ld.set("inLanguage", marrow.value.from_str(eff_lang.clone()))
+        if !og_image.is_empty() {
+            ld.set("image", marrow.value.from_str(og_image.clone()))
+        }
+        if page.params.get_view("author") is .Some(av) {
+            let author_s = av.to_display_str().trim()
+            if !author_s.is_empty() {
+                let auth_obj = marrow.value.empty_obj()
+                auth_obj.set("@type", marrow.value.from_str("Person"))
+                auth_obj.set("name", marrow.value.from_str(move author_s))
+                ld.set("author", move auth_obj)
+            }
+        }
+    } else {
+        ld.set("@type", marrow.value.from_str("WebSite"))
+        let site_name = if !cfg.site.title.is_empty() { cfg.site.title.clone() } else { title.clone() }
+        ld.set("name", marrow.value.from_str(move site_name))
+        if !desc.is_empty() {
+            ld.set("description", marrow.value.from_str(desc.clone()))
+        }
+        if !canonical.is_empty() {
+            ld.set("url", marrow.value.from_str(canonical.clone()))
+        }
+        ld.set("inLanguage", marrow.value.from_str(eff_lang.clone()))
+    }
+    let ld_buf = std.bytes.Bytes.new()
+    marrow.value.push_json_into(ld, mut ld_buf)
+    let ld_json = (ld_buf.to_str() ?? "{}").replace("</", "<\\/")
+    out.push_str("<script type=\"application/ld+json\">")
+    out.push_str(ld_json)
+    out.push_str("</script>")
+
+    out.to_str() ?? ""
+}

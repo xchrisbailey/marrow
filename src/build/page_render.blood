@@ -1,0 +1,592 @@
+namespace marrow.builder
+
+pub const DEV_RELOAD_SCRIPT: str = "<script>(()=>{const es=new EventSource('/__marrow/events');let ov=null;const showErr=m=>{if(!ov){ov=document.createElement('div');ov.id='__marrow-err';ov.style.cssText='position:fixed;inset:0;z-index:999999;background:rgba(20,22,30,.94);color:#f7768e;font:14px/1.6 ui-monospace,monospace;padding:24px;overflow:auto;white-space:pre-wrap';document.body.appendChild(ov)}ov.textContent='Marrow build error:\\n\\n'+m};const stem=u=>{const p=u.split('?')[0];return p.replace(/\\.[0-9a-f]{8}\\.css$/i,'.css')};const swapCss=urls=>{const links=[...document.querySelectorAll('link[rel=\"stylesheet\"]')];let swapped=0;for(const u of urls){const s=stem(u);for(const old of links){const href=old.getAttribute('href')||'';if(stem(href)===s){const next=old.cloneNode(true);next.setAttribute('href',u+(u.includes('?')?'&':'?')+'t='+Date.now());next.onload=()=>old.remove();old.parentNode.insertBefore(next,old.nextSibling);swapped++;break}}}return swapped>0};es.addEventListener('reload',e=>{if(ov){ov.remove();ov=null}try{const d=JSON.parse(e.data||'{}');if(d.kind==='css'&&Array.isArray(d.urls)&&d.urls.length>0&&swapCss(d.urls))return}catch{}location.reload()});es.addEventListener('error',e=>{if(e.data){try{showErr(JSON.parse(e.data).message)}catch{showErr(e.data)}}});})();</script>"
+
+pub fn inject_dev_reload(html: str) -> str {
+    let idx_opt: Option<u64> = try {
+        .Some(html.find("</body>")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    match idx_opt {
+        .Some(at) => {
+            let head: view str = html[0..at]
+            let tail: view str = html[at..html.len()]
+            "$head$DEV_RELOAD_SCRIPT$tail"
+        }
+        .None => "$html$DEV_RELOAD_SCRIPT"
+    }
+}
+
+
+priv fn parse_formats_attr(raw: str) -> Vec<str> {
+    let out_f: Vec<str> = []
+    for part in raw.split(",") {
+        let pt = part.trim()
+        if !pt.is_empty() {
+            out_f.push(move pt)
+        }
+    }
+    out_f
+}
+
+struct PageRenderWork {
+    page_idx: u64
+    body_hash: str
+    cached_md: Option<marrow.markdown.MarkdownResult>
+}
+
+struct RenderedPageOut {
+    page_idx: u64
+    body_hash: str
+    html: str
+    md_to_cache: Option<marrow.markdown.MarkdownResult>
+    checked_layouts: Vec<str>
+    used_partials: Vec<str>
+    used_data_keys: Vec<str>
+    used_collections: bool
+    err: Option<BuildError>
+}
+
+const PAR_PAGE_THRESHOLD: u64 = 16u64
+
+priv fn normalize_bundle_rel(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || t.starts_with("/") || t.starts_with("#") || t.starts_with("http://") || t.starts_with("https://") || t.starts_with("//") || t.starts_with("data:") || t.starts_with("mailto:") {
+        return .None
+    }
+    let clean = if t.starts_with("./") {
+        let v: view str = t[2..t.len()]
+        v.to_owned()
+    } else {
+        t.clone()
+    }
+    if clean.is_empty() || clean.starts_with("..") {
+        return .None
+    }
+    .Some(move clean)
+}
+
+/// Rewrites relative `<img src="./diagram.png" ... />` and `href="./file.pdf"` / `src="./icon.svg"`
+/// inside a leaf page bundle into `<marrow:image>` / `<marrow:asset>` directives targeting `@content/<bundle_dir>/<rel>`.
+priv fn rewrite_bundle_html(html: str, page: marrow.router.PageEntry) -> str {
+    if page.bundle_assets.is_empty() || page.bundle_dir.is_empty() {
+        return html.clone()
+    }
+    let img_set: Set<str> = Set.new()
+    let other_set: Set<str> = Set.new()
+    for ba in page.bundle_assets {
+        if ba.is_image {
+            img_set.insert(ba.rel_name.clone())
+        } else {
+            other_set.insert(ba.rel_name.clone())
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(html.len() + 64u64)
+    let n = html.len()
+    let pos = 0u64
+
+    while pos < n {
+        let lt_opt: Option<u64> = try { .Some(html.find_from("<", pos)?) } catch { std.NotFound { .. } => .None }
+        let .Some(lt) = lt_opt else {
+            let tail: view str = html[pos..n]
+            out.push_str(tail)
+            break
+        }
+        if lt > pos {
+            let seg: view str = html[pos..lt]
+            out.push_str(seg)
+        }
+        let gt_opt: Option<u64> = try { .Some(html.find_from(">", lt + 1u64)?) } catch { std.NotFound { .. } => .None }
+        let .Some(gt) = gt_opt else {
+            let tail: view str = html[lt..n]
+            out.push_str(tail)
+            break
+        }
+        let tag_v: view str = html[lt..(gt + 1u64)]
+        let tag_s = tag_v.to_owned()
+
+        if tag_s.starts_with("<img ") {
+            let replaced = false
+            if marrow.util.extract_html_attr(tag_s, "src") is .Some(raw_src) {
+                if normalize_bundle_rel(raw_src) is .Some(rel) {
+                    if img_set.contains(rel) {
+                        let alt = marrow.util.extract_html_attr(tag_s, "alt") ?? ""
+                        let title = marrow.util.extract_html_attr(tag_s, "title") ?? ""
+                        let cls = marrow.util.extract_html_attr(tag_s, "class") ?? ""
+                        out.push_str("<marrow:image src=\"@content/")
+                        out.push_str(page.bundle_dir)
+                        out.push_byte('/')
+                        out.push_str(rel)
+                        out.push_str("\" alt=\"")
+                        out.push_str(alt)
+                        out.push_str("\"")
+                        if !title.is_empty() {
+                            out.push_str(" title=\"")
+                            out.push_str(title)
+                            out.push_str("\"")
+                        }
+                        if !cls.is_empty() {
+                            out.push_str(" class=\"")
+                            out.push_str(cls)
+                            out.push_str("\"")
+                        }
+                        out.push_str(" />")
+                        replaced = true
+                    } else if other_set.contains(rel) {
+                        let target_attr = "src=\"$raw_src\""
+                        let repl_attr = "src=\"<marrow:asset src=&quot;@content/${page.bundle_dir}/$rel&quot; />\""
+                        let _ = repl_attr
+                        let direct = tag_s.replace(target_attr, "src=\"<marrow:asset src=\"@content/${page.bundle_dir}/$rel\" />\"")
+                        out.push_str(direct)
+                        replaced = true
+                    }
+                }
+            }
+            if !replaced {
+                out.push_str(tag_s)
+            }
+        } else if tag_s.starts_with("<a ") {
+            let replaced = false
+            if marrow.util.extract_html_attr(tag_s, "href") is .Some(raw_href) {
+                if normalize_bundle_rel(raw_href) is .Some(rel) {
+                    if other_set.contains(rel) {
+                        let target_attr = "href=\"$raw_href\""
+                        let direct = tag_s.replace(target_attr, "href=\"<marrow:asset src=\"@content/${page.bundle_dir}/$rel\" />\"")
+                        out.push_str(direct)
+                        replaced = true
+                    }
+                }
+            }
+            if !replaced {
+                out.push_str(tag_s)
+            }
+        } else {
+            out.push_str(tag_s)
+        }
+        pos = gt + 1u64
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn render_page_pure(
+    page: marrow.router.PageEntry,
+    work: PageRenderWork,
+    shared_globals: marrow.value.Value,
+    tpl_store: marrow.layouts.TemplateStore,
+    md_opts: marrow.markdown.MarkdownOptions,
+) -> RenderedPageOut {
+    let used_partials: Vec<str> = []
+    let used_partials_seen: Set<str> = Set.new()
+    let used_data_keys: Vec<str> = []
+    let used_data_seen: Set<str> = Set.new()
+    for edk in page.extra_data_keys {
+        push_unique(mut used_data_keys, mut used_data_seen, edk)
+    }
+    let used_collections = page.source_path.starts_with("<taxonomy:") || page.extra_globals.get_view("$$paginator") is .Some(_)
+
+    let locals = marrow.template.PageLocals {
+        page: marrow.router.page_to_value(page, ""),
+        page_content: "",
+        has_page_content: false,
+        section: marrow.value.from_list([]),
+        section_name: page.section.clone(),
+        extra: page.extra_globals.clone(),
+    }
+
+    let md_to_cache: Option<marrow.markdown.MarkdownResult> = .None
+    let page_blocks: Vec<marrow.template.BlockEntry> = []
+
+    let body_res: Result<str, BuildError> = match page.kind {
+        .Markdown => match work.cached_md {
+            .Some(cached) => .Ok(cached.html.clone())
+            .None => {
+                if page.body.contains("{{<") {
+                    let sc_res: Result<marrow.markdown.ShortcodeExpansion, BuildError> = try {
+                        .Ok(marrow.markdown.expand_shortcodes(
+                            page.body,
+                            page.rel_path,
+                            shared_globals,
+                            locals,
+                            tpl_store.parsed_partials,
+                        )?)
+                    } catch {
+                        se => .Err(BuildError { stage: "shortcode", message: se.message })
+                    }
+                    match move sc_res {
+                        .Ok(exp) => {
+                            if exp.used_collections {
+                                used_collections = true
+                            }
+                            for pn in exp.used_partials {
+                                push_unique(mut used_partials, mut used_partials_seen, pn)
+                            }
+                            for dk in exp.used_data_keys {
+                                push_unique(mut used_data_keys, mut used_data_seen, dk)
+                            }
+                            let md_res = marrow.markdown.render_full(exp.markdown, md_opts)
+                            let final_md_html = if exp.slots.is_empty() {
+                                move md_res.html
+                            } else {
+                                marrow.markdown.restore_shortcode_slots(md_res.html, exp.slots.view_of())
+                            }
+                            locals.page.set("toc", marrow.markdown.toc_to_value(md_res.toc.view_of()))
+                            locals.page.set("word_count", marrow.value.from_int(md_res.word_count.to_i64()))
+                            locals.page.set("reading_time", marrow.value.from_int(md_res.reading_time.to_i64()))
+                            locals.page.set("excerpt", marrow.value.from_str(md_res.excerpt.clone()))
+                            if page.summary.is_empty() {
+                                locals.page.set("summary", marrow.value.from_str(md_res.excerpt.clone()))
+                                locals.page.set("description", marrow.value.from_str(md_res.excerpt.clone()))
+                            }
+                            .Ok(move final_md_html)
+                        }
+                        .Err(be) => .Err(move be)
+                    }
+                } else {
+                    let md_res = marrow.markdown.render_full(page.body, md_opts)
+                    let html_str = md_res.html.clone()
+                    md_to_cache = .Some(move md_res)
+                    .Ok(move html_str)
+                }
+            }
+        }
+        .Html => .Ok(page.body.clone())
+        .Template => try {
+            let nodes = try {
+                marrow.template.parse_template(page.body, page.rel_path)?
+            } catch {
+                te => fail BuildError { stage: "template", message: te.format() }
+            }
+            let res = try {
+                marrow.template.render_parsed(
+                    nodes.view_of(),
+                    page.rel_path,
+                    shared_globals,
+                    locals,
+                    tpl_store.parsed_partials,
+                    page.body.len() + 64u64,
+                )?
+            } catch {
+                te => fail BuildError { stage: "template", message: te.format() }
+            }
+            if res.stats.used_collections {
+                used_collections = true
+            }
+            for pn in res.stats.used_partials {
+                push_unique(mut used_partials, mut used_partials_seen, pn)
+            }
+            for dk in res.stats.used_data_keys {
+                push_unique(mut used_data_keys, mut used_data_seen, dk)
+            }
+            page_blocks = move res.blocks
+            .Ok(move res.html)
+        } catch {
+            be => .Err(be)
+        }
+    }
+
+    let rendered_body = match move body_res {
+        .Ok(h) => if page.bundle_assets.is_empty() { move h } else { rewrite_bundle_html(h, page) }
+        .Err(be) => return RenderedPageOut {
+            page_idx: work.page_idx,
+            body_hash: work.body_hash.clone(),
+            html: "",
+            md_to_cache: .None,
+            checked_layouts: [],
+            used_partials: [],
+            used_data_keys: [],
+            used_collections: false,
+            err: .Some(move be),
+        }
+    }
+
+    let layout_res = marrow.layouts.resolve_chain(page, tpl_store.layouts)
+    let current_html = move rendered_body
+    for lkey in layout_res.chain {
+        locals.page_content = move current_html
+        locals.has_page_content = true
+        let lres: Result<marrow.template.RenderOutput, BuildError> = match tpl_store.parsed_layouts.get_view(lkey) {
+            .Some(lnodes) => try {
+                .Ok(marrow.template.render_parsed_with_blocks(
+                    lnodes.view_of(),
+                    "layouts/$lkey.hbs",
+                    shared_globals,
+                    locals,
+                    tpl_store.parsed_partials,
+                    page_blocks.view_of(),
+                    locals.page_content.len() + 256u64,
+                )?)
+            } catch {
+                te => .Err(BuildError { stage: "layout", message: te.format() })
+            }
+            .None => .Ok(marrow.template.RenderOutput {
+                html: locals.page_content.clone(),
+                stats: marrow.template.RenderStats {
+                    used_partials: [],
+                    used_collections: false,
+                    used_data_keys: [],
+                },
+                blocks: page_blocks.clone(),
+            })
+        }
+        let lout = match move lres {
+            .Ok(o) => move o
+            .Err(be) => return RenderedPageOut {
+                page_idx: work.page_idx,
+                body_hash: work.body_hash.clone(),
+                html: "",
+                md_to_cache: .None,
+                checked_layouts: [],
+                used_partials: [],
+                used_data_keys: [],
+                used_collections: false,
+                err: .Some(move be),
+            }
+        }
+        if lout.stats.used_collections {
+            used_collections = true
+        }
+        for pn in lout.stats.used_partials {
+            push_unique(mut used_partials, mut used_partials_seen, pn)
+        }
+        for dk in lout.stats.used_data_keys {
+            push_unique(mut used_data_keys, mut used_data_seen, dk)
+        }
+        page_blocks = move lout.blocks
+        current_html = move lout.html
+    }
+
+    RenderedPageOut {
+        page_idx: work.page_idx,
+        body_hash: work.body_hash.clone(),
+        html: move current_html,
+        md_to_cache: move md_to_cache,
+        checked_layouts: move layout_res.checked,
+        used_partials: move used_partials,
+        used_data_keys: move used_data_keys,
+        used_collections: used_collections,
+        err: .None,
+    }
+}
+
+priv fn precollect_page_directives(
+    rendered_pages: [RenderedPageOut],
+    mut script_srcs: Vec<str>,
+    mut img_reqs: Vec<marrow.assets.ImageRequest>,
+) {
+    let seen_scripts: Set<str> = Set.new()
+    for rp in rendered_pages {
+        if !rp.html.contains("<marrow:") {
+            continue
+        }
+        let _ = marrow.directives.expand(rp.html) { d =>
+            if d.kind == "script" {
+                if d.get_attr("src") is .Some(src) {
+                    if !src.is_empty() && !seen_scripts.contains(src) {
+                        seen_scripts.insert(src.clone())
+                        script_srcs.push(move src)
+                    }
+                }
+            } else if d.kind == "image" {
+                if d.get_attr("src") is .Some(src) {
+                    if !src.is_empty() {
+                        let widths = match d.get_attr("widths") {
+                            .Some(w) => marrow.assets.parse_widths_attr(w)
+                            .None => []
+                        }
+                        let formats = match d.get_attr("formats") {
+                            .Some(fs) => parse_formats_attr(fs)
+                            .None => []
+                        }
+                        let needs_ph = match d.get_attr("placeholder") {
+                            .Some(ph) => !ph.trim().is_empty() && ph.trim() != "none"
+                            .None => false
+                        }
+                        img_reqs.push(marrow.assets.ImageRequest {
+                            src_rel: move src,
+                            widths_override: move widths,
+                            formats_override: move formats,
+                            needs_placeholder: needs_ph,
+                        })
+                    }
+                }
+            }
+            ""
+        }
+    }
+}
+
+priv fn resolve_page_directives(
+    html: str,
+    cfg: marrow.config.Config,
+    page: marrow.router.PageEntry,
+    shared_globals: marrow.value.Value,
+    parsed_partials: Map<str, Vec<marrow.template.Node>>,
+    mut reg: marrow.assets.AssetRegistry,
+    mut asset_deps: Vec<str>,
+    mut asset_deps_seen: Set<str>,
+) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { BuildError } {
+    try {
+        marrow.directives.expand(html) { d =>
+            if d.kind == "asset" {
+                let src = d.get_attr("src") ?? ""
+                if src.is_empty() {
+                    fail marrow.directives.DirectiveError { tag: "asset", message: "missing 'src' attribute" }
+                }
+                let emitted = try {
+                    marrow.assets.emit_static_asset(mut reg, src)?
+                } catch {
+                    ae => fail marrow.directives.DirectiveError { tag: "asset", message: ae.format() }
+                }
+                for dep in emitted.deps {
+                    push_unique(mut asset_deps, mut asset_deps_seen, dep.clone())
+                }
+                emitted.url
+            } else if d.kind == "inline" {
+                let src = d.get_attr("src") ?? ""
+                if src.is_empty() {
+                    fail marrow.directives.DirectiveError { tag: "inline", message: "missing 'src' attribute" }
+                }
+                let (content, abs_dep) = try {
+                    marrow.assets.read_inline_asset(reg, src)?
+                } catch {
+                    ae => fail marrow.directives.DirectiveError { tag: "inline", message: ae.format() }
+                }
+                push_unique(mut asset_deps, mut asset_deps_seen, abs_dep)
+                move content
+            } else if d.kind == "style" {
+                let src = d.get_attr("src") ?? ""
+                if src.is_empty() {
+                    fail marrow.directives.DirectiveError { tag: "style", message: "missing 'src' attribute" }
+                }
+                let is_inline = (d.get_attr("inline") ?? "") == "true"
+                if is_inline {
+                    let (css_text, deps) = try {
+                        marrow.assets.bundle_css_inline(mut reg, src)?
+                    } catch {
+                        ae => fail marrow.directives.DirectiveError { tag: "style", message: ae.format() }
+                    }
+                    for dep in deps {
+                        push_unique(mut asset_deps, mut asset_deps_seen, dep.clone())
+                    }
+                    "<style>$css_text</style>"
+                } else {
+                    let emitted = try {
+                        marrow.assets.bundle_css(mut reg, src)?
+                    } catch {
+                        ae => fail marrow.directives.DirectiveError { tag: "style", message: ae.format() }
+                    }
+                    for dep in emitted.deps {
+                        push_unique(mut asset_deps, mut asset_deps_seen, dep.clone())
+                    }
+                    "<link rel=\"stylesheet\" href=\"${emitted.url}\" />"
+                }
+            } else if d.kind == "script" {
+                let src = d.get_attr("src") ?? ""
+                if src.is_empty() {
+                    fail marrow.directives.DirectiveError { tag: "script", message: "missing 'src' attribute" }
+                }
+                let emitted = try {
+                    marrow.assets.bundle_js(mut reg, src)?
+                } catch {
+                    ae => fail marrow.directives.DirectiveError { tag: "script", message: ae.format() }
+                }
+                for dep in emitted.deps {
+                    push_unique(mut asset_deps, mut asset_deps_seen, dep.clone())
+                }
+                let is_classic = (d.get_attr("type") ?? "") == "classic"
+                if is_classic {
+                    "<script src=\"${emitted.url}\"></script>"
+                } else {
+                    "<script type=\"module\" src=\"${emitted.url}\"></script>"
+                }
+            } else if d.kind == "image" {
+                let src = d.get_attr("src") ?? ""
+                if src.is_empty() {
+                    fail marrow.directives.DirectiveError { tag: "image", message: "missing 'src' attribute" }
+                }
+                let widths = match d.get_attr("widths") {
+                    .Some(w) => marrow.assets.parse_widths_attr(w)
+                    .None => []
+                }
+                let formats = match d.get_attr("formats") {
+                    .Some(fs) => parse_formats_attr(fs)
+                    .None => []
+                }
+                let needs_ph = match d.get_attr("placeholder") {
+                    .Some(ph) => !ph.trim().is_empty() && ph.trim() != "none"
+                    .None => false
+                }
+                let proc = try {
+                    marrow.assets.process_image_with_opts(mut reg, src, widths, formats, needs_ph)?
+                } catch {
+                    ae => fail marrow.directives.DirectiveError { tag: "image", message: ae.format() }
+                }
+                for dep in proc.deps {
+                    push_unique(mut asset_deps, mut asset_deps_seen, dep.clone())
+                }
+                marrow.assets.render_picture_html(proc, d.attrs.view_of())
+            } else if d.kind == "feed-link" {
+                let path = d.get_attr("path") ?? ""
+                if path.is_empty() {
+                    fail marrow.directives.DirectiveError { tag: "feed-link", message: "missing 'path' attribute" }
+                }
+                marrow.emit.feed_link_html(cfg, path)
+            } else if d.kind == "search" {
+                marrow.emit.render_search_widget_html(cfg, d.attrs.view_of())
+            } else if d.kind == "seo" {
+                marrow.emit.render_seo_html(cfg, page, d.attrs.view_of())
+            } else if d.kind == "og-image" {
+                let tpl = match d.get_attr("template") {
+                    .Some(t) => move t
+                    .None => d.get_attr("src") ?? ""
+                }
+                if tpl.is_empty() {
+                    fail marrow.directives.DirectiveError { tag: "og-image", message: "missing 'template' attribute" }
+                }
+                let locals = marrow.template.PageLocals {
+                    page: marrow.router.page_to_value(page, ""),
+                    page_content: "",
+                    has_page_content: false,
+                    section: marrow.value.from_list([]),
+                    extra: page.extra_globals.clone(),
+                }
+                let og = try {
+                    marrow.assets.generate_og_image(
+                        mut reg,
+                        cfg.site.url,
+                        tpl,
+                        d.attrs.view_of(),
+                        shared_globals,
+                        locals,
+                        parsed_partials,
+                    )?
+                } catch {
+                    ae => fail marrow.directives.DirectiveError { tag: "og-image", message: ae.format() }
+                }
+                for dep in og.deps {
+                    push_unique(mut asset_deps, mut asset_deps_seen, dep.clone())
+                }
+                let mode = d.get_attr("as") ?? "meta"
+                if mode == "url" {
+                    og.abs_url
+                } else if mode == "rel" {
+                    og.url
+                } else if mode == "img" {
+                    let alt_esc = marrow.util.html_escape(d.get_attr("alt") ?? page.title)
+                    let u_esc = marrow.util.html_escape(og.url)
+                    "<img src=\"$u_esc\" width=\"${og.width}\" height=\"${og.height}\" alt=\"$alt_esc\" />"
+                } else {
+                    let u_esc = marrow.util.html_escape(og.abs_url)
+                    "<meta property=\"og:image\" content=\"$u_esc\" />"
+                }
+            } else {
+                fail marrow.directives.DirectiveError { tag: d.kind.clone(), message: "unknown directive '<marrow:${d.kind}>'" }
+            }
+        }?
+    } catch {
+        de => fail BuildError { stage: "directives", message: de.format() }
+    }
+}

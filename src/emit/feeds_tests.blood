@@ -1,4 +1,4 @@
-namespace marrow.feeds
+namespace marrow.emit
 
 priv fn sample_page(slug: str, title: str, date: str, draft: bool, summary: str) -> marrow.router.PageEntry {
     marrow.router.PageEntry {

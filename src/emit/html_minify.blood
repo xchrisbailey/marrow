@@ -1,4 +1,4 @@
-namespace marrow.builder
+namespace marrow.emit
 
 priv fn is_html_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'

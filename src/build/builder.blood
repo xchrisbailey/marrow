@@ -1,0 +1,684 @@
+namespace marrow.builder
+
+pub struct BuildOptions {
+    pub root: str
+    pub out_dir_override: str = ""
+    pub minify_override: Option<bool> = .None
+    pub drafts_override: Option<bool> = .None
+    pub compress_override: Option<bool> = .None
+    pub clean: bool = false
+    pub dev_mode: bool = false
+    pub strict: bool = false
+    pub today_override: str = ""
+}
+
+pub struct BuildReport {
+    pub pages_rendered: u64
+    pub pages_skipped: u64
+    pub feeds_written: u64
+    pub assets_emitted: u64
+    pub static_copied: u64
+    pub stale_removed: u64
+    pub image_cache_hits: u64
+    pub image_cache_misses: u64
+    pub elapsed_ms: u64
+    pub css_only: bool
+    pub css_urls: Vec<str> = []
+    pub manifest: marrow.graph.BuildManifest
+}
+
+pub struct BuildError {
+    pub stage: str
+    pub message: str
+}
+
+pub fn BuildError.format(e: BuildError) -> str {
+    "[${e.stage}] ${e.message}"
+}
+
+
+priv fn compute_config_hash(root: str, opts: BuildOptions) -> str needs { std.sys.Fs } {
+    let cfg_path = std.path.join(root, "marrow.toml")
+    let raw_opt: Option<str> = try {
+        if std.sys.Fs.exists(cfg_path)? {
+            .Some(std.sys.Fs.read_text(cfg_path)?)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let raw = raw_opt ?? ""
+    let min_s = match opts.minify_override {
+        .Some(b) => if b { "1" } else { "0" }
+        .None => "-"
+    }
+    let dr_s = match opts.drafts_override {
+        .Some(b) => if b { "1" } else { "0" }
+        .None => "-"
+    }
+    let cp_s = match opts.compress_override {
+        .Some(b) => if b { "1" } else { "0" }
+        .None => "-"
+    }
+    let dev_s = if opts.dev_mode { "dev" } else { "prod" }
+    marrow.util.hash_str_hex8("$raw|$min_s|$dr_s|$cp_s|$dev_s|${opts.out_dir_override}")
+}
+
+priv fn push_unique(mut list: Vec<str>, mut seen: Set<str>, item: str) {
+    if !seen.contains(item) {
+        seen.insert(item.clone())
+        list.push(item.clone())
+    }
+}
+
+
+priv fn copy_static_rec(src_dir: str, out_dir: str, rel_prefix: str, mut outputs: Set<str>, mut count: u64) needs { std.sys.Fs } fails { BuildError } {
+    let entries = try {
+        std.sys.Fs.list(src_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail BuildError { stage: "static", message: "failed to list $src_dir" }
+    }
+    for ent in entries {
+        if ent.name.is_empty() || ent.name.starts_with(".") {
+            continue
+        }
+        let src_full = std.path.join(src_dir, ent.name)
+        let rel = if rel_prefix.is_empty() { ent.name.clone() } else { "$rel_prefix/${ent.name}" }
+        if ent.kind == .Dir {
+            copy_static_rec(src_full, out_dir, rel, mut outputs, mut count)?
+        } else {
+            let bytes = try {
+                std.sys.Fs.read(src_full)?
+            } catch {
+                std.sys.IoError { .. } => fail BuildError { stage: "static", message: "failed to read $src_full" }
+            }
+            try {
+                marrow.assets.write_output_bytes(out_dir, rel, bytes.view_of())?
+            } catch {
+                e => fail BuildError { stage: "static", message: e.format() }
+            }
+            outputs.insert(move rel)
+            count += 1u64
+        }
+    }
+}
+
+
+priv fn run_build_core(
+    opts: BuildOptions,
+    prev_manifest: Option<marrow.graph.BuildManifest>,
+    changed_paths: [str],
+) -> BuildReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BuildError } {
+    let timer = std.time.Timer.start()
+
+    // 1. Load and apply CLI overrides to config
+    let cfg = try {
+        marrow.config.load(opts.root)?
+    } catch {
+        e => fail BuildError { stage: "config", message: e.format() }
+    }
+    if !opts.out_dir_override.is_empty() {
+        cfg.out_dir = opts.out_dir_override.clone()
+    }
+    if opts.minify_override is .Some(m) {
+        cfg.minify = m
+    }
+    if opts.drafts_override is .Some(d) {
+        cfg.drafts = d
+    }
+    if opts.compress_override is .Some(c) {
+        cfg.compress = c
+    }
+    let include_drafts = cfg.drafts || opts.dev_mode
+
+    let out_dir = std.path.join(opts.root, cfg.out_dir)
+    if opts.clean {
+        let has_out = try { std.sys.Fs.exists(out_dir)? } catch { std.sys.IoError { .. } => false }
+        if has_out {
+            let _ = try {
+                std.sys.Fs.remove_tree(out_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail BuildError { stage: "build", message: "failed to create output directory '$out_dir'" }
+    }
+
+    let cfg_hash = compute_config_hash(opts.root, opts)
+    let today = marrow.util.today_utc_iso(opts.today_override)
+
+    // 2. Load data, routes, layouts & partials
+    let data_res = try {
+        marrow.data.load_dir(opts.root)?
+    } catch {
+        e => fail BuildError { stage: "data", message: e.format() }
+    }
+    let routes = try {
+        marrow.router.discover_with_i18n(opts.root, cfg.site.url, include_drafts, cfg.i18n)?
+    } catch {
+        e => fail BuildError { stage: "router", message: e.format() }
+    }
+    let tpl_store = try {
+        marrow.layouts.load_store(opts.root)?
+    } catch {
+        e => fail BuildError { stage: "layouts", message: e.format() }
+    }
+
+    // 2b. Expand data-driven routes (`from_data` / `paginate_data`) before validation, neighbors & collections
+    routes.pages = expand_data_routes(routes.pages, data_res.root, cfg.site.url, tpl_store.parsed_partials)?
+    try {
+        marrow.router.validate_frontmatter_schemas(routes.pages.view_of(), cfg)?
+    } catch {
+        e => fail BuildError { stage: "schema", message: e.format() }
+    }
+    marrow.router.compute_section_neighbors(mut routes.pages)
+
+    // 3. Pre-render non-shortcode Markdown pages (with disk cache + parallel misses)
+    // so TOC, word_count, reading_time, and auto-excerpt/summary populate $page, taxonomies, and pagination!
+    let md_opts = marrow.markdown.MarkdownOptions {
+        heading_ids: cfg.heading_ids,
+        unsafe_html: cfg.unsafe_html,
+        highlight: cfg.highlight,
+        mermaid: cfg.mermaid,
+        math: cfg.math,
+        anchor_links: cfg.anchor_links,
+    }
+    let reg = marrow.assets.new_registry(opts.root, cfg)
+
+    let pre_md_by_url: Map<str, marrow.markdown.MarkdownResult> = Map.new()
+    let md_miss_indices: Vec<u64> = []
+    let md_miss_hashes: Vec<str> = []
+
+    for i in 0u64..routes.pages.len() {
+        if routes.pages[i].kind != .Markdown {
+            continue
+        }
+        if routes.pages[i].body.contains("{{<") {
+            let wc = marrow.markdown.count_words_plain(routes.pages[i].body)
+            routes.pages[i].word_count = wc
+            routes.pages[i].reading_time = marrow.markdown.reading_time_minutes(wc)
+            continue
+        }
+        let bhash = marrow.util.hash_str_hex8(routes.pages[i].body)
+        match marrow.markdown.load_md_cache(reg.cache_dir, bhash, md_opts) {
+            .Some(cached) => {
+                routes.pages[i].toc = cached.toc.clone()
+                routes.pages[i].word_count = cached.word_count
+                routes.pages[i].reading_time = cached.reading_time
+                routes.pages[i].excerpt = cached.excerpt.clone()
+                if routes.pages[i].summary.is_empty() {
+                    routes.pages[i].summary = cached.excerpt.clone()
+                }
+                pre_md_by_url.insert(routes.pages[i].url_path.clone(), move cached)
+            }
+            .None => {
+                md_miss_indices.push(i)
+                md_miss_hashes.push(move bhash)
+            }
+        }
+    }
+
+    if !md_miss_indices.is_empty() {
+        let md_outs: Vec<marrow.markdown.MarkdownResult> = if md_miss_indices.len() >= 4u64 {
+            std.tasks.par_map(md_miss_indices.view_of()) { p_idx =>
+                marrow.markdown.render_full(routes.pages[p_idx].body, md_opts)
+            }
+        } else {
+            let seq: Vec<marrow.markdown.MarkdownResult> = Vec.with_capacity(md_miss_indices.len())
+            for p_idx in md_miss_indices {
+                seq.push(marrow.markdown.render_full(routes.pages[p_idx].body, md_opts))
+            }
+            move seq
+        }
+        for mi in 0u64..md_miss_indices.len() {
+            let p_idx = md_miss_indices[mi]
+            let res = md_outs[mi].clone()
+            marrow.markdown.save_md_cache(reg.cache_dir, md_miss_hashes[mi], md_opts, res)
+            routes.pages[p_idx].toc = res.toc.clone()
+            routes.pages[p_idx].word_count = res.word_count
+            routes.pages[p_idx].reading_time = res.reading_time
+            routes.pages[p_idx].excerpt = res.excerpt.clone()
+            if routes.pages[p_idx].summary.is_empty() {
+                routes.pages[p_idx].summary = res.excerpt.clone()
+            }
+            pre_md_by_url.insert(routes.pages[p_idx].url_path.clone(), move res)
+        }
+    }
+
+    // 3b. Compute ordered series & related content, auto-generate taxonomy pages, and pagination
+    marrow.router.compute_series_and_related(mut routes.pages, cfg)
+    append_taxonomy_pages(mut routes.pages, cfg, tpl_store)
+    routes.pages = expand_paginated_pages(routes.pages, cfg)
+
+    // 3c. Determine incremental plan
+    let use_incremental = false
+    let dirty_urls: Set<str> = Set.new()
+    let rebuild_feeds = true
+    let css_only = false
+    let prev_records_by_url: Map<str, marrow.graph.PageRecord> = Map.new()
+    let prev_outputs: Vec<str> = []
+
+    if !opts.clean {
+        if prev_manifest is .Some(pm) {
+            prev_outputs = pm.outputs.clone()
+            for r in pm.pages {
+                prev_records_by_url.insert(r.url_path.clone(), r.clone())
+            }
+            if !changed_paths.is_empty() {
+                let plan = marrow.graph.plan_incremental(pm, changed_paths, routes.pages.view_of(), opts.root, cfg_hash)
+                if !plan.full_rebuild {
+                    use_incremental = true
+                    dirty_urls = move plan.dirty_urls
+                    rebuild_feeds = plan.rebuild_feeds
+                    css_only = plan.css_only
+                }
+            }
+        }
+    }
+
+    // 4. Build shared template globals ONCE (borrowed across every page and layout)
+    let active_tax_cfgs = effective_taxonomies(cfg, tpl_store)
+    let collections = marrow.router.build_collection_values_with_taxonomies(routes.pages.view_of(), active_tax_cfgs.view_of())
+    let site_val = cfg.site_value()
+    let build_val = marrow.value.empty_obj()
+    build_val.set("date", marrow.value.from_str(today.clone()))
+    build_val.set("dev", marrow.value.from_bool(opts.dev_mode))
+    build_val.set("minify", marrow.value.from_bool(cfg.minify))
+
+    let shared_globals = marrow.value.empty_obj()
+    shared_globals.set("$$site", move site_val)
+    shared_globals.set("$$pages", move collections.pages)
+    shared_globals.set("$$sections", move collections.sections)
+    shared_globals.set("$$tags", move collections.tags)
+    shared_globals.set("$$taxonomies", move collections.taxonomies)
+    shared_globals.set("$$data", move data_res.root)
+    shared_globals.set("$$build", move build_val)
+    if cfg.i18n.enabled {
+        shared_globals.set("$$i18n_default_lang", marrow.value.from_str(cfg.i18n.default_lang.clone()))
+    }
+
+    let new_records: Vec<marrow.graph.PageRecord> = []
+    let pages_rendered = 0u64
+    let pages_skipped = 0u64
+
+    // 5. Prepare page render work (skipping unchanged incremental pages)
+    let work_items: Vec<PageRenderWork> = []
+    for p_idx in 0u64..routes.pages.len() {
+        let page = routes.pages[p_idx]
+        if use_incremental && !dirty_urls.contains(page.url_path) {
+            if prev_records_by_url.lookup(page.url_path) is .Some(prev_rec) {
+                let out_exists = try {
+                    std.sys.Fs.exists(std.path.join(out_dir, page.out_rel))?
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if out_exists {
+                    reg.outputs.insert(page.out_rel.clone())
+                    new_records.push(move prev_rec)
+                    pages_skipped += 1u64
+                    continue
+                }
+            }
+        }
+        let body_hash = marrow.util.hash_str_hex8(page.body)
+        let cached_md: Option<marrow.markdown.MarkdownResult> = pre_md_by_url.remove(page.url_path)
+        work_items.push(PageRenderWork {
+            page_idx: p_idx,
+            body_hash: move body_hash,
+            cached_md: move cached_md,
+        })
+    }
+
+    // Render pages: parallelize across CPU cores when >= PAR_PAGE_THRESHOLD pages
+    let rendered_outs: Vec<RenderedPageOut> = if work_items.len() >= PAR_PAGE_THRESHOLD {
+        std.tasks.par_map(work_items.view_of()) { work =>
+            render_page_pure(routes.pages[work.page_idx], work, shared_globals, tpl_store, md_opts)
+        }
+    } else {
+        let seq: Vec<RenderedPageOut> = Vec.with_capacity(work_items.len())
+        for work in work_items {
+            seq.push(render_page_pure(routes.pages[work.page_idx], work, shared_globals, tpl_store, md_opts))
+        }
+        move seq
+    }
+
+    // Check errors & persist any newly rendered Markdown cache entries in deterministic order
+    for ro in rendered_outs {
+        if ro.err is .Some(be) {
+            fail be.clone()
+        }
+        if ro.md_to_cache is .Some(md_res) {
+            marrow.markdown.save_md_cache(reg.cache_dir, ro.body_hash, md_opts, md_res)
+        }
+    }
+
+    // Batch external TS/JS bundling and parallelize all image variants across pages
+    let batch_scripts: Vec<str> = []
+    let batch_images: Vec<marrow.assets.ImageRequest> = []
+    precollect_page_directives(rendered_outs.view_of(), mut batch_scripts, mut batch_images)
+    if batch_scripts.len() >= 2u64 {
+        try {
+            marrow.assets.bundle_js_batch(mut reg, batch_scripts.view_of())?
+        } catch {
+            ae => fail BuildError { stage: "script", message: ae.format() }
+        }
+    }
+    if !batch_images.is_empty() {
+        try {
+            marrow.assets.process_images_batch(mut reg, batch_images.view_of())?
+        } catch {
+            ae => fail BuildError { stage: "image", message: ae.format() }
+        }
+    }
+
+    // Expand directives and write changed HTML files in deterministic order
+    let search_html_by_url: Map<str, str> = Map.new()
+    for ro in move rendered_outs {
+        let page = routes.pages[ro.page_idx]
+        let asset_deps: Vec<str> = []
+        let asset_deps_seen: Set<str> = Set.new()
+
+        // Emit co-located non-image bundle assets alongside the page and track bundle deps
+        if !page.bundle_assets.is_empty() {
+            let page_out_dir = marrow.util.dirname_of(page.out_rel)
+            for ba in page.bundle_assets {
+                push_unique(mut asset_deps, mut asset_deps_seen, ba.abs_path.clone())
+                if !ba.is_image {
+                    let bytes = try {
+                        std.sys.Fs.read(ba.abs_path)?
+                    } catch {
+                        std.sys.IoError { .. } => fail BuildError { stage: "bundle", message: "failed to read bundle asset '${ba.abs_path}'" }
+                    }
+                    let copy_rel = if page_out_dir.is_empty() {
+                        ba.rel_name.clone()
+                    } else {
+                        "$page_out_dir/${ba.rel_name}"
+                    }
+                    try {
+                        marrow.assets.write_output_bytes(out_dir, copy_rel, bytes.view_of())?
+                    } catch {
+                        ae => fail BuildError { stage: "bundle", message: ae.format() }
+                    }
+                    reg.outputs.insert(move copy_rel)
+                }
+            }
+        }
+
+        let final_html = resolve_page_directives(
+            ro.html,
+            cfg,
+            page,
+            shared_globals,
+            tpl_store.parsed_partials,
+            mut reg,
+            mut asset_deps,
+            mut asset_deps_seen,
+        )?
+        if cfg.minify && page.is_html {
+            final_html = marrow.emit.minify_html(final_html)
+        }
+        if opts.dev_mode && page.is_html {
+            final_html = inject_dev_reload(final_html)
+        }
+        if cfg.search_enabled && page.is_html {
+            search_html_by_url.insert(page.url_path.clone(), final_html.clone())
+        }
+
+        let html_bytes = std.bytes.of_str(final_html)
+        let out_hash = marrow.util.hash_bytes_hex8(html_bytes.view_of())
+
+        // Skip rewriting unchanged output file when content hash matches previous manifest & file exists
+        let skip_write = match prev_records_by_url.get_view(page.url_path) {
+            .Some(prev_rec) => {
+                if prev_rec.output_hash == out_hash && !out_hash.is_empty() && prev_rec.out_rel == page.out_rel {
+                    try {
+                        std.sys.Fs.exists(std.path.join(out_dir, page.out_rel))?
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                } else {
+                    false
+                }
+            }
+            .None => false
+        }
+        if !skip_write {
+            try {
+                marrow.assets.write_output_bytes(out_dir, page.out_rel, html_bytes.view_of())?
+            } catch {
+                ae => fail BuildError { stage: "write", message: ae.format() }
+            }
+        }
+        reg.outputs.insert(page.out_rel.clone())
+        pages_rendered += 1u64
+
+        new_records.push(marrow.graph.PageRecord {
+            source_path: page.source_path.clone(),
+            out_rel: page.out_rel.clone(),
+            url_path: page.url_path.clone(),
+            frontmatter_hash: marrow.util.hash_str_hex8(page.raw_frontmatter),
+            body_hash: move ro.body_hash,
+            output_hash: move out_hash,
+            checked_layouts: move ro.checked_layouts,
+            used_partials: move ro.used_partials,
+            used_data_keys: move ro.used_data_keys,
+            used_collections: ro.used_collections,
+            asset_deps: move asset_deps,
+        })
+    }
+
+    // 5b. Emit HTML redirect stubs (and optional _redirects) for frontmatter `aliases`
+    try {
+        marrow.emit.emit_alias_redirects(routes.pages.view_of(), cfg, out_dir, mut reg)?
+    } catch {
+        ee => fail BuildError { stage: ee.stage, message: ee.message }
+    }
+
+    // 5c. Optional config-driven [sitemap], [robots], and [search] index
+    try {
+        marrow.emit.emit_config_sitemap(routes.pages.view_of(), cfg, out_dir, mut reg)?
+    } catch {
+        ee => fail BuildError { stage: ee.stage, message: ee.message }
+    }
+    try {
+        marrow.emit.emit_config_robots(cfg, out_dir, mut reg)?
+    } catch {
+        ee => fail BuildError { stage: ee.stage, message: ee.message }
+    }
+    try {
+        marrow.emit.emit_search_index(routes.pages.view_of(), search_html_by_url, cfg, out_dir, mut reg)?
+    } catch {
+        ee => fail BuildError { stage: ee.stage, message: ee.message }
+    }
+
+    // 6. Generate RSS / Atom feeds
+    let feeds_written = 0u64
+    for feed in cfg.feeds {
+        let rel = if feed.path.starts_with("/") {
+            let v: view str = feed.path[1..feed.path.len()]
+            v.to_owned()
+        } else {
+            feed.path.clone()
+        }
+        if !use_incremental || rebuild_feeds {
+            let xml = marrow.emit.generate_feed(cfg, feed, routes.pages.view_of(), today)
+            let xml_bytes = std.bytes.of_str(xml)
+            try {
+                marrow.assets.write_output_bytes(out_dir, rel, xml_bytes.view_of())?
+            } catch {
+                ae => fail BuildError { stage: "feeds", message: ae.format() }
+            }
+            feeds_written += 1u64
+        }
+        reg.outputs.insert(move rel)
+    }
+
+    // 7. Copy static/ passthrough directory if present
+    let static_copied = 0u64
+    let static_dir = std.path.join(opts.root, "static")
+    let has_static = try { std.sys.Fs.exists(static_dir)? } catch { std.sys.IoError { .. } => false }
+    if has_static && !use_incremental {
+        copy_static_rec(static_dir, out_dir, "", mut reg.outputs, mut static_copied)?
+    }
+
+    // 7b. Optional pre-compression (.gz and .zst siblings for compressible outputs >= 256 bytes)
+    if cfg.compress {
+        try {
+        marrow.emit.emit_precompressed_outputs(out_dir, mut reg)?
+    } catch {
+        ee => fail BuildError { stage: ee.stage, message: ee.message }
+    }
+    }
+
+    // 8. Prune stale outputs on full rebuilds
+    let stale_removed = 0u64
+    if !use_incremental {
+        for old_rel in prev_outputs {
+            if !reg.outputs.contains(old_rel) {
+                let old_full = std.path.join(out_dir, old_rel)
+                let ok = try {
+                    if std.sys.Fs.exists(old_full)? {
+                        std.sys.Fs.remove(old_full)?
+                        true
+                    } else {
+                        false
+                    }
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if ok {
+                    stale_removed += 1u64
+                }
+            }
+        }
+    }
+
+    // 9. Persist manifest
+    let out_list: Vec<str> = []
+    // Preserve previous outputs during incremental builds so untouched assets stay tracked
+    if use_incremental {
+        for old_rel in prev_outputs {
+            reg.outputs.insert(old_rel.clone())
+        }
+    }
+    for o in reg.outputs.items_view() {
+        out_list.push(o.clone())
+    }
+    out_list.sort_by { a, b => marrow.util.cmp_str(a, b) }
+
+    // Optional strict link & fragment validation
+    if opts.strict {
+        let check_rep = marrow.checker.check_built_site(out_dir, out_list.view_of(), cfg.base_path)
+        if !check_rep.broken.is_empty() {
+            let mb = std.bytes.Bytes.new()
+            mb.push_str("strict check failed with ")
+            mb.push_u64(check_rep.broken.len())
+            mb.push_str(" broken internal link(s):\n")
+            for b in check_rep.broken {
+                mb.push_str("  - ")
+                mb.push_str(b.format())
+                mb.push_byte('\n')
+            }
+            fail BuildError { stage: "strict", message: mb.to_str() ?? "broken internal links detected" }
+        }
+    }
+
+    // Collect emitted CSS URLs for true CSS hot-swap SSE events
+    let css_urls: Vec<str> = []
+    for k in reg.emitted.keys_view() {
+        if k.starts_with("css:") {
+            if reg.emitted.get_view(k) is .Some(em) {
+                css_urls.push(em.url.clone())
+            }
+        }
+    }
+    css_urls.sort_by { a, b => marrow.util.cmp_str(a, b) }
+
+    let manifest = marrow.graph.BuildManifest {
+        version: 1u64,
+        config_hash: move cfg_hash,
+        pages: move new_records,
+        outputs: move out_list,
+    }
+    marrow.graph.save_manifest(opts.root, manifest)
+
+    let elapsed_ms = timer.elapsed_ms()
+    BuildReport {
+        pages_rendered: pages_rendered,
+        pages_skipped: pages_skipped,
+        feeds_written: feeds_written,
+        assets_emitted: reg.emitted.len(),
+        static_copied: static_copied,
+        stale_removed: stale_removed,
+        image_cache_hits: reg.cache_hits,
+        image_cache_misses: reg.cache_misses,
+        elapsed_ms: elapsed_ms,
+        css_only: css_only,
+        css_urls: move css_urls,
+        manifest: move manifest,
+    }
+}
+
+pub fn build_site(opts: BuildOptions) -> BuildReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BuildError } {
+    let prev: Option<marrow.graph.BuildManifest> = if opts.clean { .None } else { marrow.graph.load_manifest(opts.root) }
+    let empty: Vec<str> = []
+    run_build_core(opts, prev, empty.view_of())?
+}
+
+pub fn build_incremental(opts: BuildOptions, prev: marrow.graph.BuildManifest, changed_paths: [str]) -> BuildReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BuildError } {
+    run_build_core(opts, .Some(prev.clone()), changed_paths)?
+}
+
+priv fn check_site(opts: BuildOptions) -> marrow.checker.CheckReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BuildError } {
+    let cfg = try {
+        marrow.config.load(opts.root)?
+    } catch {
+        e => fail BuildError { stage: "config", message: e.format() }
+    }
+    let out_dir_name = if !opts.out_dir_override.is_empty() { opts.out_dir_override.clone() } else { cfg.out_dir.clone() }
+    let out_dir = std.path.join(opts.root, out_dir_name)
+    let build_opts = opts.clone()
+    build_opts.strict = false
+    let rep = build_site(build_opts)?
+    marrow.checker.check_built_site(out_dir, rep.manifest.outputs.view_of(), cfg.base_path)
+}
+
+
+pub fn check_site_with_external(opts: BuildOptions, check_external: bool) -> marrow.checker.CheckReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client } fails { BuildError } {
+    let cfg = try {
+        marrow.config.load(opts.root)?
+    } catch {
+        e => fail BuildError { stage: "config", message: e.format() }
+    }
+    let out_dir_name = if !opts.out_dir_override.is_empty() { opts.out_dir_override.clone() } else { cfg.out_dir.clone() }
+    let out_dir = std.path.join(opts.root, out_dir_name)
+    let build_opts = opts.clone()
+    build_opts.strict = false
+    let rep = build_site(build_opts)?
+    let report = marrow.checker.check_built_site(out_dir, rep.manifest.outputs.view_of(), cfg.base_path)
+    if check_external {
+        let cache_dir = std.path.join(opts.root, ".marrow/cache")
+        let wall = std.sys.Clock.wall()
+        let now_secs = if wall.ns > 0 { (wall.ns / 1_000_000_000).to_u64() } else { 0u64 }
+        let (ext_checked, ext_hits, ext_broken) = marrow.checker.check_external_links(
+            out_dir,
+            cache_dir,
+            rep.manifest.outputs.view_of(),
+            now_secs,
+            marrow.checker.EXTERNAL_CACHE_TTL_SECS,
+        )
+        report.external_links_checked = ext_checked
+        report.external_cache_hits = ext_hits
+        for eb in ext_broken {
+            report.broken.push(eb.clone())
+        }
+    }
+    report
+}

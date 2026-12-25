@@ -151,14 +151,14 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
             }
         }
         .New { target, root, title, force } => {
-            let nopts = marrow.builder.NewOptions {
+            let nopts = marrow.scaffold.NewOptions {
                 root: root.clone(),
                 target: target.clone(),
                 title: title.clone(),
                 force: force,
             }
             let created = try {
-                marrow.builder.new_content(nopts)?
+                marrow.scaffold.new_content(nopts)?
             } catch {
                 e => {
                     std.sys.Stdio.eprintln("error: ${e.format()}")
@@ -170,7 +170,7 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
         }
         .Clean { root } => {
             let ok = try {
-                marrow.builder.clean_site(root)?
+                marrow.scaffold.clean_site(root)?
                 true
             } catch {
                 e => {
@@ -186,7 +186,7 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
         }
         .Init { dir } => {
             let ok = try {
-                marrow.builder.init_site(dir)?
+                marrow.scaffold.init_site(dir)?
                 true
             } catch {
                 e => {

@@ -1,0 +1,93 @@
+namespace marrow.emit
+
+/// Emits `search-index.json` when `[search] enabled = true`.
+pub fn emit_search_index(
+    pages: [marrow.router.PageEntry],
+    html_by_url: Map<str, str>,
+    cfg: marrow.config.Config,
+    out_dir: str,
+    mut reg: marrow.assets.AssetRegistry,
+) needs { std.sys.Fs } fails { EmitError } {
+    if !cfg.search_enabled {
+        return
+    }
+    let rel = if cfg.search_path.starts_with("/") {
+        let v: view str = cfg.search_path[1..cfg.search_path.len()]
+        v.to_owned()
+    } else {
+        cfg.search_path.clone()
+    }
+
+    let items: Vec<marrow.value.Value> = []
+    for p in pages {
+        if !p.is_html || p.draft || p.source_path.starts_with("<taxonomy:") {
+            continue
+        }
+        let is_noindex = match p.params.get_view("noindex") {
+            .Some(v) => v.as_bool() ?? false
+            .None => false
+        }
+        let search_off = match p.params.get_view("search") {
+            .Some(v) => !(v.as_bool() ?? true)
+            .None => false
+        }
+        if is_noindex || search_off {
+            continue
+        }
+
+        let eff_summary = if !p.summary.is_empty() { p.summary.clone() } else { p.excerpt.clone() }
+        let tag_vals: Vec<marrow.value.Value> = Vec.with_capacity(p.tags.len())
+        for t in p.tags {
+            tag_vals.push(marrow.value.from_str(t.clone()))
+        }
+        let heading_vals: Vec<marrow.value.Value> = Vec.with_capacity(p.toc.len())
+        for h in p.toc {
+            heading_vals.push(marrow.value.from_str(h.text.clone()))
+        }
+        let body_src = match html_by_url.get_view(p.url_path) {
+            .Some(h) => marrow.util.strip_html_plain_excerpt(h.to_owned(), cfg.search_excerpt_len)
+            .None => marrow.util.strip_html_plain_excerpt(p.body, cfg.search_excerpt_len)
+        }
+
+        let obj = marrow.value.empty_obj()
+        obj.set("title", marrow.value.from_str(p.title.clone()))
+        obj.set("url", marrow.value.from_str(marrow.util.prefix_base_path(cfg.base_path, p.url_path)))
+        obj.set("summary", marrow.value.from_str(move eff_summary))
+        obj.set("section", marrow.value.from_str(p.section.clone()))
+        obj.set("date", marrow.value.from_str(p.date.clone()))
+        obj.set("tags", marrow.value.from_list(move tag_vals))
+        obj.set("headings", marrow.value.from_list(move heading_vals))
+        obj.set("body", marrow.value.from_str(move body_src))
+        items.push(move obj)
+    }
+
+    let root_val = marrow.value.from_list(move items)
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    marrow.value.push_json_into(root_val, mut buf)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    try {
+        marrow.assets.write_output_bytes(out_dir, rel, bytes.view_of())?
+    } catch {
+        ae => fail EmitError { stage: "search", message: ae.format() }
+    }
+    let _ = reg.outputs.insert(move rel)
+}
+
+pub fn render_search_widget_html(cfg: marrow.config.Config, attrs: [marrow.directives.Attr]) -> str {
+    let placeholder = "Search..."
+    let index_url = marrow.util.prefix_base_path(cfg.base_path, cfg.search_path)
+    let limit_s = "8"
+    for a in attrs {
+        if a.name == "placeholder" {
+            placeholder = a.value.clone()
+        } else if a.name == "index" {
+            index_url = a.value.clone()
+        } else if a.name == "limit" {
+            limit_s = a.value.clone()
+        }
+    }
+    let ph_esc = marrow.util.html_escape(placeholder)
+    let idx_esc = marrow.util.html_escape(index_url)
+    let lim_esc = marrow.util.html_escape(limit_s)
+    "<div class=\"marrow-search\" data-index=\"$idx_esc\" data-limit=\"$lim_esc\"><input type=\"search\" class=\"marrow-search-input\" placeholder=\"$ph_esc\" aria-label=\"$ph_esc\" /><ul class=\"marrow-search-results\"></ul></div><script>(()=>{document.querySelectorAll('.marrow-search').forEach(root=>{if(root.dataset.bound)return;root.dataset.bound='1';const inp=root.querySelector('input');const ul=root.querySelector('ul');const lim=parseInt(root.dataset.limit||'8',10)||8;let idx=null;const load=async()=>{if(!idx){const r=await fetch(root.dataset.index||'/search-index.json');idx=await r.json();}return idx;};inp.addEventListener('input',async()=>{const q=inp.value.trim().toLowerCase();ul.innerHTML='';if(!q)return;const docs=await load();const hits=docs.filter(d=>((d.title||'')+' '+(d.summary||'')+' '+(d.tags||[]).join(' ')+' '+(d.headings||[]).join(' ')+' '+(d.body||'')).toLowerCase().includes(q)).slice(0,lim);for(const h of hits){const li=document.createElement('li');const a=document.createElement('a');a.href=h.url;a.textContent=h.title||h.url;li.appendChild(a);ul.appendChild(li);}});});})();</script>"
+}
