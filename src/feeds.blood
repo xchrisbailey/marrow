@@ -206,10 +206,64 @@ pub fn generate_atom(cfg: marrow.config.Config, feed: marrow.config.FeedConfig, 
     out.to_str() ?? ""
 }
 
+pub fn generate_json_feed(cfg: marrow.config.Config, feed: marrow.config.FeedConfig, pages: [marrow.router.PageEntry], today_iso: str) -> str {
+    let items = select_feed_pages(feed, pages, today_iso)
+    let title = if !feed.title.is_empty() { feed.title.clone() } else { cfg.site.title.clone() }
+    let desc = if !feed.description.is_empty() { feed.description.clone() } else { cfg.site.description.clone() }
+    let site_url = marrow.config.normalize_site_url(cfg.site.url)
+    let self_url = join_site_path(site_url, cfg.base_path, feed.path)
+
+    let root = marrow.value.empty_obj()
+    root.set("version", marrow.value.from_str("https://jsonfeed.org/version/1.1"))
+    root.set("title", marrow.value.from_str(move title))
+    if !site_url.is_empty() {
+        root.set("home_page_url", marrow.value.from_str(site_url.clone()))
+    }
+    if !self_url.is_empty() {
+        root.set("feed_url", marrow.value.from_str(move self_url))
+    }
+    if !desc.is_empty() {
+        root.set("description", marrow.value.from_str(move desc))
+    }
+    if !cfg.site.lang.is_empty() {
+        root.set("language", marrow.value.from_str(cfg.site.lang.clone()))
+    }
+
+    let j_items: Vec<marrow.value.Value> = Vec.with_capacity(items.len())
+    for p in items {
+        let item_url = if !p.url.is_empty() { p.url.clone() } else { join_site_path(site_url, cfg.base_path, p.url_path) }
+        let obj = marrow.value.empty_obj()
+        obj.set("id", marrow.value.from_str(item_url.clone()))
+        obj.set("url", marrow.value.from_str(move item_url))
+        obj.set("title", marrow.value.from_str(p.title.clone()))
+        if !p.summary.is_empty() {
+            obj.set("summary", marrow.value.from_str(p.summary.clone()))
+        }
+        if !p.date.is_empty() {
+            obj.set("date_published", marrow.value.from_str(marrow.template.format_rfc3339(p.date)))
+        }
+        if !p.tags.is_empty() {
+            let tvals: Vec<marrow.value.Value> = Vec.with_capacity(p.tags.len())
+            for t in p.tags {
+                tvals.push(marrow.value.from_str(t.clone()))
+            }
+            obj.set("tags", marrow.value.from_list(move tvals))
+        }
+        j_items.push(move obj)
+    }
+    root.set("items", marrow.value.from_list(move j_items))
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    marrow.value.push_json_into(root, mut out)
+    out.push_byte('\n')
+    out.to_str() ?? "{}\n"
+}
+
 pub fn generate_feed(cfg: marrow.config.Config, feed: marrow.config.FeedConfig, pages: [marrow.router.PageEntry], today_iso: str) -> str {
     match feed.format {
         .Rss => generate_rss(cfg, feed, pages, today_iso)
         .Atom => generate_atom(cfg, feed, pages, today_iso)
+        .Json => generate_json_feed(cfg, feed, pages, today_iso)
     }
 }
 
@@ -220,6 +274,7 @@ pub fn feed_link_html(cfg: marrow.config.Config, path: str) -> str {
             let mime = match f.format {
                 .Rss => "application/rss+xml"
                 .Atom => "application/atom+xml"
+                .Json => "application/feed+json"
             }
             let title = if !f.title.is_empty() { f.title.clone() } else { cfg.site.title.clone() }
             let t_esc = marrow.highlight.html_escape(title)

@@ -752,6 +752,8 @@ priv fn resolve_page_directives(
                 marrow.feeds.feed_link_html(cfg, path)
             } else if d.kind == "search" {
                 render_search_widget_html(cfg, d.attrs.view_of())
+            } else if d.kind == "seo" {
+                render_seo_html(cfg, page, d.attrs.view_of())
             } else if d.kind == "og-image" {
                 let tpl = match d.get_attr("template") {
                     .Some(t) => move t
@@ -860,7 +862,7 @@ priv fn run_build_core(
         e => fail BuildError { stage: "data", message: e.format() }
     }
     let routes = try {
-        marrow.router.discover(opts.root, cfg.site.url, include_drafts)?
+        marrow.router.discover_with_i18n(opts.root, cfg.site.url, include_drafts, cfg.i18n)?
     } catch {
         e => fail BuildError { stage: "router", message: e.format() }
     }
@@ -995,6 +997,9 @@ priv fn run_build_core(
     shared_globals.set("$$taxonomies", move collections.taxonomies)
     shared_globals.set("$$data", move data_res.root)
     shared_globals.set("$$build", move build_val)
+    if cfg.i18n.enabled {
+        shared_globals.set("$$i18n_default_lang", marrow.value.from_str(cfg.i18n.default_lang.clone()))
+    }
 
     let new_records: Vec<marrow.graph.PageRecord> = []
     let pages_rendered = 0u64

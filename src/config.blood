@@ -4,6 +4,7 @@ namespace marrow.config
 pub enum FeedFormat {
     Rss
     Atom
+    Json
 }
 
 @derive(Copy, Eq)
@@ -52,6 +53,13 @@ pub struct TaxonomyConfig {
     pub name: str
     pub ordered: bool = false
     pub paginate_by: u64 = 0u64
+}
+
+pub struct I18nConfig {
+    pub enabled: bool = false
+    pub default_lang: str = "en"
+    pub languages: Vec<str> = []
+    pub prefix_default: bool = false
 }
 
 pub struct SiteConfig {
@@ -105,6 +113,7 @@ pub struct Config {
     pub search_enabled: bool = false
     pub search_path: str = "/search-index.json"
     pub search_excerpt_len: u64 = 300u64
+    pub i18n: I18nConfig = I18nConfig {}
     pub emit_redirects_file: bool = false
     pub sitemap_enabled: bool = false
     pub sitemap_path: str = "/sitemap.xml"
@@ -423,8 +432,10 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
                             fc.format = .Rss
                         } else if fs == "atom" {
                             fc.format = .Atom
+                        } else if fs == "json" || fs == "jsonfeed" {
+                            fc.format = .Json
                         } else {
-                            fail .InvalidValue { field: "feeds.format", message: "unknown feed format '$fs' (expected rss or atom)" }
+                            fail .InvalidValue { field: "feeds.format", message: "unknown feed format '$fs' (expected rss, atom, or json)" }
                         }
                     }
                     if item.get("title") is .Some(v) {
@@ -652,6 +663,44 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
                     cfg.search_excerpt_len = n.to_u64()
                 }
             }
+        }
+    }
+
+    if root.get("i18n") is .Some(i_val) {
+        let def_lang = match i_val.get("default_lang") {
+            .Some(v) => v.as_str() ?? cfg.site.lang.clone()
+            .None => cfg.site.lang.clone()
+        }
+        if def_lang.is_empty() {
+            def_lang = "en"
+        }
+        let prefix_def = match i_val.get("prefix_default") {
+            .Some(v) => v.as_bool() ?? false
+            .None => false
+        }
+        let langs: Vec<str> = []
+        let lang_seen: Set<str> = Set.new()
+        if i_val.get("languages") is .Some(lv) {
+            if lv is .List { items } {
+                for it in items {
+                    if it.as_str() is .Some(s) {
+                        let clean = s.trim()
+                        if !clean.is_empty() && !lang_seen.contains(clean) {
+                            lang_seen.insert(clean.clone())
+                            langs.push(move clean)
+                        }
+                    }
+                }
+            }
+        }
+        if !lang_seen.contains(def_lang) {
+            langs.push(def_lang.clone())
+        }
+        cfg.i18n = I18nConfig {
+            enabled: true,
+            default_lang: move def_lang,
+            languages: move langs,
+            prefix_default: prefix_def,
         }
     }
 

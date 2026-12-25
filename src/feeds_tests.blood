@@ -77,4 +77,32 @@ test "generate_rss and generate_atom exclude drafts and future posts and escape 
     let link = feed_link_html(cfg, "/musings/feed.xml")
     assert link.contains("application/rss+xml")
     assert link.contains("Musings — srcery.computer")
+
+    // JSON Feed 1.1
+    let json_cfg = marrow.config.FeedConfig {
+        path: "/musings/feed.json",
+        format: .Json,
+        title: "Musings JSON",
+        description: "Notes & ideas",
+        section: "musings",
+        exclude_drafts: true,
+        exclude_future: true,
+        limit: 10u64,
+    }
+    cfg.feeds.push(json_cfg.clone())
+    let jf = generate_feed(cfg, json_cfg, pages.view_of(), "2026-12-24")
+    let parsed = marrow.value.parse_json(jf)?
+    assert (parsed.get("version") ?? marrow.value.null()).as_str() == .Some("https://jsonfeed.org/version/1.1")
+    assert (parsed.get("title") ?? marrow.value.null()).as_str() == .Some("Musings JSON")
+    assert (parsed.get("feed_url") ?? marrow.value.null()).as_str() == .Some("https://srcery.computer/musings/feed.json")
+    match parsed.get("items") {
+        .Some(.List { items }) => {
+            assert items.len() == 2u64
+            assert (items[0].get("title") ?? marrow.value.null()).as_str() == .Some("New <Post> & More")
+            assert (items[0].get("date_published") ?? marrow.value.null()).as_str() == .Some("2026-12-16T00:00:00Z")
+        }
+        _ => assert false
+    }
+    let jlink = feed_link_html(cfg, "/musings/feed.json")
+    assert jlink.contains("application/feed+json")
 }

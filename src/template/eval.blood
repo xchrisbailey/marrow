@@ -242,6 +242,67 @@ priv fn set_local(mut st: EvalState, move name: str, move val: marrow.value.Valu
     st.scopes[last] = move frame
 }
 
+priv fn lookup_i18n_in_lang(i18n_obj: marrow.value.Value, lang: str, key: str) -> Option<str> {
+    let lang_obj = i18n_obj.get_view(lang)?
+    // Try direct flat key first (e.g. "nav.home" as a literal key), then dotted path lookup
+    if lang_obj.get_view(key) is .Some(v) {
+        if !(v is .Null) && !(v is .Obj) {
+            return .Some(v.to_display_str())
+        }
+    }
+    if lang_obj.get_path_view(key) is .Some(v) {
+        if !(v is .Null) && !(v is .Obj) {
+            return .Some(v.to_display_str())
+        }
+    }
+    .None
+}
+
+priv fn resolve_i18n_filter(
+    shared: marrow.value.Value,
+    locals: PageLocals,
+    key: str,
+    args: [marrow.value.Value],
+    mut st: EvalState,
+) -> marrow.value.Value {
+    if !st.used_data_set.contains("i18n") {
+        st.used_data_set.insert("i18n")
+        st.used_data_keys.push("i18n")
+    }
+    let def_lang = match shared.get_view("$$i18n_default_lang") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if def_lang.is_empty() {
+        def_lang = match shared.get_path_view("$$site.lang") {
+            .Some(v) => v.as_str() ?? "en"
+            .None => "en"
+        }
+    }
+    let target_lang = if args.len() >= 1u64 {
+        args[0].to_display_str().trim()
+    } else {
+        let pl = match locals.page.get_view("lang") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if !pl.is_empty() { move pl } else { def_lang.clone() }
+    }
+    if shared.get_path_view("$$data.i18n") is .Some(i18n_obj) {
+        if !target_lang.is_empty() {
+            if lookup_i18n_in_lang(i18n_obj.to_owned(), target_lang, key) is .Some(found) {
+                return marrow.value.from_str(move found)
+            }
+        }
+        if !def_lang.is_empty() && def_lang != target_lang {
+            if lookup_i18n_in_lang(i18n_obj.to_owned(), def_lang, key) is .Some(found) {
+                return marrow.value.from_str(move found)
+            }
+        }
+    }
+    marrow.value.from_str(key.clone())
+}
+
 priv fn eval_expr(
     mut st: EvalState,
     shared: marrow.value.Value,
@@ -405,6 +466,10 @@ priv fn eval_expr(
             for a in args {
                 eval_args.push(eval_expr(mut st, shared, locals, a, source, line)?)
             }
+            if name == "t" {
+                let iv = eval_expr(mut st, shared, locals, input.view(), source, line)?
+                return resolve_i18n_filter(shared, locals, iv.to_display_str(), eval_args.view_of(), mut st)
+            }
             // Fast path: borrow input path directly (e.g. `$$pages | where_prefix(...)` never clones $$pages!)
             if is_pure_path(input.view()) && !(locals.has_page_content && is_page_content_expr(input.view())) {
                 record_path_deps(input.view(), mut st)
@@ -424,6 +489,9 @@ priv fn eval_expr(
             let rest: Vec<marrow.value.Value> = []
             for i in 1u64..args.len() {
                 rest.push(eval_expr(mut st, shared, locals, args[i], source, line)?)
+            }
+            if name == "t" {
+                return resolve_i18n_filter(shared, locals, first.to_display_str(), rest.view_of(), mut st)
             }
             apply_filter(name, first, rest.view_of(), source, line)?
         }

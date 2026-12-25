@@ -944,3 +944,91 @@ enabled = true
         assert schema_err.contains("'featured'")
     }
 }
+
+test "v3 phase 5: JSON Feed 1.1, <marrow:seo />, and i18n with t filter, translations, and hreflang" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/p5/content/posts")?
+        std.sys.Fs.make_dir_all("/p5/content/fr/posts")?
+        std.sys.Fs.make_dir_all("/p5/layouts")?
+        std.sys.Fs.make_dir_all("/p5/data/i18n")?
+
+        std.sys.write_text("/p5/marrow.toml", """
+[site]
+title = "Polyglot"
+url = "https://poly.test/"
+lang = "en"
+description = "Multilingual site"
+
+[i18n]
+default_lang = "en"
+languages = ["en", "fr"]
+prefix_default = false
+
+[[feeds]]
+path = "/feed.json"
+format = "json"
+title = "Polyglot JSON Feed"
+section = "posts"
+""")?
+        std.sys.write_text("/p5/data/i18n/en.toml", "[nav]\nhome = \"Home\"\nonly_en = \"English Fallback\"\n")?
+        std.sys.write_text("/p5/data/i18n/fr.toml", "[nav]\nhome = \"Accueil\"\n")?
+        std.sys.write_text("/p5/layouts/html.hbs", """
+<!doctype html>
+<html lang="{{ $$page.lang }}">
+<head>
+<title>{{ $$page.title }}</title>
+<marrow:seo />
+<marrow:feed-link path="/feed.json" />
+</head>
+<body>
+<nav>{{ "nav.home" | t }} | {{ "nav.only_en" | t }}</nav>
+<ul class="langs">{{#each $$page.translations as tr}}<li><a href="{{ tr.path }}">{{ tr.lang }}</a></li>{{/each}}</ul>
+{{{ $$page.content }}}
+</body>
+</html>
+""")?
+        std.sys.write_text("/p5/content/index.md", "---\ntitle: Welcome\n---\n\nEnglish home.\n")?
+        std.sys.write_text("/p5/content/index.fr.md", "---\ntitle: Bienvenue\n---\n\nPage d'accueil.\n")?
+        std.sys.write_text("/p5/content/about.md", "---\ntitle: About\n---\n\nAbout us.\n")?
+        std.sys.write_text("/p5/content/about.fr.md", "---\ntitle: A propos\n---\n\nA propos de nous.\n")?
+        std.sys.write_text("/p5/content/posts/hello.md", "---\ntitle: Hello\ndate: 2026-12-20\nauthor: Chris\nimage: /hero.png\nsummary: First post\n---\n\nEnglish post.\n")?
+        std.sys.write_text("/p5/content/fr/posts/hello.md", "---\ntitle: Bonjour\ndate: 2026-12-20\nauthor: Chris\nsummary: Premier article\n---\n\nArticle en francais.\n")?
+
+        let rep = build_site(BuildOptions { root: "/p5", today_override: "2026-12-25" })?
+        assert rep.pages_rendered == 6u64
+        assert rep.feeds_written == 1u64
+
+        // English home page: t filter resolves en, WebSite JSON-LD, hreflang en + fr + x-default, feed+json link
+        let en_home = std.sys.Fs.read_text("/p5/public/index.html")?
+        assert en_home.contains("<html lang=\"en\">")
+        assert en_home.contains("<nav>Home | English Fallback</nav>")
+        assert en_home.contains("rel=\"canonical\" href=\"https://poly.test/\"")
+        assert en_home.contains("property=\"og:type\" content=\"website\"")
+        assert en_home.contains("\"@type\":\"WebSite\"")
+        assert en_home.contains("hreflang=\"en\" href=\"https://poly.test/\"")
+        assert en_home.contains("hreflang=\"fr\" href=\"https://poly.test/fr/\"")
+        assert en_home.contains("hreflang=\"x-default\" href=\"https://poly.test/\"")
+        assert en_home.contains("type=\"application/feed+json\"")
+
+        // French about page (suffix convention): t filter resolves fr and falls back to en for missing keys
+        let fr_about = std.sys.Fs.read_text("/p5/public/fr/about/index.html")?
+        assert fr_about.contains("<html lang=\"fr\">")
+        assert fr_about.contains("<nav>Accueil | English Fallback</nav>")
+        assert fr_about.contains("hreflang=\"en\" href=\"https://poly.test/about/\"")
+        assert fr_about.contains("hreflang=\"fr\" href=\"https://poly.test/fr/about/\"")
+
+        // Dated section post: Article JSON-LD, og:type article, twitter summary_large_image, author, translations across dir convention
+        let en_post = std.sys.Fs.read_text("/p5/public/posts/hello/index.html")?
+        assert en_post.contains("property=\"og:type\" content=\"article\"")
+        assert en_post.contains("name=\"twitter:card\" content=\"summary_large_image\"")
+        assert en_post.contains("property=\"og:image\" content=\"https://poly.test/hero.png\"")
+        assert en_post.contains("\"@type\":\"Article\"")
+        assert en_post.contains("\"datePublished\":\"2026-12-20T00:00:00Z\"")
+        assert en_post.contains("hreflang=\"fr\" href=\"https://poly.test/fr/posts/hello/\"")
+
+        // JSON Feed 1.1 emitted
+        let feed_json = std.sys.Fs.read_text("/p5/public/feed.json")?
+        let fp = marrow.value.parse_json(feed_json)?
+        assert (fp.get("version") ?? marrow.value.null()).as_str() == .Some("https://jsonfeed.org/version/1.1")
+    }
+}
