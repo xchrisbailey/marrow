@@ -1,0 +1,53 @@
+namespace marrow.util
+
+test "html_escape and xml_escape handle special characters" {
+    assert html_escape("<a href=\"x\" & 'y'>") == "&lt;a href=&quot;x&quot; &amp; &#39;y&#39;&gt;"
+    assert xml_escape("<a href=\"x\" & 'y'>") == "&lt;a href=&quot;x&quot; &amp; &apos;y&apos;&gt;"
+}
+
+test "ascii case, cmp_str, slugify_heading, and strip_html_plain_excerpt" {
+    assert ascii_lower("HeLLo-123") == "hello-123"
+    assert ascii_upper("HeLLo-123") == "HELLO-123"
+    assert cmp_str("abc", "abd") == .Less
+    assert cmp_str("abc", "abc") == .Equal
+    assert cmp_str("abcd", "abc") == .Greater
+    assert slugify_heading("Hello, World / Test_1!") == "hello-world-test-1"
+    let excerpt = strip_html_plain_excerpt("<head><title>Skip</title></head><p>Hello <b>world</b><script>bad()</script>!</p>", 40u64)
+    assert excerpt == "Hello world !"
+}
+
+test "extract_html_attr handles double, single, and unquoted values" {
+    assert extract_html_attr("<img SRC=\"./pic.png\" alt='diagram' width=800>", "src") == .Some("./pic.png")
+    assert extract_html_attr("<img SRC=\"./pic.png\" alt='diagram' width=800>", "alt") == .Some("diagram")
+    assert extract_html_attr("<img SRC=\"./pic.png\" alt='diagram' width=800>", "width") == .Some("800")
+    assert extract_html_attr("<img src=\"a.png\">", "height") == .None
+}
+
+test "date formatting and validation helpers" {
+    assert format_rfc822("2026-12-16") == "Wed, 16 Dec 2026 00:00:00 GMT"
+    assert format_rfc3339("2026-12-16") == "2026-12-16T00:00:00Z"
+    assert format_iso_date("2026-12-16T12:34:56Z") == "2026-12-16"
+    assert is_valid_iso_date("2026-12-16")
+    assert is_valid_iso_date("2026-12-16T08:00:00Z")
+    assert !is_valid_iso_date("2026-13-01")
+    assert !is_valid_iso_date("not-a-date")
+}
+
+test "path, URL joining, and hashing helpers" {
+    assert basename_of("a/b/c.txt") == "c.txt"
+    assert dirname_of("a/b/c.txt") == "a/b"
+    assert dirname_of("c.txt") == ""
+    let (stem, ext) = split_ext("archive.tar.gz")
+    assert stem == "archive.tar"
+    assert ext == "gz"
+    assert resolve_rel_path("assets/styles", "../img/logo.png") == "assets/img/logo.png"
+    assert normalize_site_url("https://example.com") == "https://example.com/"
+    assert normalize_base_path("/docs/") == "/docs"
+    assert prefix_base_path("/docs", "/guide/") == "/docs/guide/"
+    assert join_site_url("https://example.com", "/posts/hello/") == "https://example.com/posts/hello/"
+    assert join_site_path("https://example.com/docs", "/docs", "/guide/") == "https://example.com/docs/guide/"
+    assert join_site_path("https://example.com", "/docs", "/guide/") == "https://example.com/docs/guide/"
+    let h = hash_str_hex8("marrow")
+    assert h.len() == 8u64
+    assert h == hash_str_hex8("marrow")
+}

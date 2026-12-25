@@ -145,7 +145,7 @@ priv fn find_more_marker(src: str) -> Option<(u64, u64)> {
             std.NotFound { .. } => return .None
         }
         let inner_v: view str = src[(start + 4u64)..end]
-        let inner = marrow.template.ascii_lower(inner_v.to_owned().trim())
+        let inner = marrow.util.ascii_lower(inner_v.to_owned().trim())
         if inner == "more" {
             return .Some((start, end + 3u64))
         }
@@ -177,32 +177,6 @@ priv fn extract_plain_summary(md_src: str) -> str {
         }
     }
     out.to_str() ?? ""
-}
-
-pub fn slugify_heading(text: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(text.len())
-    let last_dash = true
-    for i in 0u64..text.len() {
-        let ch = text.byte(i)
-        if ch >= 'A' && ch <= 'Z' {
-            b.push_byte(ch + 32u8)
-            last_dash = false
-        } else if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
-            b.push_byte(ch)
-            last_dash = false
-        } else if ch == ' ' || ch == '-' || ch == '_' || ch == '/' {
-            if !last_dash {
-                b.push_byte('-')
-                last_dash = true
-            }
-        }
-    }
-    let s = b.to_str() ?? ""
-    if s.ends_with("-") && s.len() > 0 {
-        let trimmed: view str = s[0..(s.len() - 1u64)]
-        return trimmed.to_owned()
-    }
-    s
 }
 
 priv fn hex_u64_8(h: u64) -> str {
@@ -352,7 +326,7 @@ pub fn render_math_svg(tex: str, display: bool) -> str {
         math.tex.Error.Layout { .. } => .None
     }
     let .Some(mbox) = mbox_opt else {
-        let esc = marrow.highlight.html_escape(trimmed)
+        let esc = marrow.util.html_escape(trimmed)
         if display {
             return "<div class=\"math math-display math-error\"><code>$esc</code></div>\n"
         }
@@ -370,7 +344,7 @@ pub fn render_math_svg(tex: str, display: bool) -> str {
     } else {
         out.push_str("<span class=\"math math-inline\" role=\"math\" aria-label=\"")
     }
-    marrow.highlight.html_escape_into(trimmed, mut out)
+    marrow.util.html_escape_into(trimmed, mut out)
     out.push_str("\"><svg class=\"math-svg\" xmlns=\"http://www.w3.org/2000/svg\" width=\"")
     push_f32_2dp(w, mut out)
     out.push_str("\" height=\"")
@@ -426,7 +400,7 @@ pub fn render_math_svg(tex: str, display: bool) -> str {
                     out.push_str("\" font-size=\"")
                     push_f32_2dp(size, mut out)
                     out.push_str("\">")
-                    marrow.highlight.html_escape_into(tstr, mut out)
+                    marrow.util.html_escape_into(tstr, mut out)
                     out.push_str("</text>")
                 }
             }
@@ -787,7 +761,7 @@ priv fn preprocess_footnotes(src: str) -> FootnotePreprocess {
                             .Some(existing) => existing
                             .None => {
                                 let new_idx = ordered.len()
-                                let slug = slugify_heading(id)
+                                let slug = marrow.util.slugify_heading(id)
                                 let safe_slug = if slug.is_empty() {
                                     let ns: str = ""
                                     std.text.push_u64(mut ns, new_idx + 1u64)
@@ -877,13 +851,13 @@ priv fn render_footnotes_section(ordered: [FootnoteEntry], opts: MarkdownOptions
     out.push_str("<section class=\"footnotes\" role=\"doc-endnotes\">\n<hr />\n<ol>\n")
     for entry in ordered {
         out.push_str("<li id=\"fn-")
-        marrow.highlight.html_escape_into(entry.slug, mut out)
+        marrow.util.html_escape_into(entry.slug, mut out)
         out.push_str("\">\n")
         let rendered = render_full(entry.body, inner_opts).html
         let backlinks = std.bytes.Bytes.new()
         for rid in entry.ref_ids {
             backlinks.push_str(" <a href=\"#")
-            marrow.highlight.html_escape_into(rid, mut backlinks)
+            marrow.util.html_escape_into(rid, mut backlinks)
             backlinks.push_str("\" class=\"footnote-backref\" aria-label=\"Back to content\">&#8617;</a>")
         }
         let bl_str = backlinks.to_str() ?? ""
@@ -933,7 +907,7 @@ priv fn parse_callout_header(pbytes: [u8]) -> Option<CalloutHeader> {
         return .None
     }
     let raw_kind_v: view str = first_line[2..close_at]
-    let lc_kind = marrow.template.ascii_lower(raw_kind_v.to_owned().trim())
+    let lc_kind = marrow.util.ascii_lower(raw_kind_v.to_owned().trim())
     let default_title = if lc_kind == "note" {
         "Note"
     } else if lc_kind == "tip" {
@@ -967,7 +941,7 @@ priv fn slice_str(bytes: [u8], sp: md.Span) -> str {
 
 priv fn push_bytes_escaped(data: [u8], mut out: std.bytes.Bytes) {
     let s = std.text.from_utf8_slice(data) ?? ""
-    marrow.highlight.html_escape_into(s, mut out)
+    marrow.util.html_escape_into(s, mut out)
 }
 
 priv fn push_inline_tag(tag: md.Tag, close: bool, mut out: std.bytes.Bytes) {
@@ -1009,7 +983,7 @@ priv fn render_inlines(mut inl: md.Inlines, data: [u8], unsafe_html: bool, mut o
             .Autolink { kind, text, safe } => {
                 let s = std.text.from_utf8_slice(text) ?? ""
                 if img_depth > 0u64 {
-                    marrow.highlight.html_escape_into(s, mut out)
+                    marrow.util.html_escape_into(s, mut out)
                 } else if safe {
                     out.push_str("<a href=\"")
                     match kind {
@@ -1017,12 +991,12 @@ priv fn render_inlines(mut inl: md.Inlines, data: [u8], unsafe_html: bool, mut o
                         .Www => out.push_str("http://")
                         _ => {}
                     }
-                    marrow.highlight.html_escape_into(s, mut out)
+                    marrow.util.html_escape_into(s, mut out)
                     out.push_str("\">")
-                    marrow.highlight.html_escape_into(s, mut out)
+                    marrow.util.html_escape_into(s, mut out)
                     out.push_str("</a>")
                 } else {
-                    marrow.highlight.html_escape_into(s, mut out)
+                    marrow.util.html_escape_into(s, mut out)
                 }
             }
             .Open { tag } => {
@@ -1239,7 +1213,7 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
                             out.push_str("<aside class=\"callout callout-")
                             out.push_str(ch.kind)
                             out.push_str("\">\n<p class=\"callout-title\">")
-                            marrow.highlight.html_escape_into(ch.title, mut out)
+                            marrow.util.html_escape_into(ch.title, mut out)
                             out.push_str("</p>\n")
                             quote_stack.push(true)
                             next_para_body_offset = .Some(ch.body_offset)
@@ -1317,7 +1291,7 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
                     word_count += count_words_plain(plain)
                     let heading_id: str = ""
                     if opts.heading_ids {
-                        let base_slug = slugify_heading(plain)
+                        let base_slug = marrow.util.slugify_heading(plain)
                         if !base_slug.is_empty() {
                             let seen_n = slug_counts.lookup(base_slug) ?? 0u64
                             let final_slug = if seen_n == 0u64 {
@@ -1329,7 +1303,7 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
                             }
                             slug_counts.insert(move base_slug, seen_n + 1u64)
                             out.push_str(" id=\"")
-                            marrow.highlight.html_escape_into(final_slug, mut out)
+                            marrow.util.html_escape_into(final_slug, mut out)
                             out.push_str("\"")
                             heading_id = move final_slug
                         }
@@ -1337,13 +1311,13 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
                     out.push_str(">")
                     if opts.anchor_links == .Left && !heading_id.is_empty() {
                         out.push_str("<a class=\"heading-anchor\" href=\"#")
-                        marrow.highlight.html_escape_into(heading_id, mut out)
+                        marrow.util.html_escape_into(heading_id, mut out)
                         out.push_str("\" aria-hidden=\"true\">#</a>")
                     }
                     render_inlines(mut inl, hbytes, opts.unsafe_html, mut out)
                     if opts.anchor_links == .Right && !heading_id.is_empty() {
                         out.push_str("<a class=\"heading-anchor\" href=\"#")
-                        marrow.highlight.html_escape_into(heading_id, mut out)
+                        marrow.util.html_escape_into(heading_id, mut out)
                         out.push_str("\" aria-hidden=\"true\">#</a>")
                     }
                     toc.push(TocEntry { level: lvl, id: move heading_id, text: move plain })
@@ -1414,7 +1388,7 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
                         }
                     } else {
                         let s = slice_str(text, rspan)
-                        marrow.highlight.html_escape_into(s, mut out)
+                        marrow.util.html_escape_into(s, mut out)
                     }
                 }
                 .Table { text: tspan, layout } => {
@@ -1831,7 +1805,7 @@ pub fn save_md_cache(cache_dir: str, body_hash: str, opts: MarkdownOptions, res:
     let bytes = std.bytes.of_str(serialized)
     let _ = try {
         std.sys.Fs.make_dir_all(md_dir)?
-        marrow.assets.write_fast_bytes(cache_path, bytes.view_of())?
+        marrow.util.write_fast_bytes(cache_path, bytes.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false

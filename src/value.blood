@@ -235,7 +235,7 @@ pub fn Value.push_html_escaped_into(v: Value, mut out: std.bytes.Bytes) {
         .Bool { v: b } => if b { out.push_str("true") } else { out.push_str("false") }
         .Int { v: n } => out.push_i64(n)
         .Float { v: f } => out.push_str(format_f64(f))
-        .Str { v: s } => marrow.highlight.html_escape_into(s, mut out)
+        .Str { v: s } => marrow.util.html_escape_into(s, mut out)
         .List { items } => {
             for i in 0u64..items.len() {
                 if i > 0u64 {
@@ -353,7 +353,7 @@ pub fn cmp_value(a: Value, b: Value) -> Ordering {
                 let af = av.to_f64()
                 if af < bv { .Less } else if af > bv { .Greater } else { .Equal }
             }
-            _ => cmp_str(a.to_display_str(), b.to_display_str())
+            _ => marrow.util.cmp_str(a.to_display_str(), b.to_display_str())
         }
         .Float { v: av } => match b {
             .Float { v: bv } => {
@@ -363,37 +363,20 @@ pub fn cmp_value(a: Value, b: Value) -> Ordering {
                 let bf = bv.to_f64()
                 if av < bf { .Less } else if av > bf { .Greater } else { .Equal }
             }
-            _ => cmp_str(a.to_display_str(), b.to_display_str())
+            _ => marrow.util.cmp_str(a.to_display_str(), b.to_display_str())
         }
         .Str { v: av } => match b {
-            .Str { v: bv } => cmp_str(av, bv)
-            _ => cmp_str(av, b.to_display_str())
+            .Str { v: bv } => marrow.util.cmp_str(av, bv)
+            _ => marrow.util.cmp_str(av, b.to_display_str())
         }
         .Bool { v: av } => match b {
             .Bool { v: bv } => {
                 if av == bv { .Equal } else if !av && bv { .Less } else { .Greater }
             }
-            _ => cmp_str(a.to_display_str(), b.to_display_str())
+            _ => marrow.util.cmp_str(a.to_display_str(), b.to_display_str())
         }
-        _ => cmp_str(a.to_display_str(), b.to_display_str())
+        _ => marrow.util.cmp_str(a.to_display_str(), b.to_display_str())
     }
-}
-
-pub fn cmp_str(a: str, b: str) -> Ordering {
-    let al = a.len()
-    let bl = b.len()
-    let n = if al < bl { al } else { bl }
-    for i in 0u64..n {
-        let ab = a.byte(i)
-        let bb = b.byte(i)
-        if ab < bb {
-            return .Less
-        }
-        if ab > bb {
-            return .Greater
-        }
-    }
-    if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
 }
 
 priv fn format_f64(v: f64) -> str {

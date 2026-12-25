@@ -145,7 +145,7 @@ pub fn save_manifest(root: str, m: BuildManifest) needs { std.sys.Fs } {
     let bytes = std.bytes.of_str(json)
     let _ = try {
         std.sys.Fs.make_dir_all(cache_dir)?
-        marrow.assets.write_fast_bytes(path, bytes.view_of())?
+        marrow.util.write_fast_bytes(path, bytes.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -231,7 +231,7 @@ priv fn first_data_key(sub: str) -> str {
         let v: view str = sub[0..at]
         return v.to_owned()
     }
-    let (stem, _) = marrow.assets.split_ext(sub)
+    let (stem, _) = marrow.util.split_ext(sub)
     stem
 }
 
@@ -329,7 +329,7 @@ pub fn plan_incremental(
             all_css = false
             if cur_by_rel.lookup(rel) is .Some(cur_page) {
                 dirty_urls.insert(cur_page.url_path.clone())
-                let cur_fm_hash = marrow.assets.hash_str_hex8(cur_page.raw_frontmatter)
+                let cur_fm_hash = marrow.util.hash_str_hex8(cur_page.raw_frontmatter)
                 match prev_by_rel.lookup(rel) {
                     .Some(prev_rec) => {
                         if prev_rec.frontmatter_hash != cur_fm_hash {

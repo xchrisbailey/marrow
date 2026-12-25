@@ -41,67 +41,6 @@ priv fn is_chk_name_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':'
 }
 
-priv fn extract_tag_attr(tag: str, want_name: str) -> Option<str> {
-    let n = tag.len()
-    let i = 1u64
-    // Skip tag name
-    while i < n && (is_chk_name_byte(tag.byte(i)) || tag.byte(i) == '/' || tag.byte(i) == '!') {
-        i += 1u64
-    }
-    while i < n {
-        while i < n && (tag.byte(i) == ' ' || tag.byte(i) == '\t' || tag.byte(i) == '\n' || tag.byte(i) == '\r') {
-            i += 1u64
-        }
-        if i >= n || tag.byte(i) == '>' || tag.byte(i) == '/' {
-            break
-        }
-        let ns = i
-        while i < n && is_chk_name_byte(tag.byte(i)) {
-            i += 1u64
-        }
-        if i == ns {
-            i += 1u64
-            continue
-        }
-        let nv: view str = tag[ns..i]
-        let aname = marrow.template.ascii_lower(nv.to_owned())
-        while i < n && (tag.byte(i) == ' ' || tag.byte(i) == '\t') {
-            i += 1u64
-        }
-        let aval: str = ""
-        if i < n && tag.byte(i) == '=' {
-            i += 1u64
-            while i < n && (tag.byte(i) == ' ' || tag.byte(i) == '\t') {
-                i += 1u64
-            }
-            if i < n && (tag.byte(i) == '"' || tag.byte(i) == '\'') {
-                let q = tag.byte(i)
-                i += 1u64
-                let vs = i
-                while i < n && tag.byte(i) != q {
-                    i += 1u64
-                }
-                let vv: view str = tag[vs..i]
-                aval = vv.to_owned()
-                if i < n {
-                    i += 1u64
-                }
-            } else {
-                let vs = i
-                while i < n && tag.byte(i) != ' ' && tag.byte(i) != '\t' && tag.byte(i) != '\n' && tag.byte(i) != '\r' && tag.byte(i) != '>' {
-                    i += 1u64
-                }
-                let vv: view str = tag[vs..i]
-                aval = vv.to_owned()
-            }
-        }
-        if aname == want_name {
-            return .Some(move aval)
-        }
-    }
-    .None
-}
-
 priv fn scan_html_ids_and_links(html: str, mut ids: Set<str>, mut links: Vec<ExtractedLink>) {
     let n = html.len()
     let i = 0u64
@@ -149,7 +88,7 @@ priv fn scan_html_ids_and_links(html: str, mut ids: Set<str>, mut links: Vec<Ext
             j += 1u64
         }
         let tname_v: view str = html[ns..j]
-        let tname = marrow.template.ascii_lower(tname_v.to_owned())
+        let tname = marrow.util.ascii_lower(tname_v.to_owned())
 
         if !skip_tag.is_empty() {
             if is_close && tname == skip_tag {
@@ -169,17 +108,17 @@ priv fn scan_html_ids_and_links(html: str, mut ids: Set<str>, mut links: Vec<Ext
         if !is_close {
             let tag_v: view str = html[i..tag_end]
             let tag_str = tag_v.to_owned()
-            if extract_tag_attr(tag_str, "id") is .Some(id_val) {
+            if marrow.util.extract_html_attr(tag_str, "id") is .Some(id_val) {
                 if !id_val.is_empty() {
                     let _ = ids.insert(move id_val)
                 }
             }
             if tname == "a" {
-                if extract_tag_attr(tag_str, "href") is .Some(href) {
+                if marrow.util.extract_html_attr(tag_str, "href") is .Some(href) {
                     links.push(ExtractedLink { kind: "href", target: move href })
                 }
             } else if tname == "img" {
-                if extract_tag_attr(tag_str, "src") is .Some(src) {
+                if marrow.util.extract_html_attr(tag_str, "src") is .Some(src) {
                     links.push(ExtractedLink { kind: "img", target: move src })
                 }
             }
@@ -237,8 +176,8 @@ priv fn resolve_output_target(raw_path: str, current_out_rel: str, base_path: st
             v.to_owned()
         }
     } else {
-        let cur_dir = marrow.assets.dirname_of(current_out_rel)
-        marrow.assets.resolve_rel_path(cur_dir, p)
+        let cur_dir = marrow.util.dirname_of(current_out_rel)
+        marrow.util.resolve_rel_path(cur_dir, p)
     }
 
     if norm.is_empty() {
@@ -286,7 +225,7 @@ pub fn check_built_site(out_dir: str, outputs: [str], base_path: str) -> CheckRe
             html_files.push(o.clone())
         }
     }
-    html_files.sort_by { a, b => marrow.value.cmp_str(a, b) }
+    html_files.sort_by { a, b => marrow.util.cmp_str(a, b) }
 
     let ids_by_file: Map<str, Set<str>> = Map.new()
     let links_by_file: Map<str, Vec<ExtractedLink>> = Map.new()
@@ -442,7 +381,7 @@ priv fn save_external_cache(cache_dir: str, cache_path: str, map: Map<str, ExtCa
     for k in map.keys_view() {
         keys.push(k.clone())
     }
-    keys.sort_by { a, b => marrow.value.cmp_str(a, b) }
+    keys.sort_by { a, b => marrow.util.cmp_str(a, b) }
     let root = marrow.value.empty_obj()
     for k in keys {
         if map.get_view(k) is .Some(ent) {
@@ -459,7 +398,7 @@ priv fn save_external_cache(cache_dir: str, cache_path: str, map: Map<str, ExtCa
     let bytes = std.bytes.Bytes.into_vec(move buf)
     let _ = try {
         std.sys.Fs.make_dir_all(cache_dir)?
-        marrow.assets.write_fast_bytes(cache_path, bytes.view_of())?
+        marrow.util.write_fast_bytes(cache_path, bytes.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -576,7 +515,7 @@ pub fn check_external_links(
             html_files.push(o.clone())
         }
     }
-    html_files.sort_by { a, b => marrow.value.cmp_str(a, b) }
+    html_files.sort_by { a, b => marrow.util.cmp_str(a, b) }
 
     // Map unique external URL -> list of source pages referencing it
     let url_order: Vec<str> = []
@@ -618,7 +557,7 @@ pub fn check_external_links(
     if url_order.is_empty() {
         return (0u64, 0u64, [])
     }
-    url_order.sort_by { a, b => marrow.value.cmp_str(a, b) }
+    url_order.sort_by { a, b => marrow.util.cmp_str(a, b) }
 
     let cache_path = std.path.join(cache_dir, "external_links.json")
     let cache = load_external_cache(cache_path)

@@ -1,46 +1,5 @@
 namespace marrow.highlight
 
-pub fn html_escape_into(s: str, mut out: std.bytes.Bytes) {
-    let n = s.len()
-    let start = 0u64
-    let i = 0u64
-    while i < n {
-        let b = s.byte(i)
-        let rep = if b == '&' {
-            "&amp;"
-        } else if b == '<' {
-            "&lt;"
-        } else if b == '>' {
-            "&gt;"
-        } else if b == '"' {
-            "&quot;"
-        } else if b == '\'' {
-            "&#39;"
-        } else {
-            ""
-        }
-        if !rep.is_empty() {
-            if i > start {
-                let seg: view str = s[start..i]
-                out.push_str(seg)
-            }
-            out.push_str(rep)
-            start = i + 1u64
-        }
-        i += 1u64
-    }
-    if start < n {
-        let seg: view str = s[start..n]
-        out.push_str(seg)
-    }
-}
-
-pub fn html_escape(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    html_escape_into(s, mut b)
-    b.to_str() ?? ""
-}
-
 priv fn tone_class(tone: syntax.Tone) -> str {
     match tone {
         .Plain => ""
@@ -107,17 +66,17 @@ pub fn highlight_code(lang: str, code: str) -> str {
         out.push_str("<pre><code")
         if !trimmed_lang.is_empty() {
             out.push_str(" class=\"language-")
-            html_escape_into(trimmed_lang, mut out)
+            marrow.util.html_escape_into(trimmed_lang, mut out)
             out.push_str("\"")
         }
         out.push_str(">")
-        html_escape_into(code, mut out)
+        marrow.util.html_escape_into(code, mut out)
         out.push_str("</code></pre>\n")
         return out.to_str() ?? ""
     }
 
     out.push_str("<pre class=\"marrow-code\"><code class=\"language-")
-    html_escape_into(trimmed_lang, mut out)
+    marrow.util.html_escape_into(trimmed_lang, mut out)
     out.push_str("\">")
 
     let lexer = syntax.start(norm)
@@ -142,7 +101,7 @@ pub fn highlight_code(lang: str, code: str) -> str {
         for sp in spans {
             if sp.start > cursor && sp.start <= line_str.len() {
                 let gap: view str = line_str[cursor..sp.start]
-                html_escape_into(gap.to_owned(), mut out)
+                marrow.util.html_escape_into(gap.to_owned(), mut out)
             }
             if sp.end > sp.start && sp.end <= line_str.len() {
                 let tok_view: view str = line_str[sp.start..sp.end]
@@ -151,17 +110,17 @@ pub fn highlight_code(lang: str, code: str) -> str {
                     out.push_str("<span class=\"tok-")
                     out.push_str(cls)
                     out.push_str("\">")
-                    html_escape_into(tok_view.to_owned(), mut out)
+                    marrow.util.html_escape_into(tok_view.to_owned(), mut out)
                     out.push_str("</span>")
                 } else {
-                    html_escape_into(tok_view.to_owned(), mut out)
+                    marrow.util.html_escape_into(tok_view.to_owned(), mut out)
                 }
                 cursor = sp.end
             }
         }
         if cursor < line_str.len() {
             let tail: view str = line_str[cursor..line_str.len()]
-            html_escape_into(tail.to_owned(), mut out)
+            marrow.util.html_escape_into(tail.to_owned(), mut out)
         }
         if has_nl {
             out.push_byte('\n')
@@ -181,11 +140,11 @@ pub fn plain_code(lang: str, code: str) -> str {
     out.push_str("<pre><code")
     if !trimmed_lang.is_empty() {
         out.push_str(" class=\"language-")
-        html_escape_into(trimmed_lang, mut out)
+        marrow.util.html_escape_into(trimmed_lang, mut out)
         out.push_str("\"")
     }
     out.push_str(">")
-    html_escape_into(code, mut out)
+    marrow.util.html_escape_into(code, mut out)
     out.push_str("</code></pre>\n")
     out.to_str() ?? ""
 }
@@ -374,7 +333,7 @@ pub fn highlight_code_meta(meta: CodeBlockMeta, code: str, highlight_enabled: bo
     let out = std.bytes.Bytes.with_capacity(code.len() + 128u64)
     if !meta.title.is_empty() {
         out.push_str("<figure class=\"code-block\"><figcaption class=\"code-title\">")
-        html_escape_into(meta.title, mut out)
+        marrow.util.html_escape_into(meta.title, mut out)
         out.push_str("</figcaption>")
     }
 
@@ -385,7 +344,7 @@ pub fn highlight_code_meta(meta: CodeBlockMeta, code: str, highlight_enabled: bo
     out.push_str("\"><code")
     if !trimmed_lang.is_empty() {
         out.push_str(" class=\"language-")
-        html_escape_into(trimmed_lang, mut out)
+        marrow.util.html_escape_into(trimmed_lang, mut out)
         out.push_str("\"")
     }
     out.push_str(">")
@@ -427,7 +386,7 @@ pub fn highlight_code_meta(meta: CodeBlockMeta, code: str, highlight_enabled: bo
             for sp in spans {
                 if sp.start > cursor && sp.start <= line_str.len() {
                     let gap: view str = line_str[cursor..sp.start]
-                    html_escape_into(gap.to_owned(), mut out)
+                    marrow.util.html_escape_into(gap.to_owned(), mut out)
                 }
                 if sp.end > sp.start && sp.end <= line_str.len() {
                     let tok_view: view str = line_str[sp.start..sp.end]
@@ -436,20 +395,20 @@ pub fn highlight_code_meta(meta: CodeBlockMeta, code: str, highlight_enabled: bo
                         out.push_str("<span class=\"tok-")
                         out.push_str(cls)
                         out.push_str("\">")
-                        html_escape_into(tok_view.to_owned(), mut out)
+                        marrow.util.html_escape_into(tok_view.to_owned(), mut out)
                         out.push_str("</span>")
                     } else {
-                        html_escape_into(tok_view.to_owned(), mut out)
+                        marrow.util.html_escape_into(tok_view.to_owned(), mut out)
                     }
                     cursor = sp.end
                 }
             }
             if cursor < line_str.len() {
                 let tail: view str = line_str[cursor..line_str.len()]
-                html_escape_into(tail.to_owned(), mut out)
+                marrow.util.html_escape_into(tail.to_owned(), mut out)
             }
         } else {
-            html_escape_into(line_str, mut out)
+            marrow.util.html_escape_into(line_str, mut out)
         }
 
         if wrap_lines {

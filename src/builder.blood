@@ -80,16 +80,7 @@ priv fn compute_config_hash(root: str, opts: BuildOptions) -> str needs { std.sy
         .None => "-"
     }
     let dev_s = if opts.dev_mode { "dev" } else { "prod" }
-    marrow.assets.hash_str_hex8("$raw|$min_s|$dr_s|$cp_s|$dev_s|${opts.out_dir_override}")
-}
-
-priv fn today_utc_iso(override_str: str) -> str needs { std.sys.Clock } {
-    if !override_str.is_empty() {
-        return override_str.clone()
-    }
-    let ts = std.sys.Clock.wall()
-    let dt = std.time.utc(ts)
-    std.time.format_date(dt.date)
+    marrow.util.hash_str_hex8("$raw|$min_s|$dr_s|$cp_s|$dev_s|${opts.out_dir_override}")
 }
 
 priv fn push_unique(mut list: Vec<str>, mut seen: Set<str>, item: str) {
@@ -100,8 +91,8 @@ priv fn push_unique(mut list: Vec<str>, mut seen: Set<str>, item: str) {
 }
 
 priv fn is_compressible_rel(rel: str) -> bool {
-    let (_, ext) = marrow.assets.split_ext(rel)
-    let lc = marrow.template.ascii_lower(ext)
+    let (_, ext) = marrow.util.split_ext(rel)
+    let lc = marrow.util.ascii_lower(ext)
     lc == "html" || lc == "css" || lc == "js" || lc == "svg" || lc == "xml" || lc == "json" || lc == "txt"
 }
 
@@ -126,7 +117,7 @@ priv fn emit_precompressed_outputs(out_dir: str, mut reg: marrow.assets.AssetReg
     if candidates.is_empty() {
         return
     }
-    candidates.sort_by { a, b => marrow.value.cmp_str(a, b) }
+    candidates.sort_by { a, b => marrow.util.cmp_str(a, b) }
 
     let items: Vec<CompressItem> = []
     for rel in candidates {
@@ -258,20 +249,6 @@ priv fn normalize_bundle_rel(raw: str) -> Option<str> {
     .Some(move clean)
 }
 
-priv fn extract_html_attr(tag: str, name: str) -> Option<str> {
-    let needle_dq = " $name=\""
-    let found_dq: Option<u64> = try { .Some(tag.find(needle_dq)?) } catch { std.NotFound { .. } => .None }
-    if found_dq is .Some(at) {
-        let vs = at + needle_dq.len()
-        let end_opt: Option<u64> = try { .Some(tag.find_from("\"", vs)?) } catch { std.NotFound { .. } => .None }
-        if end_opt is .Some(ve) {
-            let v: view str = tag[vs..ve]
-            return .Some(v.to_owned())
-        }
-    }
-    .None
-}
-
 /// Rewrites relative `<img src="./diagram.png" ... />` and `href="./file.pdf"` / `src="./icon.svg"`
 /// inside a leaf page bundle into `<marrow:image>` / `<marrow:asset>` directives targeting `@content/<bundle_dir>/<rel>`.
 priv fn rewrite_bundle_html(html: str, page: marrow.router.PageEntry) -> str {
@@ -314,12 +291,12 @@ priv fn rewrite_bundle_html(html: str, page: marrow.router.PageEntry) -> str {
 
         if tag_s.starts_with("<img ") {
             let replaced = false
-            if extract_html_attr(tag_s, "src") is .Some(raw_src) {
+            if marrow.util.extract_html_attr(tag_s, "src") is .Some(raw_src) {
                 if normalize_bundle_rel(raw_src) is .Some(rel) {
                     if img_set.contains(rel) {
-                        let alt = extract_html_attr(tag_s, "alt") ?? ""
-                        let title = extract_html_attr(tag_s, "title") ?? ""
-                        let cls = extract_html_attr(tag_s, "class") ?? ""
+                        let alt = marrow.util.extract_html_attr(tag_s, "alt") ?? ""
+                        let title = marrow.util.extract_html_attr(tag_s, "title") ?? ""
+                        let cls = marrow.util.extract_html_attr(tag_s, "class") ?? ""
                         out.push_str("<marrow:image src=\"@content/")
                         out.push_str(page.bundle_dir)
                         out.push_byte('/')
@@ -354,7 +331,7 @@ priv fn rewrite_bundle_html(html: str, page: marrow.router.PageEntry) -> str {
             }
         } else if tag_s.starts_with("<a ") {
             let replaced = false
-            if extract_html_attr(tag_s, "href") is .Some(raw_href) {
+            if marrow.util.extract_html_attr(tag_s, "href") is .Some(raw_href) {
                 if normalize_bundle_rel(raw_href) is .Some(rel) {
                     if other_set.contains(rel) {
                         let target_attr = "href=\"$raw_href\""
@@ -780,11 +757,11 @@ priv fn resolve_page_directives(
                 } else if mode == "rel" {
                     og.url
                 } else if mode == "img" {
-                    let alt_esc = marrow.highlight.html_escape(d.get_attr("alt") ?? page.title)
-                    let u_esc = marrow.highlight.html_escape(og.url)
+                    let alt_esc = marrow.util.html_escape(d.get_attr("alt") ?? page.title)
+                    let u_esc = marrow.util.html_escape(og.url)
                     "<img src=\"$u_esc\" width=\"${og.width}\" height=\"${og.height}\" alt=\"$alt_esc\" />"
                 } else {
-                    let u_esc = marrow.highlight.html_escape(og.abs_url)
+                    let u_esc = marrow.util.html_escape(og.abs_url)
                     "<meta property=\"og:image\" content=\"$u_esc\" />"
                 }
             } else {
@@ -842,7 +819,7 @@ priv fn run_build_core(
     }
 
     let cfg_hash = compute_config_hash(opts.root, opts)
-    let today = today_utc_iso(opts.today_override)
+    let today = marrow.util.today_utc_iso(opts.today_override)
 
     // 2. Load data, routes, layouts & partials
     let data_res = try {
@@ -892,7 +869,7 @@ priv fn run_build_core(
             routes.pages[i].reading_time = marrow.markdown.reading_time_minutes(wc)
             continue
         }
-        let bhash = marrow.assets.hash_str_hex8(routes.pages[i].body)
+        let bhash = marrow.util.hash_str_hex8(routes.pages[i].body)
         match marrow.markdown.load_md_cache(reg.cache_dir, bhash, md_opts) {
             .Some(cached) => {
                 routes.pages[i].toc = cached.toc.clone()
@@ -1013,7 +990,7 @@ priv fn run_build_core(
                 }
             }
         }
-        let body_hash = marrow.assets.hash_str_hex8(page.body)
+        let body_hash = marrow.util.hash_str_hex8(page.body)
         let cached_md: Option<marrow.markdown.MarkdownResult> = pre_md_by_url.remove(page.url_path)
         work_items.push(PageRenderWork {
             page_idx: p_idx,
@@ -1073,7 +1050,7 @@ priv fn run_build_core(
 
         // Emit co-located non-image bundle assets alongside the page and track bundle deps
         if !page.bundle_assets.is_empty() {
-            let page_out_dir = marrow.assets.dirname_of(page.out_rel)
+            let page_out_dir = marrow.util.dirname_of(page.out_rel)
             for ba in page.bundle_assets {
                 push_unique(mut asset_deps, mut asset_deps_seen, ba.abs_path.clone())
                 if !ba.is_image {
@@ -1118,7 +1095,7 @@ priv fn run_build_core(
         }
 
         let html_bytes = std.bytes.of_str(final_html)
-        let out_hash = marrow.assets.hash_bytes_hex8(html_bytes.view_of())
+        let out_hash = marrow.util.hash_bytes_hex8(html_bytes.view_of())
 
         // Skip rewriting unchanged output file when content hash matches previous manifest & file exists
         let skip_write = match prev_records_by_url.get_view(page.url_path) {
@@ -1149,7 +1126,7 @@ priv fn run_build_core(
             source_path: page.source_path.clone(),
             out_rel: page.out_rel.clone(),
             url_path: page.url_path.clone(),
-            frontmatter_hash: marrow.assets.hash_str_hex8(page.raw_frontmatter),
+            frontmatter_hash: marrow.util.hash_str_hex8(page.raw_frontmatter),
             body_hash: move ro.body_hash,
             output_hash: move out_hash,
             checked_layouts: move ro.checked_layouts,
@@ -1237,7 +1214,7 @@ priv fn run_build_core(
     for o in reg.outputs.items_view() {
         out_list.push(o.clone())
     }
-    out_list.sort_by { a, b => marrow.value.cmp_str(a, b) }
+    out_list.sort_by { a, b => marrow.util.cmp_str(a, b) }
 
     // Optional strict link & fragment validation
     if opts.strict {
@@ -1265,7 +1242,7 @@ priv fn run_build_core(
             }
         }
     }
-    css_urls.sort_by { a, b => marrow.value.cmp_str(a, b) }
+    css_urls.sort_by { a, b => marrow.util.cmp_str(a, b) }
 
     let manifest = marrow.graph.BuildManifest {
         version: 1u64,
@@ -1494,14 +1471,14 @@ pub fn new_content(opts: NewOptions) -> str needs { std.sys.Fs, std.sys.Clock } 
     }
 
     let (rel_file, slug_src) = if raw.ends_with(".md") || raw.ends_with(".markdown") || raw.ends_with(".hbs") || raw.ends_with(".html") {
-        let base = marrow.assets.basename_of(raw)
-        let (stem, _) = marrow.assets.split_ext(base)
+        let base = marrow.util.basename_of(raw)
+        let (stem, _) = marrow.util.split_ext(base)
         (raw.clone(), move stem)
     } else {
-        ("$raw.md", marrow.assets.basename_of(raw))
+        ("$raw.md", marrow.util.basename_of(raw))
     }
 
-    let dir_part = marrow.assets.dirname_of(rel_file)
+    let dir_part = marrow.util.dirname_of(rel_file)
     let section = if dir_part.is_empty() {
         ""
     } else {
@@ -1530,7 +1507,7 @@ pub fn new_content(opts: NewOptions) -> str needs { std.sys.Fs, std.sys.Clock } 
     } else {
         humanize_slug(slug_src)
     }
-    let today = today_utc_iso(opts.today_override)
+    let today = marrow.util.today_utc_iso(opts.today_override)
 
     // Archetype resolution: archetypes/<section>.md -> archetypes/default.md -> built-in fallback
     let archetype_tpl: str = ""
@@ -1568,7 +1545,7 @@ pub fn new_content(opts: NewOptions) -> str needs { std.sys.Fs, std.sys.Clock } 
         section: move section,
     }
     let rendered = apply_archetype_vars(archetype_tpl, vars)
-    let parent = marrow.assets.dirname_of(out_path)
+    let parent = marrow.util.dirname_of(out_path)
     if !parent.is_empty() {
         try {
             std.sys.Fs.make_dir_all(parent)?

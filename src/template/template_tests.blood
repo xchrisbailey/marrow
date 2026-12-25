@@ -127,8 +127,8 @@ test "cyclic partial include fails cleanly" {
 }
 
 test "rfc822 and rfc3339 date filters" {
-    assert format_rfc822("2026-12-16") == "Wed, 16 Dec 2026 00:00:00 GMT"
-    assert format_rfc3339("2026-12-16") == "2026-12-16T00:00:00Z"
+    assert marrow.util.format_rfc822("2026-12-16") == "Wed, 16 Dec 2026 00:00:00 GMT"
+    assert marrow.util.format_rfc3339("2026-12-16") == "2026-12-16T00:00:00Z"
 }
 
 test "block partials expose children and slot alongside self-closing partials" {

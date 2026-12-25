@@ -41,7 +41,7 @@ priv fn ext_to_mime(ext: str) -> str {
 }
 
 priv fn normalize_format(name: str, orig_ext: str) -> str {
-    let lc = marrow.template.ascii_lower(name.trim())
+    let lc = marrow.util.ascii_lower(name.trim())
     if lc == "original" || lc.is_empty() {
         return orig_ext.clone()
     }
@@ -346,7 +346,7 @@ priv fn save_image_meta(
     }
     let _ = try {
         std.sys.Fs.make_dir_all(img_cache_dir)?
-        write_fast_bytes(meta_path, mb.view_of())?
+        marrow.util.write_fast_bytes(meta_path, mb.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -453,7 +453,7 @@ priv fn encode_external_image(
     let in_path = std.path.join(tmp_dir, "tmp-$tag.png")
     let out_path = std.path.join(tmp_dir, "tmp-$tag.$fmt")
     let wrote = try {
-        write_fast_bytes(in_path, png_bytes.view_of())?
+        marrow.util.write_fast_bytes(in_path, png_bytes.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -542,11 +542,11 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
         } catch {
             std.sys.IoError { .. } => fail AssetError { asset: req.src_rel.clone(), message: "image not found at '$abs'" }
         }
-        let source_hash = hash_bytes_hex8(raw_bytes.view_of())
+        let source_hash = marrow.util.hash_bytes_hex8(raw_bytes.view_of())
         let meta_path = std.path.join(img_cache_dir, "$source_hash.meta")
         let meta = load_image_meta(meta_path)
-        let base = basename_of(req.src_rel)
-        let (stem, _) = split_ext(base)
+        let base = marrow.util.basename_of(req.src_rel)
+        let (stem, _) = marrow.util.split_ext(base)
 
         let p_idx = prepared.len()
         let needs_decode = !meta.loaded || (req.needs_placeholder && meta.dom_color.is_empty())
@@ -912,7 +912,7 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
                 let s_idx = encode_jobs[ei].slot_idx
                 let cache_path = prepared[p_idx].slots[s_idx].cache_path.clone()
                 let _ = try {
-                    write_fast_bytes(cache_path, enc.view_of())?
+                    marrow.util.write_fast_bytes(cache_path, enc.view_of())?
                     true
                 } catch {
                     std.sys.IoError { .. } => false
@@ -952,7 +952,7 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
             if final_enc_opt is .Some(enc) {
                 let cache_path = prepared[p_idx].slots[s_idx].cache_path.clone()
                 let _ = try {
-                    write_fast_bytes(cache_path, enc.view_of())?
+                    marrow.util.write_fast_bytes(cache_path, enc.view_of())?
                     true
                 } catch {
                     std.sys.IoError { .. } => false
@@ -979,13 +979,13 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
                     height: th,
                     format: fmt.clone(),
                     mime: ext_to_mime(fmt),
-                    url: marrow.config.prefix_base_path(reg.base_path, "/$out_rel"),
+                    url: marrow.util.prefix_base_path(reg.base_path, "/$out_rel"),
                     out_rel: move out_rel,
                 })
                 continue
             }
             if prepared[p_idx].slots[s_idx].encoded is .Some(enc_bytes) {
-                let vhash = hash_bytes_hex8(enc_bytes.view_of())
+                let vhash = marrow.util.hash_bytes_hex8(enc_bytes.view_of())
                 let vkey = prepared[p_idx].slots[s_idx].vkey.clone()
                 if match prepared[p_idx].variant_hashes.get_view(vkey) { .Some(old_vh) => old_vh != vhash, .None => true } {
                     prepared[p_idx].variant_hashes.insert(move vkey, vhash.clone())
@@ -999,7 +999,7 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
                     height: th,
                     format: fmt.clone(),
                     mime: ext_to_mime(fmt),
-                    url: marrow.config.prefix_base_path(reg.base_path, "/$out_rel"),
+                    url: marrow.util.prefix_base_path(reg.base_path, "/$out_rel"),
                     out_rel: move out_rel,
                 })
             }
@@ -1096,7 +1096,7 @@ pub fn render_picture_html(proc: ProcessedImage, attrs: [marrow.directives.Attr]
     let decoding = find_attr(attrs, "decoding") ?? "async"
     let fetchpriority = find_attr(attrs, "fetchpriority") ?? ""
     let cls = find_attr(attrs, "class") ?? ""
-    let placeholder = marrow.template.ascii_lower((find_attr(attrs, "placeholder") ?? "").trim())
+    let placeholder = marrow.util.ascii_lower((find_attr(attrs, "placeholder") ?? "").trim())
     let extra_style = find_attr(attrs, "style") ?? ""
 
     let ph_style = if placeholder == "blur" && !proc.lqip_grid.is_empty() {
@@ -1168,7 +1168,7 @@ pub fn render_picture_html(proc: ProcessedImage, attrs: [marrow.directives.Attr]
             out.push_str("\"")
             if !sizes.is_empty() {
                 out.push_str(" sizes=\"")
-                marrow.highlight.html_escape_into(sizes, mut out)
+                marrow.util.html_escape_into(sizes, mut out)
                 out.push_str("\"")
             }
             out.push_str(" />")
@@ -1194,31 +1194,31 @@ pub fn render_picture_html(proc: ProcessedImage, attrs: [marrow.directives.Attr]
     }
     if !sizes.is_empty() {
         out.push_str(" sizes=\"")
-        marrow.highlight.html_escape_into(sizes, mut out)
+        marrow.util.html_escape_into(sizes, mut out)
         out.push_str("\"")
     }
     out.push_str(" alt=\"")
-    marrow.highlight.html_escape_into(alt, mut out)
+    marrow.util.html_escape_into(alt, mut out)
     out.push_str("\"")
     if !cls.is_empty() {
         out.push_str(" class=\"")
-        marrow.highlight.html_escape_into(cls, mut out)
+        marrow.util.html_escape_into(cls, mut out)
         out.push_str("\"")
     }
     if !combined_style.is_empty() {
         out.push_str(" style=\"")
-        marrow.highlight.html_escape_into(combined_style, mut out)
+        marrow.util.html_escape_into(combined_style, mut out)
         out.push_str("\"")
     }
     if !fetchpriority.is_empty() {
         out.push_str(" fetchpriority=\"")
-        marrow.highlight.html_escape_into(fetchpriority, mut out)
+        marrow.util.html_escape_into(fetchpriority, mut out)
         out.push_str("\"")
     }
     out.push_str(" loading=\"")
-    marrow.highlight.html_escape_into(loading, mut out)
+    marrow.util.html_escape_into(loading, mut out)
     out.push_str("\" decoding=\"")
-    marrow.highlight.html_escape_into(decoding, mut out)
+    marrow.util.html_escape_into(decoding, mut out)
     out.push_str("\" width=\"")
     out.push_u64(proc.orig_width.to_u64())
     out.push_str("\" height=\"")

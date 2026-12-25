@@ -130,7 +130,7 @@ priv fn rewrite_css_urls(mut reg: AssetRegistry, css: str, css_dir: str, mut dep
             out.push_str(orig)
         } else {
             let (clean_rel, suffix) = split_url_suffix(raw_url)
-            let resolved = resolve_rel_path(css_dir, clean_rel)
+            let resolved = marrow.util.resolve_rel_path(css_dir, clean_rel)
             let emitted = emit_static_asset(mut reg, resolved)?
             for d in emitted.deps {
                 deps.push(d.clone())
@@ -161,7 +161,7 @@ priv fn inline_css_rec(mut reg: AssetRegistry, src_rel: str, mut stack: Vec<str>
     deps.push(move abs)
     stack.push(src_rel.clone())
 
-    let css_dir = dirname_of(src_rel)
+    let css_dir = marrow.util.dirname_of(src_rel)
     let n = text.len()
     let i = 0u64
     let seg_start = 0u64
@@ -186,7 +186,7 @@ priv fn inline_css_rec(mut reg: AssetRegistry, src_rel: str, mut stack: Vec<str>
                         let rewritten = rewrite_css_urls(mut reg, chunk.to_owned(), css_dir, mut deps)?
                         out.push_str(rewritten)
                     }
-                    let next_rel = resolve_rel_path(css_dir, imp_path)
+                    let next_rel = marrow.util.resolve_rel_path(css_dir, imp_path)
                     inline_css_rec(mut reg, next_rel, mut stack, mut deps, mut out)?
                     out.push_byte('\n')
                     i = end_pos
@@ -297,7 +297,7 @@ pub fn bundle_css(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { 
     let bundled = raw.to_str() ?? ""
     let final_css = if reg.minify { minify_css(bundled) } else { bundled }
     let final_bytes = std.bytes.of_str(final_css)
-    let hash8 = hash_bytes_hex8(final_bytes.view_of())
+    let hash8 = marrow.util.hash_bytes_hex8(final_bytes.view_of())
     let out_rel = hashed_filename(src_rel, hash8)
     write_hashed_output_if_missing(reg.out_dir, out_rel, final_bytes.view_of())?
     reg.outputs.insert(out_rel.clone())
@@ -305,7 +305,7 @@ pub fn bundle_css(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { 
     let asset = EmittedAsset {
         src_rel: src_rel.clone(),
         out_rel: out_rel.clone(),
-        url: marrow.config.prefix_base_path(reg.base_path, "/$out_rel"),
+        url: marrow.util.prefix_base_path(reg.base_path, "/$out_rel"),
         hash8: move hash8,
         deps: move deps,
     }

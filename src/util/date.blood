@@ -1,0 +1,114 @@
+namespace marrow.util
+
+priv fn parse_ymd(date_str: str) -> Option<(i64, i64, i64)> {
+    let t = date_str.trim()
+    if t.len() < 10u64 {
+        return .None
+    }
+    if t.byte(4u64) != '-' || t.byte(7u64) != '-' {
+        return .None
+    }
+    let yv: view str = t[0..4]
+    let mv: view str = t[5..7]
+    let dv: view str = t[8..10]
+    let y = try { std.num.parse_i64(yv.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let m = try { std.num.parse_i64(mv.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let d = try { std.num.parse_i64(dv.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if m < 1 || m > 12 || d < 1 || d > 31 {
+        return .None
+    }
+    .Some((y, m, d))
+}
+
+/// Sakamoto's algorithm: 0 = Sun, 1 = Mon, ..., 6 = Sat
+priv fn day_of_week(y: i64, m: i64, d: i64) -> i64 {
+    let t = [0i64, 3i64, 2i64, 5i64, 0i64, 3i64, 5i64, 1i64, 4i64, 6i64, 2i64, 4i64]
+    let yr = if m < 3 { y - 1 } else { y }
+    let idx = (m - 1).to_u64()
+    let raw = (yr + yr / 4 - yr / 100 + yr / 400 + t[idx] + d) % 7
+    if raw < 0 { raw + 7 } else { raw }
+}
+
+priv fn pad2(n: i64) -> str {
+    let s: str = ""
+    if n < 10 && n >= 0 {
+        s.push("0")
+    }
+    std.text.push_i64(mut s, n)
+    s
+}
+
+/// Formats an ISO date (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`) as RFC-822 for RSS 2.0.
+pub fn format_rfc822(date_str: str) -> str {
+    let .Some((y, m, d)) = parse_ymd(date_str) else {
+        return date_str.clone()
+    }
+    let dows = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let mons = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let dow = dows[day_of_week(y, m, d).to_u64()]
+    let mon = mons[(m - 1).to_u64()]
+    let dd = pad2(d)
+    let ys: str = ""
+    std.text.push_i64(mut ys, y)
+    "$dow, $dd $mon $ys 00:00:00 GMT"
+}
+
+/// Formats an ISO date (`YYYY-MM-DD`) as RFC-3339 (`YYYY-MM-DDT00:00:00Z`) for Atom 1.0.
+pub fn format_rfc3339(date_str: str) -> str {
+    let t = date_str.trim()
+    if t.contains("T") {
+        return t
+    }
+    let .Some((y, m, d)) = parse_ymd(t) else {
+        return t
+    }
+    let ys: str = ""
+    std.text.push_i64(mut ys, y)
+    let mm = pad2(m)
+    let dd = pad2(d)
+    "$ys-$mm-${dd}T00:00:00Z"
+}
+
+pub fn format_iso_date(date_str: str) -> str {
+    let t = date_str.trim()
+    if t.len() >= 10u64 && t.byte(4u64) == '-' && t.byte(7u64) == '-' {
+        let v: view str = t[0..10]
+        return v.to_owned()
+    }
+    t
+}
+
+pub fn is_valid_iso_date(s: str) -> bool {
+    let t = s.trim()
+    if t.len() < 10u64 {
+        return false
+    }
+    for i in [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 8u64, 9u64] {
+        let ch = t.byte(i)
+        if ch < '0' || ch > '9' {
+            return false
+        }
+    }
+    if t.byte(4u64) != '-' || t.byte(7u64) != '-' {
+        return false
+    }
+    let m = ((t.byte(5u64) - '0').to_u64() * 10u64) + (t.byte(6u64) - '0').to_u64()
+    let d = ((t.byte(8u64) - '0').to_u64() * 10u64) + (t.byte(9u64) - '0').to_u64()
+    if m < 1u64 || m > 12u64 || d < 1u64 || d > 31u64 {
+        return false
+    }
+    if t.len() == 10u64 {
+        return true
+    }
+    let sep = t.byte(10u64)
+    sep == 'T' || sep == 't' || sep == ' '
+}
+
+pub fn today_utc_iso(override_str: str) -> str needs { std.sys.Clock } {
+    if !override_str.is_empty() {
+        return override_str.clone()
+    }
+    let ts = std.sys.Clock.wall()
+    let dt = std.time.utc(ts)
+    std.time.format_date(dt.date)
+}

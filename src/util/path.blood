@@ -1,0 +1,139 @@
+namespace marrow.util
+
+pub fn basename_of(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' {
+            let v: view str = path[(i + 1u64)..n]
+            return v.to_owned()
+        }
+    }
+    path.clone()
+}
+
+pub fn dirname_of(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' {
+            let v: view str = path[0..i]
+            return v.to_owned()
+        }
+    }
+    ""
+}
+
+pub fn split_ext(name: str) -> (str, str) {
+    let n = name.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == '.' {
+            let stem: view str = name[0..i]
+            let ext: view str = name[(i + 1u64)..n]
+            return (stem.to_owned(), ext.to_owned())
+        }
+    }
+    (name.clone(), "")
+}
+
+pub fn resolve_rel_path(base_dir: str, rel: str) -> str {
+    let combined = if base_dir.is_empty() {
+        rel.clone()
+    } else {
+        "$base_dir/$rel"
+    }
+    let parts = combined.split("/")
+    let stack: Vec<str> = []
+    for p in parts {
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if p == ".." {
+            if !stack.is_empty() {
+                stack.truncate(stack.len() - 1u64)
+            }
+        } else {
+            stack.push(p.clone())
+        }
+    }
+    std.text.join(stack, "/")
+}
+
+pub fn normalize_site_url(url: str) -> str {
+    if url.is_empty() {
+        return ""
+    }
+    if url.ends_with("/") {
+        url.clone()
+    } else {
+        "$url/"
+    }
+}
+
+pub fn normalize_base_path(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || t == "/" {
+        return ""
+    }
+    let with_lead = if t.starts_with("/") { t.clone() } else { "/$t" }
+    let end = with_lead.len()
+    while end > 1u64 && with_lead.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end <= 1u64 {
+        return ""
+    }
+    let v: view str = with_lead[0..end]
+    v.to_owned()
+}
+
+pub fn prefix_base_path(base_path: str, path: str) -> str {
+    if base_path.is_empty() {
+        return path.clone()
+    }
+    if path == base_path || path.starts_with("$base_path/") {
+        return path.clone()
+    }
+    if path.starts_with("/") {
+        "$base_path$path"
+    } else {
+        "$base_path/$path"
+    }
+}
+
+pub fn join_site_url(site_url: str, url_path: str) -> str {
+    let base = normalize_site_url(site_url)
+    if base.is_empty() {
+        return url_path.clone()
+    }
+    let stripped: view str = base[0..(base.len() - 1u64)]
+    if url_path.starts_with("/") {
+        "$stripped$url_path"
+    } else {
+        "$stripped/$url_path"
+    }
+}
+
+pub fn join_site_path(site_url: str, base_path: str, path: str) -> str {
+    let prefixed = prefix_base_path(base_path, path)
+    let base = normalize_site_url(site_url)
+    if base.is_empty() {
+        return prefixed
+    }
+    let stripped: view str = base[0..(base.len() - 1u64)]
+    // Avoid double-prefixing if site.url already ends with base_path
+    let eff_path = if !base_path.is_empty() && stripped.ends_with(base_path) {
+        path.clone()
+    } else {
+        move prefixed
+    }
+    if eff_path.starts_with("/") {
+        "$stripped$eff_path"
+    } else {
+        "$stripped/$eff_path"
+    }
+}

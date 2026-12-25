@@ -45,8 +45,8 @@ pub fn parse_ipv4(host: str) -> u32 {
 }
 
 pub fn mime_for_path(path: str) -> str {
-    let (_, ext) = marrow.assets.split_ext(path)
-    let lc = marrow.template.ascii_lower(ext)
+    let (_, ext) = marrow.util.split_ext(path)
+    let lc = marrow.util.ascii_lower(ext)
     if lc == "html" || lc == "htm" { "text/html; charset=utf-8" }
     else if lc == "css" { "text/css; charset=utf-8" }
     else if lc == "js" || lc == "mjs" { "text/javascript; charset=utf-8" }
@@ -168,7 +168,7 @@ pub fn DevHandler.new(move files: Map<str, Vec<u8>>, spa_fallback: bool = false)
 }
 
 pub fn looks_like_asset_path(req_path: str) -> bool {
-    let base = marrow.assets.basename_of(req_path)
+    let base = marrow.util.basename_of(req_path)
     base.contains(".")
 }
 

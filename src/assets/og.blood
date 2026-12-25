@@ -9,19 +9,6 @@ pub struct OgImageResult {
     pub deps: Vec<str>
 }
 
-priv fn join_site_abs_url(site_url: str, url_path: str) -> str {
-    let base = marrow.config.normalize_site_url(site_url)
-    if base.is_empty() {
-        return url_path.clone()
-    }
-    let stripped: view str = base[0..(base.len() - 1u64)]
-    if url_path.starts_with("/") {
-        "$stripped$url_path"
-    } else {
-        "$stripped/$url_path"
-    }
-}
-
 priv fn parse_dim_u64(raw: Option<str>, fallback: u64) -> u64 {
     let .Some(s) = raw else { return fallback }
     let parsed: Option<u64> = try {
@@ -125,7 +112,7 @@ pub fn generate_og_image(
     }
 
     let svg_bytes = std.bytes.of_str(rendered_svg)
-    let key_str = "${hash_bytes_hex8(svg_bytes.view_of())}-${width}x${height}"
+    let key_str = "${marrow.util.hash_bytes_hex8(svg_bytes.view_of())}-${width}x${height}"
     let og_cache_dir = std.path.join(reg.cache_dir, "og")
     let cache_path = std.path.join(og_cache_dir, "$key_str.png")
 
@@ -163,7 +150,7 @@ pub fn generate_og_image(
             }
             let _ = try {
                 std.sys.Fs.make_dir_all(og_cache_dir)?
-                write_fast_bytes(cache_path, encoded.view_of())?
+                marrow.util.write_fast_bytes(cache_path, encoded.view_of())?
                 true
             } catch {
                 std.sys.IoError { .. } => false
@@ -172,17 +159,17 @@ pub fn generate_og_image(
         }
     }
 
-    let base = basename_of(template_name)
-    let (stem, _) = split_ext(base)
-    let clean_stem = marrow.markdown.slugify_heading(stem)
+    let base = marrow.util.basename_of(template_name)
+    let (stem, _) = marrow.util.split_ext(base)
+    let clean_stem = marrow.util.slugify_heading(stem)
     let eff_stem = if clean_stem.is_empty() { "og" } else { move clean_stem }
-    let png_hash = hash_bytes_hex8(png_bytes.view_of())
+    let png_hash = marrow.util.hash_bytes_hex8(png_bytes.view_of())
     let out_rel = "og-$eff_stem.$png_hash.png"
     write_hashed_output_if_missing(reg.out_dir, out_rel, png_bytes.view_of())?
     reg.outputs.insert(out_rel.clone())
 
-    let rel_url = marrow.config.prefix_base_path(reg.base_path, "/$out_rel")
-    let abs_url = join_site_abs_url(site_url, rel_url)
+    let rel_url = marrow.util.prefix_base_path(reg.base_path, "/$out_rel")
+    let abs_url = marrow.util.join_site_url(site_url, rel_url)
 
     OgImageResult {
         url: move rel_url,

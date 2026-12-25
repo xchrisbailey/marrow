@@ -21,23 +21,6 @@ priv fn should_skip_name(name: str) -> bool {
     name.is_empty() || name.starts_with(".") || name.starts_with("_")
 }
 
-priv fn split_ext(name: str) -> (str, str) {
-    let n = name.len()
-    let i = n
-    loop {
-        if i == 0 {
-            return (name.clone(), "")
-        }
-        i -= 1
-        if name.byte(i) == '.' {
-            let stem: view str = name[0..i]
-            let ext: view str = name[(i + 1)..n]
-            return (stem.to_owned(), ext.to_owned())
-        }
-    }
-    (name.clone(), "")
-}
-
 priv fn load_dir_rec(dir: str, mut files: Vec<str>) -> marrow.value.Value needs { std.sys.Fs } fails { DataError } {
     let raw_entries = try {
         std.sys.Fs.list(dir)?
@@ -56,7 +39,7 @@ priv fn load_dir_rec(dir: str, mut files: Vec<str>) -> marrow.value.Value needs 
         is_dirs.insert(ent.name.clone(), is_d)
         names.push(ent.name.clone())
     }
-    names.sort_by { a, b => marrow.value.cmp_str(a, b) }
+    names.sort_by { a, b => marrow.util.cmp_str(a, b) }
 
     let out_entries: Vec<marrow.value.Entry> = []
     for name in names {
@@ -66,7 +49,7 @@ priv fn load_dir_rec(dir: str, mut files: Vec<str>) -> marrow.value.Value needs 
             let child = load_dir_rec(full, mut files)?
             marrow.value.entries_set(mut out_entries, name.clone(), move child)
         } else {
-            let (stem, ext) = split_ext(name)
+            let (stem, ext) = marrow.util.split_ext(name)
             if ext == "json" || ext == "yaml" || ext == "yml" || ext == "toml" {
                 let text = try {
                     std.sys.Fs.read_text(full)?

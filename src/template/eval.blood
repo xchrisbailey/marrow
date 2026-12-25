@@ -961,7 +961,7 @@ priv fn render_nodes(
                     if raw {
                         out.push_str(locals.page_content)
                     } else {
-                        marrow.highlight.html_escape_into(locals.page_content, mut out)
+                        marrow.util.html_escape_into(locals.page_content, mut out)
                     }
                 } else if is_pure_path(expr) {
                     record_path_deps(expr, mut st)

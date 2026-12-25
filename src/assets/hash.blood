@@ -61,69 +61,9 @@ pub fn new_registry(root: str, cfg: marrow.config.Config) -> AssetRegistry {
     }
 }
 
-pub fn hash_bytes_hex8(bytes: [u8]) -> str {
-    let h = std.hash.xxh64(bytes, 0u64)
-    let digits = "0123456789abcdef"
-    let b = std.bytes.Bytes.with_capacity(8u64)
-    let shift = 28u64
-    for _ in 0u64..8u64 {
-        let nib = (h >> shift) & 0xfu64
-        b.push_byte(digits.byte(nib))
-        if shift >= 4u64 {
-            shift -= 4u64
-        }
-    }
-    b.to_str() ?? "00000000"
-}
-
-pub fn hash_str_hex8(s: str) -> str {
-    let b = std.bytes.of_str(s)
-    hash_bytes_hex8(b.view_of())
-}
-
-pub fn basename_of(path: str) -> str {
-    let n = path.len()
-    let i = n
-    while i > 0u64 {
-        i -= 1u64
-        if path.byte(i) == '/' {
-            let v: view str = path[(i + 1u64)..n]
-            return v.to_owned()
-        }
-    }
-    path.clone()
-}
-
-pub fn dirname_of(path: str) -> str {
-    let n = path.len()
-    let i = n
-    while i > 0u64 {
-        i -= 1u64
-        if path.byte(i) == '/' {
-            let v: view str = path[0..i]
-            return v.to_owned()
-        }
-    }
-    ""
-}
-
-pub fn split_ext(name: str) -> (str, str) {
-    let n = name.len()
-    let i = n
-    while i > 0u64 {
-        i -= 1u64
-        if name.byte(i) == '.' {
-            let stem: view str = name[0..i]
-            let ext: view str = name[(i + 1u64)..n]
-            return (stem.to_owned(), ext.to_owned())
-        }
-    }
-    (name.clone(), "")
-}
-
 pub fn hashed_filename(src_rel: str, hash8: str) -> str {
-    let base = basename_of(src_rel)
-    let (stem, ext) = split_ext(base)
+    let base = marrow.util.basename_of(src_rel)
+    let (stem, ext) = marrow.util.split_ext(base)
     if ext.is_empty() {
         "$stem.$hash8"
     } else {
@@ -131,38 +71,9 @@ pub fn hashed_filename(src_rel: str, hash8: str) -> str {
     }
 }
 
-pub fn resolve_rel_path(base_dir: str, rel: str) -> str {
-    let combined = if base_dir.is_empty() {
-        rel.clone()
-    } else {
-        "$base_dir/$rel"
-    }
-    let parts = combined.split("/")
-    let stack: Vec<str> = []
-    for p in parts {
-        if p.is_empty() || p == "." {
-            continue
-        }
-        if p == ".." {
-            if !stack.is_empty() {
-                stack.truncate(stack.len() - 1u64)
-            }
-        } else {
-            stack.push(p.clone())
-        }
-    }
-    std.text.join(stack, "/")
-}
-
-pub fn write_fast_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Truncate)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, bytes)?
-}
-
 pub fn write_output_bytes(out_dir: str, out_rel: str, bytes: [u8]) needs { std.sys.Fs } fails { AssetError } {
     let full = std.path.join(out_dir, out_rel)
-    let parent = dirname_of(full)
+    let parent = marrow.util.dirname_of(full)
     if !parent.is_empty() {
         try {
             std.sys.Fs.make_dir_all(parent)?
@@ -171,7 +82,7 @@ pub fn write_output_bytes(out_dir: str, out_rel: str, bytes: [u8]) needs { std.s
         }
     }
     try {
-        write_fast_bytes(full, bytes)?
+        marrow.util.write_fast_bytes(full, bytes)?
     } catch {
         std.sys.IoError { .. } => fail AssetError { asset: out_rel.clone(), message: "failed to write output file '$full'" }
     }
@@ -216,7 +127,7 @@ pub fn emit_static_asset(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset n
     } catch {
         std.sys.IoError { .. } => fail AssetError { asset: src_rel.clone(), message: "asset not found at '$abs'" }
     }
-    let hash8 = hash_bytes_hex8(bytes.view_of())
+    let hash8 = marrow.util.hash_bytes_hex8(bytes.view_of())
     let out_rel = hashed_filename(src_rel, hash8)
     write_hashed_output_if_missing(reg.out_dir, out_rel, bytes.view_of())?
     reg.outputs.insert(out_rel.clone())
@@ -224,7 +135,7 @@ pub fn emit_static_asset(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset n
     let asset = EmittedAsset {
         src_rel: src_rel.clone(),
         out_rel: out_rel.clone(),
-        url: marrow.config.prefix_base_path(reg.base_path, "/$out_rel"),
+        url: marrow.util.prefix_base_path(reg.base_path, "/$out_rel"),
         hash8: move hash8,
         deps: [move abs],
     }

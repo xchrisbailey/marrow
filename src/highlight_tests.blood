@@ -1,9 +1,5 @@
 namespace marrow.highlight
 
-test "html_escape handles all special characters" {
-    assert html_escape("<a href=\"x\" & 'y'>") == "&lt;a href=&quot;x&quot; &amp; &#39;y&#39;&gt;"
-}
-
 test "highlight_code highlights rust and shell via pkg/syntax" {
     let rs = highlight_code("rust", "fn main() {\n    let x = 42;\n}\n")
     assert rs.contains("class=\"marrow-code\"")

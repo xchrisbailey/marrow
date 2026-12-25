@@ -56,7 +56,7 @@ priv fn default_item_slug(item: marrow.value.Value, idx: u64) -> str {
         if item.get_view(key) is .Some(v) {
             let s = v.to_display_str().trim()
             if !s.is_empty() {
-                return marrow.markdown.slugify_heading(s)
+                return marrow.util.slugify_heading(s)
             }
         }
     }
@@ -148,33 +148,20 @@ pub fn expand_data_routes(
         }
     }
 
-    out.sort_by { a, b => marrow.value.cmp_str(a.url_path, b.url_path) }
+    out.sort_by { a, b => marrow.util.cmp_str(a.url_path, b.url_path) }
     out
 }
 
 priv fn sort_pages_newest_first(mut list: Vec<marrow.router.PageEntry>) {
     list.sort_by { a, b =>
-        let da = marrow.template.format_iso_date(a.date)
-        let db = marrow.template.format_iso_date(b.date)
-        let ord = marrow.value.cmp_str(db, da)
+        let da = marrow.util.format_iso_date(a.date)
+        let db = marrow.util.format_iso_date(b.date)
+        let ord = marrow.util.cmp_str(db, da)
         if ord != .Equal {
             ord
         } else {
-            marrow.value.cmp_str(a.url_path, b.url_path)
+            marrow.util.cmp_str(a.url_path, b.url_path)
         }
-    }
-}
-
-priv fn join_site_url(site_url: str, url_path: str) -> str {
-    let base = marrow.config.normalize_site_url(site_url)
-    if base.is_empty() {
-        return url_path.clone()
-    }
-    let stripped: view str = base[0..(base.len() - 1u64)]
-    if url_path.starts_with("/") {
-        "$stripped$url_path"
-    } else {
-        "$stripped/$url_path"
     }
 }
 
@@ -200,37 +187,11 @@ priv fn value_kind_label(v: marrow.value.Value) -> str {
     }
 }
 
-priv fn is_valid_iso_date(s: str) -> bool {
-    let t = s.trim()
-    if t.len() < 10u64 {
-        return false
-    }
-    for i in [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 8u64, 9u64] {
-        let ch = t.byte(i)
-        if ch < '0' || ch > '9' {
-            return false
-        }
-    }
-    if t.byte(4u64) != '-' || t.byte(7u64) != '-' {
-        return false
-    }
-    let m = ((t.byte(5u64) - '0').to_u64() * 10u64) + (t.byte(6u64) - '0').to_u64()
-    let d = ((t.byte(8u64) - '0').to_u64() * 10u64) + (t.byte(9u64) - '0').to_u64()
-    if m < 1u64 || m > 12u64 || d < 1u64 || d > 31u64 {
-        return false
-    }
-    if t.len() == 10u64 {
-        return true
-    }
-    let sep = t.byte(10u64)
-    sep == 'T' || sep == 't' || sep == ' '
-}
-
 priv fn matches_field_type(v: marrow.value.Value, ft: marrow.config.FieldType) -> bool {
     match ft {
         .String => v is .Str
         .Date => match v {
-            .Str { v: s } => is_valid_iso_date(s)
+            .Str { v: s } => marrow.util.is_valid_iso_date(s)
             _ => false
         }
         .Bool => v is .Bool
@@ -317,13 +278,13 @@ priv fn cmp_series_pages(a: marrow.router.PageEntry, b: marrow.router.PageEntry)
         (.None, .Some(_)) => return .Greater
         (.None, .None) => {}
     }
-    let da = marrow.template.format_iso_date(a.date)
-    let db = marrow.template.format_iso_date(b.date)
-    let ord = marrow.value.cmp_str(da, db)
+    let da = marrow.util.format_iso_date(a.date)
+    let db = marrow.util.format_iso_date(b.date)
+    let ord = marrow.util.cmp_str(da, db)
     if ord != .Equal {
         ord
     } else {
-        marrow.value.cmp_str(a.url_path, b.url_path)
+        marrow.util.cmp_str(a.url_path, b.url_path)
     }
 }
 
@@ -357,7 +318,7 @@ pub fn compute_series_and_related(mut pages: Vec<marrow.router.PageEntry>, cfg: 
             let s_terms = marrow.router.extract_taxonomy_terms(pages[i], "series")
             if !s_terms.is_empty() {
                 let sname = s_terms[0].clone()
-                let sl = marrow.markdown.slugify_heading(sname)
+                let sl = marrow.util.slugify_heading(sname)
                 if !sl.is_empty() {
                     pages[i].series_name = move sname
                     match series_indices.remove(sl) {
@@ -414,7 +375,7 @@ pub fn compute_series_and_related(mut pages: Vec<marrow.router.PageEntry>, cfg: 
         if !pages[i].is_html || pages[i].is_section_index || pages[i].source_path.starts_with("<taxonomy:") {
             continue
         }
-        let iso = marrow.template.format_iso_date(pages[i].date)
+        let iso = marrow.util.format_iso_date(pages[i].date)
         ranked.push((i, move iso))
     }
 
@@ -424,11 +385,11 @@ pub fn compute_series_and_related(mut pages: Vec<marrow.router.PageEntry>, cfg: 
     }
 
     ranked.sort_by { a, b =>
-        let ord = marrow.value.cmp_str(b.1, a.1)
+        let ord = marrow.util.cmp_str(b.1, a.1)
         if ord != .Equal {
             ord
         } else {
-            marrow.value.cmp_str(pages[a.0].url_path, pages[b.0].url_path)
+            marrow.util.cmp_str(pages[a.0].url_path, pages[b.0].url_path)
         }
     }
 
@@ -470,7 +431,7 @@ pub fn compute_series_and_related(mut pages: Vec<marrow.router.PageEntry>, cfg: 
         if !pages[pi].tags.is_empty() || has_extra_tax {
             let seen_t: Set<str> = Set.new()
             for t in pages[pi].tags {
-                let sl = marrow.markdown.slugify_heading(t)
+                let sl = marrow.util.slugify_heading(t)
                 if !sl.is_empty() && !seen_t.contains(sl) {
                     seen_t.insert(sl.clone())
                     let tid: u64 = match term_to_id.lookup(sl) {
@@ -488,7 +449,7 @@ pub fn compute_series_and_related(mut pages: Vec<marrow.router.PageEntry>, cfg: 
             }
             for tname in extra_tax_names {
                 for t in marrow.router.extract_taxonomy_terms(pages[pi], tname) {
-                    let sl = "$tname:${marrow.markdown.slugify_heading(t)}"
+                    let sl = "$tname:${marrow.util.slugify_heading(t)}"
                     if !seen_t.contains(sl) {
                         seen_t.insert(sl.clone())
                         let tid: u64 = match term_to_id.lookup(sl) {
@@ -669,7 +630,7 @@ pub fn append_taxonomy_pages(
         for p in source_pages {
             let terms = marrow.router.extract_taxonomy_terms(p, tname)
             for raw_term in terms {
-                let sl = marrow.markdown.slugify_heading(raw_term)
+                let sl = marrow.util.slugify_heading(raw_term)
                 if sl.is_empty() {
                     continue
                 }
@@ -687,7 +648,7 @@ pub fn append_taxonomy_pages(
             }
         }
 
-        slug_order.sort_by { a, b => marrow.value.cmp_str(a, b) }
+        slug_order.sort_by { a, b => marrow.util.cmp_str(a, b) }
 
         let terms_vals: Vec<marrow.value.Value> = []
         let term_page_vals: Map<str, marrow.value.Value> = Map.new()
@@ -705,7 +666,7 @@ pub fn append_taxonomy_pages(
                 pvals.push(marrow.router.page_to_summary_value(tp))
             }
             let tpath = "/$tname/$sl/"
-            let turl = join_site_url(cfg.site.url, tpath)
+            let turl = marrow.util.join_site_url(cfg.site.url, tpath)
             let term_obj = marrow.value.empty_obj()
             term_obj.set("name", marrow.value.from_str(name.clone()))
             term_obj.set("slug", marrow.value.from_str(sl.clone()))
@@ -739,7 +700,7 @@ pub fn append_taxonomy_pages(
                 rel_path: "$tname/index.hbs",
                 out_rel: "$tname/index.html",
                 url_path: list_url.clone(),
-                url: join_site_url(cfg.site.url, list_url),
+                url: marrow.util.join_site_url(cfg.site.url, list_url),
                 section: tname.clone(),
                 slug: tname.clone(),
                 kind: .Template,
@@ -783,7 +744,7 @@ pub fn append_taxonomy_pages(
                 rel_path: "$tname/$sl.hbs",
                 out_rel: "$tname/$sl/index.html",
                 url_path: tpath.clone(),
-                url: join_site_url(cfg.site.url, tpath),
+                url: marrow.util.join_site_url(cfg.site.url, tpath),
                 section: tname.clone(),
                 slug: sl.clone(),
                 kind: .Template,
@@ -944,7 +905,7 @@ pub fn expand_paginated_pages(
             let gen = p.clone()
             gen.url_path = upath.clone()
             gen.out_rel = move orel
-            gen.url = join_site_url(cfg.site.url, upath)
+            gen.url = marrow.util.join_site_url(cfg.site.url, upath)
             gen.extra_globals.set("$$paginator", move pag_obj)
             out.push(move gen)
         }
@@ -969,8 +930,8 @@ priv fn alias_to_out_rel(alias_raw: str) -> (str, str) {
 }
 
 priv fn render_redirect_stub(target_url: str, canonical_url: str) -> str {
-    let t_esc = marrow.highlight.html_escape(target_url)
-    let c_esc = marrow.highlight.html_escape(canonical_url)
+    let t_esc = marrow.util.html_escape(target_url)
+    let c_esc = marrow.util.html_escape(canonical_url)
     "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n<title>Redirecting to $t_esc</title>\n<link rel=\"canonical\" href=\"$c_esc\" />\n<meta http-equiv=\"refresh\" content=\"0; url=$t_esc\" />\n<meta name=\"robots\" content=\"noindex\" />\n</head>\n<body>\n<p>Redirecting to <a href=\"$t_esc\">$t_esc</a>...</p>\n</body>\n</html>\n"
 }
 
@@ -989,7 +950,7 @@ pub fn emit_alias_redirects(
         if p.aliases.is_empty() {
             continue
         }
-        let target_rel = marrow.config.prefix_base_path(cfg.base_path, p.url_path)
+        let target_rel = marrow.util.prefix_base_path(cfg.base_path, p.url_path)
         let canonical = if !p.url.is_empty() { p.url.clone() } else { target_rel.clone() }
         for raw_alias in p.aliases {
             let (alias_url, alias_out_rel) = alias_to_out_rel(raw_alias)
@@ -1004,7 +965,7 @@ pub fn emit_alias_redirects(
                 ae => fail BuildError { stage: "aliases", message: ae.format() }
             }
             reg.outputs.insert(move alias_out_rel)
-            red_lines.push_str(marrow.config.prefix_base_path(cfg.base_path, alias_url))
+            red_lines.push_str(marrow.util.prefix_base_path(cfg.base_path, alias_url))
             red_lines.push_byte(' ')
             red_lines.push_str(target_rel)
             red_lines.push_str(" 301\n")
@@ -1059,16 +1020,16 @@ pub fn emit_config_sitemap(
         let loc = if !p.url.is_empty() {
             p.url.clone()
         } else {
-            join_site_url(cfg.site.url, marrow.config.prefix_base_path(cfg.base_path, p.url_path))
+            marrow.util.join_site_url(cfg.site.url, marrow.util.prefix_base_path(cfg.base_path, p.url_path))
         }
         out.push_str("  <url>\n    <loc>")
-        out.push_str(marrow.template.xml_escape(loc))
+        out.push_str(marrow.util.xml_escape(loc))
         out.push_str("</loc>\n")
         if !p.date.is_empty() {
-            let iso = marrow.template.format_iso_date(p.date)
+            let iso = marrow.util.format_iso_date(p.date)
             if !iso.is_empty() {
                 out.push_str("    <lastmod>")
-                out.push_str(marrow.template.xml_escape(iso))
+                out.push_str(marrow.util.xml_escape(iso))
                 out.push_str("</lastmod>\n")
             }
         }
@@ -1106,7 +1067,7 @@ pub fn emit_config_robots(
         out.push_byte('\n')
     }
     if cfg.robots_sitemap && !cfg.site.url.is_empty() {
-        let sm_url = join_site_url(cfg.site.url, marrow.config.prefix_base_path(cfg.base_path, cfg.sitemap_path))
+        let sm_url = marrow.util.join_site_url(cfg.site.url, marrow.util.prefix_base_path(cfg.base_path, cfg.sitemap_path))
         out.push_str("Sitemap: ")
         out.push_str(sm_url)
         out.push_byte('\n')
@@ -1118,88 +1079,6 @@ pub fn emit_config_robots(
         ae => fail BuildError { stage: "robots", message: ae.format() }
     }
     let _ = reg.outputs.insert("robots.txt")
-}
-
-priv fn strip_html_plain_excerpt(html: str, max_len: u64) -> str {
-    let b = std.bytes.Bytes.with_capacity(if html.len() < max_len { html.len() } else { max_len + 32u64 })
-    let n = html.len()
-    let i = 0u64
-    let in_tag = false
-    let skip_end: str = ""
-    let pending_sp = false
-
-    while i < n && b.len() < max_len + 32u64 {
-        if !skip_end.is_empty() {
-            let end_opt: Option<u64> = try { .Some(html.find_from(skip_end, i)?) } catch { std.NotFound { .. } => .None }
-            match end_opt {
-                .Some(at) => {
-                    i = at + skip_end.len()
-                    skip_end = ""
-                    continue
-                }
-                .None => break
-            }
-        }
-        let ch = html.byte(i)
-        if ch == '<' {
-            // Check for <script, <style, <svg, <head blocks to skip entirely
-            let rest_n = n - i
-            let check_len = if rest_n > 10u64 { 10u64 } else { rest_n }
-            let probe_v: view str = html[i..(i + check_len)]
-            let lc = marrow.template.ascii_lower(probe_v.to_owned())
-            if lc.starts_with("<script") {
-                skip_end = "</script>"
-                i += 7u64
-                continue
-            } else if lc.starts_with("<style") {
-                skip_end = "</style>"
-                i += 6u64
-                continue
-            } else if lc.starts_with("<svg") {
-                skip_end = "</svg>"
-                i += 4u64
-                continue
-            } else if lc.starts_with("<head") {
-                skip_end = "</head>"
-                i += 5u64
-                continue
-            }
-            in_tag = true
-            if b.len() > 0u64 {
-                pending_sp = true
-            }
-            i += 1u64
-            continue
-        }
-        if in_tag {
-            if ch == '>' {
-                in_tag = false
-            }
-            i += 1u64
-            continue
-        }
-        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
-            if b.len() > 0u64 {
-                pending_sp = true
-            }
-            i += 1u64
-            continue
-        }
-        if pending_sp {
-            b.push_byte(' ')
-            pending_sp = false
-        }
-        b.push_byte(ch)
-        i += 1u64
-    }
-
-    let raw = b.to_str() ?? ""
-    if raw.len() <= max_len {
-        return raw
-    }
-    let cut = raw.floor_char_boundary(max_len)
-    let v: view str = raw[0..cut]
-    v.to_owned().trim_end()
 }
 
 /// Emits `search-index.json` when `[search] enabled = true`.
@@ -1247,13 +1126,13 @@ pub fn emit_search_index(
             heading_vals.push(marrow.value.from_str(h.text.clone()))
         }
         let body_src = match html_by_url.get_view(p.url_path) {
-            .Some(h) => strip_html_plain_excerpt(h.to_owned(), cfg.search_excerpt_len)
-            .None => strip_html_plain_excerpt(p.body, cfg.search_excerpt_len)
+            .Some(h) => marrow.util.strip_html_plain_excerpt(h.to_owned(), cfg.search_excerpt_len)
+            .None => marrow.util.strip_html_plain_excerpt(p.body, cfg.search_excerpt_len)
         }
 
         let obj = marrow.value.empty_obj()
         obj.set("title", marrow.value.from_str(p.title.clone()))
-        obj.set("url", marrow.value.from_str(marrow.config.prefix_base_path(cfg.base_path, p.url_path)))
+        obj.set("url", marrow.value.from_str(marrow.util.prefix_base_path(cfg.base_path, p.url_path)))
         obj.set("summary", marrow.value.from_str(move eff_summary))
         obj.set("section", marrow.value.from_str(p.section.clone()))
         obj.set("date", marrow.value.from_str(p.date.clone()))
@@ -1277,7 +1156,7 @@ pub fn emit_search_index(
 
 pub fn render_search_widget_html(cfg: marrow.config.Config, attrs: [marrow.directives.Attr]) -> str {
     let placeholder = "Search..."
-    let index_url = marrow.config.prefix_base_path(cfg.base_path, cfg.search_path)
+    let index_url = marrow.util.prefix_base_path(cfg.base_path, cfg.search_path)
     let limit_s = "8"
     for a in attrs {
         if a.name == "placeholder" {
@@ -1288,9 +1167,9 @@ pub fn render_search_widget_html(cfg: marrow.config.Config, attrs: [marrow.direc
             limit_s = a.value.clone()
         }
     }
-    let ph_esc = marrow.highlight.html_escape(placeholder)
-    let idx_esc = marrow.highlight.html_escape(index_url)
-    let lim_esc = marrow.highlight.html_escape(limit_s)
+    let ph_esc = marrow.util.html_escape(placeholder)
+    let idx_esc = marrow.util.html_escape(index_url)
+    let lim_esc = marrow.util.html_escape(limit_s)
     "<div class=\"marrow-search\" data-index=\"$idx_esc\" data-limit=\"$lim_esc\"><input type=\"search\" class=\"marrow-search-input\" placeholder=\"$ph_esc\" aria-label=\"$ph_esc\" /><ul class=\"marrow-search-results\"></ul></div><script>(()=>{document.querySelectorAll('.marrow-search').forEach(root=>{if(root.dataset.bound)return;root.dataset.bound='1';const inp=root.querySelector('input');const ul=root.querySelector('ul');const lim=parseInt(root.dataset.limit||'8',10)||8;let idx=null;const load=async()=>{if(!idx){const r=await fetch(root.dataset.index||'/search-index.json');idx=await r.json();}return idx;};inp.addEventListener('input',async()=>{const q=inp.value.trim().toLowerCase();ul.innerHTML='';if(!q)return;const docs=await load();const hits=docs.filter(d=>((d.title||'')+' '+(d.summary||'')+' '+(d.tags||[]).join(' ')+' '+(d.headings||[]).join(' ')+' '+(d.body||'')).toLowerCase().includes(q)).slice(0,lim);for(const h of hits){const li=document.createElement('li');const a=document.createElement('a');a.href=h.url;a.textContent=h.title||h.url;li.appendChild(a);ul.appendChild(li);}});});})();</script>"
 }
 
@@ -1311,7 +1190,7 @@ priv fn resolve_abs_url(site_url: str, base_path: str, raw: str) -> str {
     if t.starts_with("http://") || t.starts_with("https://") {
         return t
     }
-    join_site_url(site_url, marrow.config.prefix_base_path(base_path, t))
+    marrow.util.join_site_url(site_url, marrow.util.prefix_base_path(base_path, t))
 }
 
 /// Emits canonical link, description, OpenGraph, Twitter Card, hreflang alternates,
@@ -1389,66 +1268,66 @@ pub fn render_seo_html(
     let out = std.bytes.Bytes.with_capacity(768u64)
     if !canonical.is_empty() {
         out.push_str("<link rel=\"canonical\" href=\"")
-        marrow.highlight.html_escape_into(canonical, mut out)
+        marrow.util.html_escape_into(canonical, mut out)
         out.push_str("\" />\n")
     }
     if !desc.is_empty() {
         out.push_str("<meta name=\"description\" content=\"")
-        marrow.highlight.html_escape_into(desc, mut out)
+        marrow.util.html_escape_into(desc, mut out)
         out.push_str("\" />\n")
     }
     if !title.is_empty() {
         out.push_str("<meta property=\"og:title\" content=\"")
-        marrow.highlight.html_escape_into(title, mut out)
+        marrow.util.html_escape_into(title, mut out)
         out.push_str("\" />\n")
     }
     if !desc.is_empty() {
         out.push_str("<meta property=\"og:description\" content=\"")
-        marrow.highlight.html_escape_into(desc, mut out)
+        marrow.util.html_escape_into(desc, mut out)
         out.push_str("\" />\n")
     }
     if !canonical.is_empty() {
         out.push_str("<meta property=\"og:url\" content=\"")
-        marrow.highlight.html_escape_into(canonical, mut out)
+        marrow.util.html_escape_into(canonical, mut out)
         out.push_str("\" />\n")
     }
     out.push_str("<meta property=\"og:type\" content=\"")
-    marrow.highlight.html_escape_into(og_type, mut out)
+    marrow.util.html_escape_into(og_type, mut out)
     out.push_str("\" />\n")
     if !cfg.site.title.is_empty() {
         out.push_str("<meta property=\"og:site_name\" content=\"")
-        marrow.highlight.html_escape_into(cfg.site.title, mut out)
+        marrow.util.html_escape_into(cfg.site.title, mut out)
         out.push_str("\" />\n")
     }
     if !og_image.is_empty() {
         out.push_str("<meta property=\"og:image\" content=\"")
-        marrow.highlight.html_escape_into(og_image, mut out)
+        marrow.util.html_escape_into(og_image, mut out)
         out.push_str("\" />\n")
     }
     if is_article && !page.date.is_empty() {
-        let pub_iso = marrow.template.format_rfc3339(page.date)
+        let pub_iso = marrow.util.format_rfc3339(page.date)
         out.push_str("<meta property=\"article:published_time\" content=\"")
-        marrow.highlight.html_escape_into(pub_iso, mut out)
+        marrow.util.html_escape_into(pub_iso, mut out)
         out.push_str("\" />\n")
     }
 
     // Twitter Card
     out.push_str("<meta name=\"twitter:card\" content=\"")
-    marrow.highlight.html_escape_into(tw_card, mut out)
+    marrow.util.html_escape_into(tw_card, mut out)
     out.push_str("\" />\n")
     if !title.is_empty() {
         out.push_str("<meta name=\"twitter:title\" content=\"")
-        marrow.highlight.html_escape_into(title, mut out)
+        marrow.util.html_escape_into(title, mut out)
         out.push_str("\" />\n")
     }
     if !desc.is_empty() {
         out.push_str("<meta name=\"twitter:description\" content=\"")
-        marrow.highlight.html_escape_into(desc, mut out)
+        marrow.util.html_escape_into(desc, mut out)
         out.push_str("\" />\n")
     }
     if !og_image.is_empty() {
         out.push_str("<meta name=\"twitter:image\" content=\"")
-        marrow.highlight.html_escape_into(og_image, mut out)
+        marrow.util.html_escape_into(og_image, mut out)
         out.push_str("\" />\n")
     }
 
@@ -1462,9 +1341,9 @@ pub fn render_seo_html(
                 resolve_abs_url(cfg.site.url, cfg.base_path, tr.path)
             }
             out.push_str("<link rel=\"alternate\" hreflang=\"")
-            marrow.highlight.html_escape_into(tr.lang, mut out)
+            marrow.util.html_escape_into(tr.lang, mut out)
             out.push_str("\" href=\"")
-            marrow.highlight.html_escape_into(href, mut out)
+            marrow.util.html_escape_into(href, mut out)
             out.push_str("\" />\n")
             if tr.is_default {
                 default_href = move href
@@ -1472,7 +1351,7 @@ pub fn render_seo_html(
         }
         if !default_href.is_empty() {
             out.push_str("<link rel=\"alternate\" hreflang=\"x-default\" href=\"")
-            marrow.highlight.html_escape_into(default_href, mut out)
+            marrow.util.html_escape_into(default_href, mut out)
             out.push_str("\" />\n")
         }
     }
@@ -1489,7 +1368,7 @@ pub fn render_seo_html(
         if !canonical.is_empty() {
             ld.set("url", marrow.value.from_str(canonical.clone()))
         }
-        ld.set("datePublished", marrow.value.from_str(marrow.template.format_rfc3339(page.date)))
+        ld.set("datePublished", marrow.value.from_str(marrow.util.format_rfc3339(page.date)))
         ld.set("inLanguage", marrow.value.from_str(eff_lang.clone()))
         if !og_image.is_empty() {
             ld.set("image", marrow.value.from_str(og_image.clone()))

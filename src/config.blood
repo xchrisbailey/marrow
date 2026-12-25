@@ -143,45 +143,15 @@ pub fn default_config() -> Config {
 }
 
 pub fn normalize_site_url(url: str) -> str {
-    if url.is_empty() {
-        return ""
-    }
-    if url.ends_with("/") {
-        url.clone()
-    } else {
-        "$url/"
-    }
+    marrow.util.normalize_site_url(url)
 }
 
 pub fn normalize_base_path(raw: str) -> str {
-    let t = raw.trim()
-    if t.is_empty() || t == "/" {
-        return ""
-    }
-    let with_lead = if t.starts_with("/") { t.clone() } else { "/$t" }
-    let end = with_lead.len()
-    while end > 1u64 && with_lead.byte(end - 1u64) == '/' {
-        end -= 1u64
-    }
-    if end <= 1u64 {
-        return ""
-    }
-    let v: view str = with_lead[0..end]
-    v.to_owned()
+    marrow.util.normalize_base_path(raw)
 }
 
 pub fn prefix_base_path(base_path: str, path: str) -> str {
-    if base_path.is_empty() {
-        return path.clone()
-    }
-    if path == base_path || path.starts_with("$base_path/") {
-        return path.clone()
-    }
-    if path.starts_with("/") {
-        "$base_path$path"
-    } else {
-        "$base_path/$path"
-    }
+    marrow.util.prefix_base_path(base_path, path)
 }
 
 pub fn Config.site_value(cfg: Config) -> marrow.value.Value {
@@ -789,7 +759,7 @@ priv fn parse_field_type(raw: str, field_name: str) -> (FieldType, bool) fails {
     } else {
         t.clone()
     }
-    let lc = marrow.template.ascii_lower(clean)
+    let lc = marrow.util.ascii_lower(clean)
     let ft = if lc == "string" || lc == "str" {
         FieldType.String
     } else if lc == "date" {

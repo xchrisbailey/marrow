@@ -119,23 +119,6 @@ priv fn has_dot(s: str) -> bool {
     s.contains(".")
 }
 
-priv fn join_url(site_url: str, url_path: str) -> str {
-    if site_url.is_empty() {
-        return url_path.clone()
-    }
-    let base = if site_url.ends_with("/") {
-        let v: view str = site_url[0..(site_url.len() - 1u64)]
-        v.to_owned()
-    } else {
-        site_url.clone()
-    }
-    if url_path.starts_with("/") {
-        "$base$url_path"
-    } else {
-        "$base/$url_path"
-    }
-}
-
 priv fn collect_files(dir: str, rel_prefix: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } fails { RouteError } {
     let entries = try {
         std.sys.Fs.list(dir)?
@@ -152,7 +135,7 @@ priv fn collect_files(dir: str, rel_prefix: str, mut out: Vec<(str, str)>) needs
         is_dirs.insert(ent.name.clone(), ent.kind == .Dir)
         names.push(ent.name.clone())
     }
-    names.sort_by { a, b => marrow.value.cmp_str(a, b) }
+    names.sort_by { a, b => marrow.util.cmp_str(a, b) }
 
     for name in names {
         let full = std.path.join(dir, name)
@@ -210,7 +193,7 @@ priv fn last_segment(dir: str) -> str {
 }
 
 priv fn is_raster_image_ext(ext: str) -> bool {
-    let lc = marrow.template.ascii_lower(ext)
+    let lc = marrow.util.ascii_lower(ext)
     lc == "png" || lc == "jpg" || lc == "jpeg" || lc == "webp" || lc == "gif" || lc == "bmp" || lc == "qoi" || lc == "ppm"
 }
 
@@ -514,7 +497,7 @@ pub fn discover_with_i18n(
             seen_outputs.insert(out_rel.clone(), full.clone())
         }
 
-        let url = join_url(site_url, url_path)
+        let url = marrow.util.join_site_url(site_url, url_path)
 
         pages.push(PageEntry {
             source_path: move full,
@@ -593,7 +576,7 @@ pub fn discover_with_i18n(
         }
     }
 
-    pages.sort_by { a, b => marrow.value.cmp_str(a.url_path, b.url_path) }
+    pages.sort_by { a, b => marrow.util.cmp_str(a.url_path, b.url_path) }
     if i18n.enabled {
         link_translations(mut pages, i18n)
     }
@@ -644,7 +627,7 @@ pub fn link_translations(mut pages: Vec<PageEntry>, i18n: marrow.config.I18nConf
             } else if ra > rb {
                 .Greater
             } else {
-                marrow.value.cmp_str(pages[ai].lang, pages[bi].lang)
+                marrow.util.cmp_str(pages[ai].lang, pages[bi].lang)
             }
         }
         let links: Vec<TranslationLink> = Vec.with_capacity(idxs.len())
@@ -713,13 +696,13 @@ pub fn compute_section_neighbors(mut pages: Vec<PageEntry>) {
             continue
         }
         idxs.sort_by { ai, bi =>
-            let da = marrow.template.format_iso_date(pages[ai].date)
-            let db = marrow.template.format_iso_date(pages[bi].date)
-            let ord = marrow.value.cmp_str(da, db)
+            let da = marrow.util.format_iso_date(pages[ai].date)
+            let db = marrow.util.format_iso_date(pages[bi].date)
+            let ord = marrow.util.cmp_str(da, db)
             if ord != .Equal {
                 ord
             } else {
-                marrow.value.cmp_str(pages[ai].url_path, pages[bi].url_path)
+                marrow.util.cmp_str(pages[ai].url_path, pages[bi].url_path)
             }
         }
         for pos in 0u64..idxs.len() {
@@ -763,7 +746,7 @@ pub fn permalink_to_paths(site_url: str, raw_perm: str) -> (str, str, str) {
         out_rel = "$stripped/index.html"
         url_path = "$p/"
     }
-    let url = join_url(site_url, url_path)
+    let url = marrow.util.join_site_url(site_url, url_path)
     (move url_path, move out_rel, move url)
 }
 
@@ -931,8 +914,8 @@ pub fn build_collection_values_with_taxonomies(pages: [PageEntry], tax_configs: 
         }
     }
 
-    section_names.sort_by { a, b => marrow.value.cmp_str(a, b) }
-    tag_names.sort_by { a, b => marrow.value.cmp_str(a, b) }
+    section_names.sort_by { a, b => marrow.util.cmp_str(a, b) }
+    tag_names.sort_by { a, b => marrow.util.cmp_str(a, b) }
 
     let sec_entries: Vec<marrow.value.Entry> = []
     for sn in section_names {
@@ -968,7 +951,7 @@ pub fn build_collection_values_with_taxonomies(pages: [PageEntry], tax_configs: 
                 }
             }
         }
-        t_names.sort_by { a, b => marrow.value.cmp_str(a, b) }
+        t_names.sort_by { a, b => marrow.util.cmp_str(a, b) }
         let t_entries: Vec<marrow.value.Entry> = []
         for tn in t_names {
             let items = t_map.remove(tn) ?? []

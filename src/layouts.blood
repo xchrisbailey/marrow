@@ -60,7 +60,7 @@ priv fn load_hbs_dir(
         is_dirs.insert(ent.name.clone(), ent.kind == .Dir)
         names.push(ent.name.clone())
     }
-    names.sort_by { a, b => marrow.value.cmp_str(a, b) }
+    names.sort_by { a, b => marrow.util.cmp_str(a, b) }
 
     for name in names {
         let full = std.path.join(dir, name)
@@ -129,7 +129,7 @@ pub struct LayoutChain {
 
 priv fn starts_with_doctype(html: str) -> bool {
     let t = html.trim()
-    let lc = marrow.template.ascii_lower(if t.len() > 16u64 {
+    let lc = marrow.util.ascii_lower(if t.len() > 16u64 {
         let v: view str = t[0..16]
         v.to_owned()
     } else {

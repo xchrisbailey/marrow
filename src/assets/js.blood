@@ -47,8 +47,8 @@ priv fn try_bun(abs_path: str, cwd: str, minify: bool) -> Option<Result<str, str
 }
 
 priv fn js_out_rel(src_rel: str, hash8: str) -> str {
-    let base = basename_of(src_rel)
-    let (stem, _) = split_ext(base)
+    let base = marrow.util.basename_of(src_rel)
+    let (stem, _) = marrow.util.split_ext(base)
     "$stem.$hash8.js"
 }
 
@@ -70,7 +70,7 @@ priv fn bundle_js_native_rec(root: str, src_rel: str, mut stack: Vec<str>, mut d
     deps.push(move abs)
     stack.push(src_rel.clone())
 
-    let dir = dirname_of(src_rel)
+    let dir = marrow.util.dirname_of(src_rel)
     let lines = text.lines()
     for line in lines {
         let t = line.trim()
@@ -84,7 +84,7 @@ priv fn bundle_js_native_rec(root: str, src_rel: str, mut stack: Vec<str>, mut d
             }
             if j < t.len() {
                 let imp_v: view str = t[8..j]
-                let imp_rel = resolve_rel_path(dir, imp_v.to_owned())
+                let imp_rel = marrow.util.resolve_rel_path(dir, imp_v.to_owned())
                 bundle_js_native_rec(root, imp_rel, mut stack, mut deps, mut out)?
                 out.push_byte('\n')
                 continue
@@ -189,7 +189,7 @@ pub fn bundle_js(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { s
     }
 
     let final_bytes = std.bytes.of_str(bundled_code)
-    let hash8 = hash_bytes_hex8(final_bytes.view_of())
+    let hash8 = marrow.util.hash_bytes_hex8(final_bytes.view_of())
     let out_rel = js_out_rel(src_rel, hash8)
     write_hashed_output_if_missing(reg.out_dir, out_rel, final_bytes.view_of())?
     reg.outputs.insert(out_rel.clone())
@@ -197,7 +197,7 @@ pub fn bundle_js(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { s
     let asset = EmittedAsset {
         src_rel: src_rel.clone(),
         out_rel: out_rel.clone(),
-        url: marrow.config.prefix_base_path(reg.base_path, "/$out_rel"),
+        url: marrow.util.prefix_base_path(reg.base_path, "/$out_rel"),
         hash8: move hash8,
         deps: move deps,
     }
@@ -206,9 +206,9 @@ pub fn bundle_js(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { s
 }
 
 priv fn batch_output_rel(src_rel: str) -> str {
-    let dir = dirname_of(src_rel)
-    let base = basename_of(src_rel)
-    let (stem, _) = split_ext(base)
+    let dir = marrow.util.dirname_of(src_rel)
+    let base = marrow.util.basename_of(src_rel)
+    let (stem, _) = marrow.util.split_ext(base)
     if dir.is_empty() {
         "$stem.js"
     } else {
@@ -345,7 +345,7 @@ pub fn bundle_js_batch(mut reg: AssetRegistry, srcs: [str]) needs { std.sys.Fs, 
         }
         if bundled_opt is .Some(code) {
             let final_bytes = std.bytes.of_str(code)
-            let hash8 = hash_bytes_hex8(final_bytes.view_of())
+            let hash8 = marrow.util.hash_bytes_hex8(final_bytes.view_of())
             let out_rel = js_out_rel(src_rel, hash8)
             write_hashed_output_if_missing(reg.out_dir, out_rel, final_bytes.view_of())?
             reg.outputs.insert(out_rel.clone())
@@ -354,7 +354,7 @@ pub fn bundle_js_batch(mut reg: AssetRegistry, srcs: [str]) needs { std.sys.Fs, 
             let asset = EmittedAsset {
                 src_rel: src_rel.clone(),
                 out_rel: out_rel.clone(),
-                url: marrow.config.prefix_base_path(reg.base_path, "/$out_rel"),
+                url: marrow.util.prefix_base_path(reg.base_path, "/$out_rel"),
                 hash8: move hash8,
                 deps: [move abs],
             }

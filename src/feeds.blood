@@ -1,25 +1,5 @@
 namespace marrow.feeds
 
-priv fn join_site_path(site_url: str, base_path: str, path: str) -> str {
-    let prefixed = marrow.config.prefix_base_path(base_path, path)
-    let base = marrow.config.normalize_site_url(site_url)
-    if base.is_empty() {
-        return prefixed
-    }
-    let stripped: view str = base[0..(base.len() - 1u64)]
-    // Avoid double-prefixing if site.url already ends with base_path
-    let eff_path = if !base_path.is_empty() && stripped.ends_with(base_path) {
-        path.clone()
-    } else {
-        move prefixed
-    }
-    if eff_path.starts_with("/") {
-        "$stripped$eff_path"
-    } else {
-        "$stripped/$eff_path"
-    }
-}
-
 priv fn has_tag(tags: [str], want: str) -> bool {
     for t in tags {
         if t == want {
@@ -47,8 +27,8 @@ priv fn select_feed_pages(feed: marrow.config.FeedConfig, pages: [marrow.router.
         if p.date.is_empty() {
             continue
         }
-        let iso = marrow.template.format_iso_date(p.date)
-        if feed.exclude_future && !today_iso.is_empty() && marrow.value.cmp_str(iso, today_iso) == .Greater {
+        let iso = marrow.util.format_iso_date(p.date)
+        if feed.exclude_future && !today_iso.is_empty() && marrow.util.cmp_str(iso, today_iso) == .Greater {
             continue
         }
         items.push(p.clone())
@@ -56,13 +36,13 @@ priv fn select_feed_pages(feed: marrow.config.FeedConfig, pages: [marrow.router.
 
     // Sort newest first (descending date, tie-break ascending url_path)
     items.sort_by { a, b =>
-        let da = marrow.template.format_iso_date(a.date)
-        let db = marrow.template.format_iso_date(b.date)
-        let ord = marrow.value.cmp_str(db, da)
+        let da = marrow.util.format_iso_date(a.date)
+        let db = marrow.util.format_iso_date(b.date)
+        let ord = marrow.util.cmp_str(db, da)
         if ord != .Equal {
             ord
         } else {
-            marrow.value.cmp_str(a.url_path, b.url_path)
+            marrow.util.cmp_str(a.url_path, b.url_path)
         }
     }
 
@@ -76,12 +56,12 @@ pub fn generate_rss(cfg: marrow.config.Config, feed: marrow.config.FeedConfig, p
     let items = select_feed_pages(feed, pages, today_iso)
     let title = if !feed.title.is_empty() { feed.title.clone() } else { cfg.site.title.clone() }
     let desc = if !feed.description.is_empty() { feed.description.clone() } else { cfg.site.description.clone() }
-    let site_url = marrow.config.normalize_site_url(cfg.site.url)
-    let self_url = join_site_path(site_url, cfg.base_path, feed.path)
+    let site_url = marrow.util.normalize_site_url(cfg.site.url)
+    let self_url = marrow.util.join_site_path(site_url, cfg.base_path, feed.path)
     let last_date = if !items.is_empty() {
-        marrow.template.format_rfc822(items[0].date)
+        marrow.util.format_rfc822(items[0].date)
     } else if !today_iso.is_empty() {
-        marrow.template.format_rfc822(today_iso)
+        marrow.util.format_rfc822(today_iso)
     } else {
         ""
     }
@@ -91,46 +71,46 @@ pub fn generate_rss(cfg: marrow.config.Config, feed: marrow.config.FeedConfig, p
     out.push_str("<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n")
     out.push_str("<channel>\n")
     out.push_str("<title>")
-    out.push_str(marrow.template.xml_escape(title))
+    out.push_str(marrow.util.xml_escape(title))
     out.push_str("</title>\n")
     out.push_str("<link>")
-    out.push_str(marrow.template.xml_escape(site_url))
+    out.push_str(marrow.util.xml_escape(site_url))
     out.push_str("</link>\n")
     out.push_str("<description>")
-    out.push_str(marrow.template.xml_escape(desc))
+    out.push_str(marrow.util.xml_escape(desc))
     out.push_str("</description>\n")
     if !cfg.site.lang.is_empty() {
         out.push_str("<language>")
-        out.push_str(marrow.template.xml_escape(cfg.site.lang))
+        out.push_str(marrow.util.xml_escape(cfg.site.lang))
         out.push_str("</language>\n")
     }
     if !last_date.is_empty() {
         out.push_str("<lastBuildDate>")
-        out.push_str(marrow.template.xml_escape(last_date))
+        out.push_str(marrow.util.xml_escape(last_date))
         out.push_str("</lastBuildDate>\n")
     }
     out.push_str("<atom:link href=\"")
-    out.push_str(marrow.template.xml_escape(self_url))
+    out.push_str(marrow.util.xml_escape(self_url))
     out.push_str("\" rel=\"self\" type=\"application/rss+xml\"/>\n")
 
     for p in items {
-        let item_url = if !p.url.is_empty() { p.url.clone() } else { join_site_path(site_url, cfg.base_path, p.url_path) }
+        let item_url = if !p.url.is_empty() { p.url.clone() } else { marrow.util.join_site_path(site_url, cfg.base_path, p.url_path) }
         out.push_str("<item>\n")
         out.push_str("<title>")
-        out.push_str(marrow.template.xml_escape(p.title))
+        out.push_str(marrow.util.xml_escape(p.title))
         out.push_str("</title>\n")
         out.push_str("<link>")
-        out.push_str(marrow.template.xml_escape(item_url))
+        out.push_str(marrow.util.xml_escape(item_url))
         out.push_str("</link>\n")
         out.push_str("<guid isPermaLink=\"true\">")
-        out.push_str(marrow.template.xml_escape(item_url))
+        out.push_str(marrow.util.xml_escape(item_url))
         out.push_str("</guid>\n")
         out.push_str("<pubDate>")
-        out.push_str(marrow.template.xml_escape(marrow.template.format_rfc822(p.date)))
+        out.push_str(marrow.util.xml_escape(marrow.util.format_rfc822(p.date)))
         out.push_str("</pubDate>\n")
         if !p.summary.is_empty() {
             out.push_str("<description>")
-            out.push_str(marrow.template.xml_escape(p.summary))
+            out.push_str(marrow.util.xml_escape(p.summary))
             out.push_str("</description>\n")
         }
         out.push_str("</item>\n")
@@ -145,12 +125,12 @@ pub fn generate_atom(cfg: marrow.config.Config, feed: marrow.config.FeedConfig, 
     let items = select_feed_pages(feed, pages, today_iso)
     let title = if !feed.title.is_empty() { feed.title.clone() } else { cfg.site.title.clone() }
     let desc = if !feed.description.is_empty() { feed.description.clone() } else { cfg.site.description.clone() }
-    let site_url = marrow.config.normalize_site_url(cfg.site.url)
-    let self_url = join_site_path(site_url, cfg.base_path, feed.path)
+    let site_url = marrow.util.normalize_site_url(cfg.site.url)
+    let self_url = marrow.util.join_site_path(site_url, cfg.base_path, feed.path)
     let updated = if !items.is_empty() {
-        marrow.template.format_rfc3339(items[0].date)
+        marrow.util.format_rfc3339(items[0].date)
     } else if !today_iso.is_empty() {
-        marrow.template.format_rfc3339(today_iso)
+        marrow.util.format_rfc3339(today_iso)
     } else {
         "1970-01-01T00:00:00Z"
     }
@@ -159,44 +139,44 @@ pub fn generate_atom(cfg: marrow.config.Config, feed: marrow.config.FeedConfig, 
     out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
     out.push_str("<feed xmlns=\"http://www.w3.org/2005/Atom\">\n")
     out.push_str("<id>")
-    out.push_str(marrow.template.xml_escape(self_url))
+    out.push_str(marrow.util.xml_escape(self_url))
     out.push_str("</id>\n")
     out.push_str("<title>")
-    out.push_str(marrow.template.xml_escape(title))
+    out.push_str(marrow.util.xml_escape(title))
     out.push_str("</title>\n")
     if !desc.is_empty() {
         out.push_str("<subtitle>")
-        out.push_str(marrow.template.xml_escape(desc))
+        out.push_str(marrow.util.xml_escape(desc))
         out.push_str("</subtitle>\n")
     }
     out.push_str("<updated>")
-    out.push_str(marrow.template.xml_escape(updated))
+    out.push_str(marrow.util.xml_escape(updated))
     out.push_str("</updated>\n")
     out.push_str("<link href=\"")
-    out.push_str(marrow.template.xml_escape(self_url))
+    out.push_str(marrow.util.xml_escape(self_url))
     out.push_str("\" rel=\"self\" type=\"application/atom+xml\"/>\n")
     out.push_str("<link href=\"")
-    out.push_str(marrow.template.xml_escape(site_url))
+    out.push_str(marrow.util.xml_escape(site_url))
     out.push_str("\" rel=\"alternate\" type=\"text/html\"/>\n")
 
     for p in items {
-        let item_url = if !p.url.is_empty() { p.url.clone() } else { join_site_path(site_url, cfg.base_path, p.url_path) }
+        let item_url = if !p.url.is_empty() { p.url.clone() } else { marrow.util.join_site_path(site_url, cfg.base_path, p.url_path) }
         out.push_str("<entry>\n")
         out.push_str("<id>")
-        out.push_str(marrow.template.xml_escape(item_url))
+        out.push_str(marrow.util.xml_escape(item_url))
         out.push_str("</id>\n")
         out.push_str("<title>")
-        out.push_str(marrow.template.xml_escape(p.title))
+        out.push_str(marrow.util.xml_escape(p.title))
         out.push_str("</title>\n")
         out.push_str("<link href=\"")
-        out.push_str(marrow.template.xml_escape(item_url))
+        out.push_str(marrow.util.xml_escape(item_url))
         out.push_str("\" rel=\"alternate\" type=\"text/html\"/>\n")
         out.push_str("<updated>")
-        out.push_str(marrow.template.xml_escape(marrow.template.format_rfc3339(p.date)))
+        out.push_str(marrow.util.xml_escape(marrow.util.format_rfc3339(p.date)))
         out.push_str("</updated>\n")
         if !p.summary.is_empty() {
             out.push_str("<summary>")
-            out.push_str(marrow.template.xml_escape(p.summary))
+            out.push_str(marrow.util.xml_escape(p.summary))
             out.push_str("</summary>\n")
         }
         out.push_str("</entry>\n")
@@ -210,8 +190,8 @@ pub fn generate_json_feed(cfg: marrow.config.Config, feed: marrow.config.FeedCon
     let items = select_feed_pages(feed, pages, today_iso)
     let title = if !feed.title.is_empty() { feed.title.clone() } else { cfg.site.title.clone() }
     let desc = if !feed.description.is_empty() { feed.description.clone() } else { cfg.site.description.clone() }
-    let site_url = marrow.config.normalize_site_url(cfg.site.url)
-    let self_url = join_site_path(site_url, cfg.base_path, feed.path)
+    let site_url = marrow.util.normalize_site_url(cfg.site.url)
+    let self_url = marrow.util.join_site_path(site_url, cfg.base_path, feed.path)
 
     let root = marrow.value.empty_obj()
     root.set("version", marrow.value.from_str("https://jsonfeed.org/version/1.1"))
@@ -231,7 +211,7 @@ pub fn generate_json_feed(cfg: marrow.config.Config, feed: marrow.config.FeedCon
 
     let j_items: Vec<marrow.value.Value> = Vec.with_capacity(items.len())
     for p in items {
-        let item_url = if !p.url.is_empty() { p.url.clone() } else { join_site_path(site_url, cfg.base_path, p.url_path) }
+        let item_url = if !p.url.is_empty() { p.url.clone() } else { marrow.util.join_site_path(site_url, cfg.base_path, p.url_path) }
         let obj = marrow.value.empty_obj()
         obj.set("id", marrow.value.from_str(item_url.clone()))
         obj.set("url", marrow.value.from_str(move item_url))
@@ -240,7 +220,7 @@ pub fn generate_json_feed(cfg: marrow.config.Config, feed: marrow.config.FeedCon
             obj.set("summary", marrow.value.from_str(p.summary.clone()))
         }
         if !p.date.is_empty() {
-            obj.set("date_published", marrow.value.from_str(marrow.template.format_rfc3339(p.date)))
+            obj.set("date_published", marrow.value.from_str(marrow.util.format_rfc3339(p.date)))
         }
         if !p.tags.is_empty() {
             let tvals: Vec<marrow.value.Value> = Vec.with_capacity(p.tags.len())
@@ -268,7 +248,7 @@ pub fn generate_feed(cfg: marrow.config.Config, feed: marrow.config.FeedConfig, 
 }
 
 pub fn feed_link_html(cfg: marrow.config.Config, path: str) -> str {
-    let href_path = marrow.config.prefix_base_path(cfg.base_path, path)
+    let href_path = marrow.util.prefix_base_path(cfg.base_path, path)
     for f in cfg.feeds {
         if f.path == path {
             let mime = match f.format {
@@ -277,11 +257,11 @@ pub fn feed_link_html(cfg: marrow.config.Config, path: str) -> str {
                 .Json => "application/feed+json"
             }
             let title = if !f.title.is_empty() { f.title.clone() } else { cfg.site.title.clone() }
-            let t_esc = marrow.highlight.html_escape(title)
-            let p_esc = marrow.highlight.html_escape(href_path)
+            let t_esc = marrow.util.html_escape(title)
+            let p_esc = marrow.util.html_escape(href_path)
             return "<link rel=\"alternate\" type=\"$mime\" title=\"$t_esc\" href=\"$p_esc\" />"
         }
     }
-    let p_esc = marrow.highlight.html_escape(href_path)
+    let p_esc = marrow.util.html_escape(href_path)
     "<link rel=\"alternate\" type=\"application/rss+xml\" href=\"$p_esc\" />"
 }

@@ -1,124 +1,5 @@
 namespace marrow.template
 
-pub fn xml_escape(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    let n = s.len()
-    for i in 0u64..n {
-        let ch = s.byte(i)
-        if ch == '&' { b.push_str("&amp;") }
-        else if ch == '<' { b.push_str("&lt;") }
-        else if ch == '>' { b.push_str("&gt;") }
-        else if ch == '"' { b.push_str("&quot;") }
-        else if ch == '\'' { b.push_str("&apos;") }
-        else { b.push_byte(ch) }
-    }
-    std.bytes.Bytes.into_str_lossy(move b)
-}
-
-pub fn ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let ch = s.byte(i)
-        if ch >= 'A' && ch <= 'Z' {
-            b.push_byte(ch + 32u8)
-        } else {
-            b.push_byte(ch)
-        }
-    }
-    std.bytes.Bytes.into_str_lossy(move b)
-}
-
-pub fn ascii_upper(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let ch = s.byte(i)
-        if ch >= 'a' && ch <= 'z' {
-            b.push_byte(ch - 32u8)
-        } else {
-            b.push_byte(ch)
-        }
-    }
-    std.bytes.Bytes.into_str_lossy(move b)
-}
-
-priv fn parse_ymd(date_str: str) -> Option<(i64, i64, i64)> {
-    let t = date_str.trim()
-    if t.len() < 10u64 {
-        return .None
-    }
-    if t.byte(4u64) != '-' || t.byte(7u64) != '-' {
-        return .None
-    }
-    let yv: view str = t[0..4]
-    let mv: view str = t[5..7]
-    let dv: view str = t[8..10]
-    let y = try { std.num.parse_i64(yv.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
-    let m = try { std.num.parse_i64(mv.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
-    let d = try { std.num.parse_i64(dv.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
-    if m < 1 || m > 12 || d < 1 || d > 31 {
-        return .None
-    }
-    .Some((y, m, d))
-}
-
-/// Sakamoto's algorithm: 0 = Sun, 1 = Mon, ..., 6 = Sat
-priv fn day_of_week(y: i64, m: i64, d: i64) -> i64 {
-    let t = [0i64, 3i64, 2i64, 5i64, 0i64, 3i64, 5i64, 1i64, 4i64, 6i64, 2i64, 4i64]
-    let yr = if m < 3 { y - 1 } else { y }
-    let idx = (m - 1).to_u64()
-    let raw = (yr + yr / 4 - yr / 100 + yr / 400 + t[idx] + d) % 7
-    if raw < 0 { raw + 7 } else { raw }
-}
-
-priv fn pad2(n: i64) -> str {
-    let s: str = ""
-    if n < 10 && n >= 0 {
-        s.push("0")
-    }
-    std.text.push_i64(mut s, n)
-    s
-}
-
-/// Formats an ISO date (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`) as RFC-822 for RSS 2.0.
-pub fn format_rfc822(date_str: str) -> str {
-    let .Some((y, m, d)) = parse_ymd(date_str) else {
-        return date_str.clone()
-    }
-    let dows = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-    let mons = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    let dow = dows[day_of_week(y, m, d).to_u64()]
-    let mon = mons[(m - 1).to_u64()]
-    let dd = pad2(d)
-    let ys: str = ""
-    std.text.push_i64(mut ys, y)
-    "$dow, $dd $mon $ys 00:00:00 GMT"
-}
-
-/// Formats an ISO date (`YYYY-MM-DD`) as RFC-3339 (`YYYY-MM-DDT00:00:00Z`) for Atom 1.0.
-pub fn format_rfc3339(date_str: str) -> str {
-    let t = date_str.trim()
-    if t.contains("T") {
-        return t
-    }
-    let .Some((y, m, d)) = parse_ymd(t) else {
-        return t
-    }
-    let ys: str = ""
-    std.text.push_i64(mut ys, y)
-    let mm = pad2(m)
-    let dd = pad2(d)
-    "$ys-$mm-${dd}T00:00:00Z"
-}
-
-pub fn format_iso_date(date_str: str) -> str {
-    let t = date_str.trim()
-    if t.len() >= 10u64 && t.byte(4u64) == '-' && t.byte(7u64) == '-' {
-        let v: view str = t[0..10]
-        return v.to_owned()
-    }
-    t
-}
-
 priv fn list_contains_val(items: [marrow.value.Value], target: marrow.value.Value) -> bool {
     for item in items {
         if item == target {
@@ -130,10 +11,10 @@ priv fn list_contains_val(items: [marrow.value.Value], target: marrow.value.Valu
 
 pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Value], source: str, line: u64) -> marrow.value.Value fails { TemplateError } {
     if name == "lower" {
-        return marrow.value.from_str(ascii_lower(input.to_display_str()))
+        return marrow.value.from_str(marrow.util.ascii_lower(input.to_display_str()))
     }
     if name == "upper" {
-        return marrow.value.from_str(ascii_upper(input.to_display_str()))
+        return marrow.value.from_str(marrow.util.ascii_upper(input.to_display_str()))
     }
     if name == "trim" {
         return marrow.value.from_str(input.to_display_str().trim())
@@ -142,22 +23,22 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
         return marrow.value.from_str(input.to_display_str())
     }
     if name == "html_escape" {
-        return marrow.value.from_str(marrow.highlight.html_escape(input.to_display_str()))
+        return marrow.value.from_str(marrow.util.html_escape(input.to_display_str()))
     }
     if name == "xml_escape" {
-        return marrow.value.from_str(xml_escape(input.to_display_str()))
+        return marrow.value.from_str(marrow.util.xml_escape(input.to_display_str()))
     }
     if name == "slugify" {
-        return marrow.value.from_str(marrow.markdown.slugify_heading(input.to_display_str()))
+        return marrow.value.from_str(marrow.util.slugify_heading(input.to_display_str()))
     }
     if name == "rfc822" {
-        return marrow.value.from_str(format_rfc822(input.to_display_str()))
+        return marrow.value.from_str(marrow.util.format_rfc822(input.to_display_str()))
     }
     if name == "rfc3339" {
-        return marrow.value.from_str(format_rfc3339(input.to_display_str()))
+        return marrow.value.from_str(marrow.util.format_rfc3339(input.to_display_str()))
     }
     if name == "iso_date" {
-        return marrow.value.from_str(format_iso_date(input.to_display_str()))
+        return marrow.value.from_str(marrow.util.format_iso_date(input.to_display_str()))
     }
     if name == "replace" {
         if args.len() < 2u64 {
@@ -440,7 +321,7 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
             fail TemplateError { source: source.clone(), line: line, message: "filter 'sort_by' requires a field path argument" }
         }
         let field = args[0].to_display_str()
-        let desc = args.len() >= 2u64 && ascii_lower(args[1].to_display_str()) == "desc"
+        let desc = args.len() >= 2u64 && marrow.util.ascii_lower(args[1].to_display_str()) == "desc"
         return match input {
             .List { items } => {
                 let out: Vec<marrow.value.Value> = Vec.with_capacity(items.len())
@@ -524,11 +405,11 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
             .List { items } => {
                 let out: Vec<marrow.value.Value> = []
                 for it in items {
-                    out.push(marrow.value.from_str(ascii_lower(it.to_display_str())))
+                    out.push(marrow.value.from_str(marrow.util.ascii_lower(it.to_display_str())))
                 }
                 marrow.value.from_list(move out)
             }
-            _ => marrow.value.from_str(ascii_lower(input.to_display_str()))
+            _ => marrow.value.from_str(marrow.util.ascii_lower(input.to_display_str()))
         }
     }
 
@@ -712,7 +593,7 @@ pub fn apply_fused_list_filters(
                 fail TemplateError { source: source.clone(), line: line, message: "filter 'sort_by' requires a field path argument" }
             }
             let field = args[0].to_display_str()
-            let desc = args.len() >= 2u64 && ascii_lower(args[1].to_display_str()) == "desc"
+            let desc = args.len() >= 2u64 && marrow.util.ascii_lower(args[1].to_display_str()) == "desc"
             indices.sort_by { ai, bi =>
                 let ord = match items[ai].get_path_view(field) {
                     .Some(av) => match items[bi].get_path_view(field) {

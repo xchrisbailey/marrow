@@ -1,0 +1,273 @@
+namespace marrow.util
+
+pub fn html_escape_into(s: str, mut out: std.bytes.Bytes) {
+    let n = s.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        let rep = if b == '&' {
+            "&amp;"
+        } else if b == '<' {
+            "&lt;"
+        } else if b == '>' {
+            "&gt;"
+        } else if b == '"' {
+            "&quot;"
+        } else if b == '\'' {
+            "&#39;"
+        } else {
+            ""
+        }
+        if !rep.is_empty() {
+            if i > start {
+                let seg: view str = s[start..i]
+                out.push_str(seg)
+            }
+            out.push_str(rep)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let seg: view str = s[start..n]
+        out.push_str(seg)
+    }
+}
+
+pub fn html_escape(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    html_escape_into(s, mut b)
+    b.to_str() ?? ""
+}
+
+pub fn xml_escape(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch == '&' { b.push_str("&amp;") }
+        else if ch == '<' { b.push_str("&lt;") }
+        else if ch == '>' { b.push_str("&gt;") }
+        else if ch == '"' { b.push_str("&quot;") }
+        else if ch == '\'' { b.push_str("&apos;") }
+        else { b.push_byte(ch) }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'a' && ch <= 'z' {
+            b.push_byte(ch - 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+pub fn cmp_str(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0u64..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return .Less
+        }
+        if ab > bb {
+            return .Greater
+        }
+    }
+    if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
+}
+
+pub fn slugify_heading(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let last_dash = true
+    for i in 0u64..text.len() {
+        let ch = text.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32u8)
+            last_dash = false
+        } else if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+            b.push_byte(ch)
+            last_dash = false
+        } else if ch == ' ' || ch == '-' || ch == '_' || ch == '/' {
+            if !last_dash {
+                b.push_byte('-')
+                last_dash = true
+            }
+        }
+    }
+    let s = b.to_str() ?? ""
+    if s.ends_with("-") && s.len() > 0 {
+        let trimmed: view str = s[0..(s.len() - 1u64)]
+        return trimmed.to_owned()
+    }
+    s
+}
+
+priv fn is_html_attr_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':'
+}
+
+pub fn extract_html_attr(tag: str, want_name: str) -> Option<str> {
+    let n = tag.len()
+    let i = 1u64
+    // Skip tag name
+    while i < n && (is_html_attr_name_byte(tag.byte(i)) || tag.byte(i) == '/' || tag.byte(i) == '!') {
+        i += 1u64
+    }
+    while i < n {
+        while i < n && (tag.byte(i) == ' ' || tag.byte(i) == '\t' || tag.byte(i) == '\n' || tag.byte(i) == '\r') {
+            i += 1u64
+        }
+        if i >= n || tag.byte(i) == '>' || tag.byte(i) == '/' {
+            break
+        }
+        let ns = i
+        while i < n && is_html_attr_name_byte(tag.byte(i)) {
+            i += 1u64
+        }
+        if i == ns {
+            i += 1u64
+            continue
+        }
+        let nv: view str = tag[ns..i]
+        let aname = ascii_lower(nv.to_owned())
+        while i < n && (tag.byte(i) == ' ' || tag.byte(i) == '\t') {
+            i += 1u64
+        }
+        let aval: str = ""
+        if i < n && tag.byte(i) == '=' {
+            i += 1u64
+            while i < n && (tag.byte(i) == ' ' || tag.byte(i) == '\t') {
+                i += 1u64
+            }
+            if i < n && (tag.byte(i) == '"' || tag.byte(i) == '\'') {
+                let q = tag.byte(i)
+                i += 1u64
+                let vs = i
+                while i < n && tag.byte(i) != q {
+                    i += 1u64
+                }
+                let vv: view str = tag[vs..i]
+                aval = vv.to_owned()
+                if i < n {
+                    i += 1u64
+                }
+            } else {
+                let vs = i
+                while i < n && tag.byte(i) != ' ' && tag.byte(i) != '\t' && tag.byte(i) != '\n' && tag.byte(i) != '\r' && tag.byte(i) != '>' {
+                    i += 1u64
+                }
+                let vv: view str = tag[vs..i]
+                aval = vv.to_owned()
+            }
+        }
+        if aname == want_name {
+            return .Some(move aval)
+        }
+    }
+    .None
+}
+
+pub fn strip_html_plain_excerpt(html: str, max_len: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(if html.len() < max_len { html.len() } else { max_len + 32u64 })
+    let n = html.len()
+    let i = 0u64
+    let in_tag = false
+    let skip_end: str = ""
+    let pending_sp = false
+
+    while i < n && b.len() < max_len + 32u64 {
+        if !skip_end.is_empty() {
+            let end_opt: Option<u64> = try { .Some(html.find_from(skip_end, i)?) } catch { std.NotFound { .. } => .None }
+            match end_opt {
+                .Some(at) => {
+                    i = at + skip_end.len()
+                    skip_end = ""
+                    continue
+                }
+                .None => break
+            }
+        }
+        let ch = html.byte(i)
+        if ch == '<' {
+            // Check for <script, <style, <svg, <head blocks to skip entirely
+            let rest_n = n - i
+            let check_len = if rest_n > 10u64 { 10u64 } else { rest_n }
+            let probe_v: view str = html[i..(i + check_len)]
+            let lc = ascii_lower(probe_v.to_owned())
+            if lc.starts_with("<script") {
+                skip_end = "</script>"
+                i += 7u64
+                continue
+            } else if lc.starts_with("<style") {
+                skip_end = "</style>"
+                i += 6u64
+                continue
+            } else if lc.starts_with("<svg") {
+                skip_end = "</svg>"
+                i += 4u64
+                continue
+            } else if lc.starts_with("<head") {
+                skip_end = "</head>"
+                i += 5u64
+                continue
+            }
+            in_tag = true
+            if b.len() > 0u64 {
+                pending_sp = true
+            }
+            i += 1u64
+            continue
+        }
+        if in_tag {
+            if ch == '>' {
+                in_tag = false
+            }
+            i += 1u64
+            continue
+        }
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            if b.len() > 0u64 {
+                pending_sp = true
+            }
+            i += 1u64
+            continue
+        }
+        if pending_sp {
+            b.push_byte(' ')
+            pending_sp = false
+        }
+        b.push_byte(ch)
+        i += 1u64
+    }
+
+    let raw = b.to_str() ?? ""
+    if raw.len() <= max_len {
+        return raw
+    }
+    let cut = raw.floor_char_boundary(max_len)
+    let v: view str = raw[0..cut]
+    v.to_owned().trim_end()
+}
