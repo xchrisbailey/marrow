@@ -392,23 +392,12 @@ priv fn render_page_pure(
     }
     let used_collections = page.source_path.starts_with("<taxonomy:") || page.extra_globals.get_view("$$paginator") is .Some(_)
 
-    let sec_val = if !page.section.is_empty() {
-        match shared_globals.get_view("$$sections") {
-            .Some(secs) => match secs.get_view(page.section) {
-                .Some(sv) => sv.to_owned()
-                .None => marrow.value.from_list([])
-            }
-            .None => marrow.value.from_list([])
-        }
-    } else {
-        marrow.value.from_list([])
-    }
-
     let locals = marrow.template.PageLocals {
         page: marrow.router.page_to_value(page, ""),
         page_content: "",
         has_page_content: false,
-        section: move sec_val,
+        section: marrow.value.from_list([]),
+        section_name: page.section.clone(),
         extra: page.extra_globals.clone(),
     }
 

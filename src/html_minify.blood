@@ -274,5 +274,5 @@ pub fn minify_html(html: str) -> str {
         prev_was_open_block = false
     }
 
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str_lossy(move out)
 }

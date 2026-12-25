@@ -180,3 +180,62 @@ test "unmatched closing partial fails cleanly" {
     }
     assert failed
 }
+
+test "fused filter pipeline handles where, sort_by, slice, and reverse" {
+    let g = make_globals()
+    let tpl = "{{#var list = $$pages | where_prefix(\"path\", \"/musings/\") | where(\"params.date\") | where_not(\"params.draft\") | where_lte(\"params.date\", $$build.date) | sort_by(\"params.date\", \"desc\") | slice(0, 2) | reverse}}{{#each list as p}}[{{ p.title }}]{{/each}}"
+    let out = render(tpl, "fused.hbs", g)?
+    assert out.html == "[Old][New]"
+    assert out.stats.used_collections
+}
+
+test "nested each over borrowed lists and loop-local var isolation" {
+    let g = make_globals()
+    let nested = marrow.value.from_list([
+        marrow.value.from_obj([
+            marrow.value.Entry { key: "name", value: marrow.value.from_str("A") },
+            marrow.value.Entry { key: "tags", value: marrow.value.from_list([marrow.value.from_str("x"), marrow.value.from_str("y")]) },
+        ]),
+        marrow.value.from_obj([
+            marrow.value.Entry { key: "name", value: marrow.value.from_str("B") },
+            marrow.value.Entry { key: "tags", value: marrow.value.from_list([marrow.value.from_str("z")]) },
+        ]),
+    ])
+    g.set("$$groups", move nested)
+    let tpl = "{{#var acc = \"outer\"}}{{#each $$groups as g}}{{#var inner = g.name}}{{#each g.tags as t}}({{ inner }}:{{ t }}){{/each}}{{/each}}|{{ acc }}|{{ inner }}"
+    let out = render(tpl, "nested.hbs", g)?
+    assert out.html == "(A:x)(A:y)(B:z)|outer|"
+}
+
+test "partial scope isolation with borrowed loop item props" {
+    let g = make_globals()
+    let partials: Map<str, str> = Map.new()
+    partials.insert("row", "{{ item.title }}:{{ secret }}")
+    let tpl = "{{#var secret = \"LEAK\"}}{{#each $$pages as p}}[{{#partial src=\"row\" item=p}}]{{/each}}"
+    let out = render_with_partials(tpl, "iso.hbs", g, partials)?
+    assert out.html == "[Old:][New:][Draft:]"
+}
+
+test "lazy section borrow via PageLocals.section_name" {
+    let g = make_globals()
+    let sec_items = marrow.value.from_list([
+        marrow.value.from_obj([marrow.value.Entry { key: "title", value: marrow.value.from_str("SecA") }]),
+        marrow.value.from_obj([marrow.value.Entry { key: "title", value: marrow.value.from_str("SecB") }]),
+    ])
+    let sections = marrow.value.empty_obj()
+    sections.set("musings", move sec_items)
+    g.set("$$sections", move sections)
+
+    let nodes = parse_template("{{#each $$section as s}}[{{ s.title }}]{{/each}}", "sec.hbs")?
+    let empty_partials: Map<str, Vec<Node>> = Map.new()
+    let locals = PageLocals {
+        page: marrow.value.empty_obj(),
+        page_content: "",
+        has_page_content: false,
+        section: marrow.value.from_list([]),
+        section_name: "musings",
+        extra: marrow.value.empty_obj(),
+    }
+    let out = render_parsed(nodes.view_of(), "sec.hbs", g, locals, empty_partials, 64u64)?
+    assert out.html == "[SecA][SecB]"
+}

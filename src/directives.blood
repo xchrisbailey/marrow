@@ -159,5 +159,5 @@ pub fn expand(html: str, on_directive: |Directive| -> str fails E) -> str fails 
         }
     }
 
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str_lossy(move out)
 }

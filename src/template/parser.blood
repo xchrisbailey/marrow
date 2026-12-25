@@ -30,6 +30,14 @@ pub enum Expr {
     Float { v: f64 }
     Str { v: str }
     Ident { name: str }
+    Path {
+        root: str
+        fields: Vec<str>
+        is_global: bool
+        is_page_content: bool
+        uses_collections: bool
+        data_key: str
+    }
     List { items: Vec<Expr> }
     Member { base: Box<Expr>, field: str }
     Index { base: Box<Expr>, index: Box<Expr> }
@@ -253,7 +261,39 @@ priv fn parse_expr_postfix(mut p: ExprParser) -> Expr fails { TemplateError } {
                 .Null => "null"
                 _ => fail ep_err(p, "expected property name after '.'")
             }
-            base = .Member { base: Box.new(move base), field: move field }
+            if field != "length" {
+                base = match move base {
+                    .Ident { name } => {
+                        let is_glob = name.starts_with("$$")
+                        let is_pc = name == "$$page" && field == "content"
+                        let uses_col = name == "$$pages" || name == "$$sections" || name == "$$tags" || name == "$$taxonomies"
+                        let dkey = if name == "$$data" { field.clone() } else { "" }
+                        .Path {
+                            root: move name,
+                            fields: [move field],
+                            is_global: is_glob,
+                            is_page_content: is_pc,
+                            uses_collections: uses_col,
+                            data_key: move dkey,
+                        }
+                    }
+                    .Path { root, fields, is_global, uses_collections, data_key, .. } => {
+                        let new_dkey = if root == "$$data" && fields.is_empty() { field.clone() } else { move data_key }
+                        fields.push(move field)
+                        .Path {
+                            root: move root,
+                            fields: move fields,
+                            is_global: is_global,
+                            is_page_content: false,
+                            uses_collections: uses_collections,
+                            data_key: move new_dkey,
+                        }
+                    }
+                    other => .Member { base: Box.new(move other), field: move field }
+                }
+            } else {
+                base = .Member { base: Box.new(move base), field: move field }
+            }
         } else if ep_peek(p) is .LBracket {
             let _ = ep_bump(mut p)
             let idx = parse_expr_ternary(mut p)?

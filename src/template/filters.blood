@@ -12,7 +12,7 @@ pub fn xml_escape(s: str) -> str {
         else if ch == '\'' { b.push_str("&apos;") }
         else { b.push_byte(ch) }
     }
-    b.to_str() ?? ""
+    std.bytes.Bytes.into_str_lossy(move b)
 }
 
 pub fn ascii_lower(s: str) -> str {
@@ -25,7 +25,7 @@ pub fn ascii_lower(s: str) -> str {
             b.push_byte(ch)
         }
     }
-    b.to_str() ?? ""
+    std.bytes.Bytes.into_str_lossy(move b)
 }
 
 pub fn ascii_upper(s: str) -> str {
@@ -38,7 +38,7 @@ pub fn ascii_upper(s: str) -> str {
             b.push_byte(ch)
         }
     }
-    b.to_str() ?? ""
+    std.bytes.Bytes.into_str_lossy(move b)
 }
 
 priv fn parse_ymd(date_str: str) -> Option<(i64, i64, i64)> {
@@ -187,7 +187,7 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
             added += 1u64
         }
         b.push_str(s)
-        return marrow.value.from_str(b.to_str() ?? s)
+        return marrow.value.from_str(std.bytes.Bytes.into_str_lossy(move b))
     }
     if name == "starts_with" {
         if args.len() < 1u64 {
@@ -231,7 +231,7 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
                     }
                     b.push_str(items[i].to_display_str())
                 }
-                return marrow.value.from_str(b.to_str() ?? "")
+                return marrow.value.from_str(std.bytes.Bytes.into_str_lossy(move b))
             }
             _ => return marrow.value.from_str(input.to_display_str())
         }
@@ -536,5 +536,307 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
         source: source.clone(),
         line: line,
         message: "unknown filter '$name'",
+    }
+}
+
+pub struct FilterStep {
+    pub name: str
+    pub args: Vec<marrow.value.Value>
+    pub line: u64
+}
+
+pub fn is_fusible_list_filter(name: str) -> bool {
+    name == "where"
+        || name == "where_not"
+        || name == "where_eq"
+        || name == "where_ne"
+        || name == "where_prefix"
+        || name == "where_lte"
+        || name == "where_gte"
+        || name == "where_lt"
+        || name == "where_gt"
+        || name == "where_contains"
+        || name == "sort_by"
+        || name == "reverse"
+        || name == "slice"
+}
+
+priv fn match_filter_item(
+    name: str,
+    it: marrow.value.Value,
+    args: [marrow.value.Value],
+    field: str,
+    prefix: str,
+) -> bool {
+    if name == "where" || name == "where_not" {
+        let truthy = match it.get_path_view(field) {
+            .Some(fv) => fv.is_truthy()
+            .None => false
+        }
+        return truthy == (name == "where")
+    }
+    if name == "where_eq" || name == "where_ne" {
+        let is_eq = match it.get_path_view(field) {
+            .Some(fv) => fv == args[1]
+            .None => args[1] is .Null
+        }
+        return is_eq == (name == "where_eq")
+    }
+    if name == "where_prefix" {
+        if it.get_path_view(field) is .Some(fv) {
+            return match fv {
+                .Str { v } => v.starts_with(prefix)
+                _ => fv.to_display_str().starts_with(prefix)
+            }
+        }
+        return false
+    }
+    if name == "where_lte" || name == "where_gte" || name == "where_lt" || name == "where_gt" {
+        if it.get_path_view(field) is .Some(fv) {
+            let ord = marrow.value.cmp_value(fv, args[1])
+            return if name == "where_lte" {
+                ord != .Greater
+            } else if name == "where_gte" {
+                ord != .Less
+            } else if name == "where_lt" {
+                ord == .Less
+            } else {
+                ord == .Greater
+            }
+        }
+        return false
+    }
+    if name == "where_contains" {
+        if it.get_path_view(field) is .Some(fv) {
+            return match fv {
+                .List { items: sub } => list_contains_val(sub.view_of(), args[1])
+                .Str { v } => v.contains(prefix)
+                _ => false
+            }
+        }
+        return false
+    }
+    false
+}
+
+/// Applies a chain of list filters over borrowed `items` using an index vector,
+/// cloning only the final surviving elements once at the end.
+pub fn apply_fused_list_filters(
+    items: [marrow.value.Value],
+    steps: [FilterStep],
+    source: str,
+) -> marrow.value.Value fails { TemplateError } {
+    let indices: Vec<u64> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        indices.push(i)
+    }
+
+    for step in steps {
+        let name = step.name
+        let args = step.args.view_of()
+        let line = step.line
+        if name == "where" || name == "where_not" {
+            if args.len() < 1u64 {
+                fail TemplateError { source: source.clone(), line: line, message: "filter '$name' requires a field path argument" }
+            }
+            let field = args[0].to_display_str()
+            let write = 0u64
+            for read in 0u64..indices.len() {
+                let idx = indices[read]
+                if match_filter_item(name, items[idx], args, field, "") {
+                    indices[write] = idx
+                    write += 1u64
+                }
+            }
+            indices.truncate(write)
+        } else if name == "where_eq" || name == "where_ne" {
+            if args.len() < 2u64 {
+                fail TemplateError { source: source.clone(), line: line, message: "filter '$name' requires field and value arguments" }
+            }
+            let field = args[0].to_display_str()
+            let write = 0u64
+            for read in 0u64..indices.len() {
+                let idx = indices[read]
+                if match_filter_item(name, items[idx], args, field, "") {
+                    indices[write] = idx
+                    write += 1u64
+                }
+            }
+            indices.truncate(write)
+        } else if name == "where_prefix" {
+            if args.len() < 2u64 {
+                fail TemplateError { source: source.clone(), line: line, message: "filter 'where_prefix' requires field and prefix arguments" }
+            }
+            let field = args[0].to_display_str()
+            let prefix = args[1].to_display_str()
+            let write = 0u64
+            for read in 0u64..indices.len() {
+                let idx = indices[read]
+                if match_filter_item(name, items[idx], args, field, prefix) {
+                    indices[write] = idx
+                    write += 1u64
+                }
+            }
+            indices.truncate(write)
+        } else if name == "where_lte" || name == "where_gte" || name == "where_lt" || name == "where_gt" {
+            if args.len() < 2u64 {
+                fail TemplateError { source: source.clone(), line: line, message: "filter '$name' requires field and bound arguments" }
+            }
+            let field = args[0].to_display_str()
+            let write = 0u64
+            for read in 0u64..indices.len() {
+                let idx = indices[read]
+                if match_filter_item(name, items[idx], args, field, "") {
+                    indices[write] = idx
+                    write += 1u64
+                }
+            }
+            indices.truncate(write)
+        } else if name == "where_contains" {
+            if args.len() < 2u64 {
+                fail TemplateError { source: source.clone(), line: line, message: "filter 'where_contains' requires field and value arguments" }
+            }
+            let field = args[0].to_display_str()
+            let needle = args[1].to_display_str()
+            let write = 0u64
+            for read in 0u64..indices.len() {
+                let idx = indices[read]
+                if match_filter_item(name, items[idx], args, field, needle) {
+                    indices[write] = idx
+                    write += 1u64
+                }
+            }
+            indices.truncate(write)
+        } else if name == "sort_by" {
+            if args.len() < 1u64 {
+                fail TemplateError { source: source.clone(), line: line, message: "filter 'sort_by' requires a field path argument" }
+            }
+            let field = args[0].to_display_str()
+            let desc = args.len() >= 2u64 && ascii_lower(args[1].to_display_str()) == "desc"
+            indices.sort_by { ai, bi =>
+                let ord = match items[ai].get_path_view(field) {
+                    .Some(av) => match items[bi].get_path_view(field) {
+                        .Some(bv) => marrow.value.cmp_value(av, bv)
+                        .None => marrow.value.cmp_value(av, marrow.value.null())
+                    }
+                    .None => match items[bi].get_path_view(field) {
+                        .Some(bv) => marrow.value.cmp_value(marrow.value.null(), bv)
+                        .None => Ordering.Equal
+                    }
+                }
+                if desc {
+                    match ord {
+                        .Less => .Greater
+                        .Greater => .Less
+                        .Equal => .Equal
+                    }
+                } else {
+                    ord
+                }
+            }
+        } else if name == "reverse" {
+            let n = indices.len()
+            let lo = 0u64
+            while lo + lo + 1u64 < n {
+                let hi = n - 1u64 - lo
+                let tmp = indices[lo]
+                indices[lo] = indices[hi]
+                indices[hi] = tmp
+                lo += 1u64
+            }
+        } else if name == "slice" {
+            let n = indices.len()
+            let start = if args.len() >= 1u64 {
+                let s = args[0].as_int() ?? 0
+                if s < 0 { 0u64 } else if s.to_u64() > n { n } else { s.to_u64() }
+            } else { 0u64 }
+            let end = if args.len() >= 2u64 {
+                let e = args[1].as_int() ?? n.to_i64()
+                if e < 0 { 0u64 } else if e.to_u64() > n { n } else { e.to_u64() }
+            } else { n }
+            if start >= end {
+                indices.clear()
+            } else if start > 0u64 {
+                let count = end - start
+                for i in 0u64..count {
+                    indices[i] = indices[start + i]
+                }
+                indices.truncate(count)
+            } else if end < n {
+                indices.truncate(end)
+            }
+        }
+    }
+
+    let out: Vec<marrow.value.Value> = Vec.with_capacity(indices.len())
+    for idx in indices {
+        out.push(items[idx].clone())
+    }
+    marrow.value.from_list(move out)
+}
+
+/// Applies a filter to an owned `Value`, mutating lists in place to avoid cloning items.
+pub fn apply_filter_owned(
+    name: str,
+    move input: marrow.value.Value,
+    args: [marrow.value.Value],
+    source: str,
+    line: u64,
+) -> marrow.value.Value fails { TemplateError } {
+    if name == "default" {
+        if !input.is_truthy() {
+            return if args.len() >= 1u64 { args[0].clone() } else { marrow.value.from_str("") }
+        }
+        return input
+    }
+    if name == "first" {
+        return match move input {
+            .List { items } => if items.len() > 0u64 { items[0].clone() } else { marrow.value.null() }
+            _ => marrow.value.null()
+        }
+    }
+    if name == "last" {
+        return match move input {
+            .List { items } => if items.len() > 0u64 { items[items.len() - 1u64].clone() } else { marrow.value.null() }
+            _ => marrow.value.null()
+        }
+    }
+    if is_fusible_list_filter(name) {
+        return match move input {
+            .List { items } => {
+                let arg_vec: Vec<marrow.value.Value> = Vec.with_capacity(args.len())
+                for a in args {
+                    arg_vec.push(a.clone())
+                }
+                let steps: Vec<FilterStep> = [FilterStep { name: name.clone(), args: move arg_vec, line: line }]
+                apply_fused_list_filters(items.view_of(), steps.view_of(), source)?
+            }
+            other => apply_filter(name, other, args, source, line)?
+        }
+    }
+    apply_filter(name, input, args, source, line)?
+}
+
+pub fn apply_map_lookup_view(input: marrow.value.Value, table: marrow.value.Value) -> marrow.value.Value {
+    match input {
+        .List { items } => {
+            let out: Vec<marrow.value.Value> = Vec.with_capacity(items.len())
+            for it in items {
+                let k = it.to_display_str()
+                let v = match table.get_view(k) {
+                    .Some(found) => found.to_owned()
+                    .None => it.clone()
+                }
+                out.push(move v)
+            }
+            marrow.value.from_list(move out)
+        }
+        _ => {
+            let k = input.to_display_str()
+            match table.get_view(k) {
+                .Some(found) => found.to_owned()
+                .None => input.clone()
+            }
+        }
     }
 }
