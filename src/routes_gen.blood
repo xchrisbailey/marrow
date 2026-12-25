@@ -342,7 +342,6 @@ priv fn make_page_link(p: marrow.router.PageEntry) -> marrow.router.PageLink {
 pub fn compute_series_and_related(mut pages: Vec<marrow.router.PageEntry>, cfg: marrow.config.Config) {
     // 1. Ordered series navigation (for any page declaring frontmatter `series`, or ordered taxonomies)
     let series_slug_order: Vec<str> = []
-    let series_display: Map<str, str> = Map.new()
     let series_indices: Map<str, Vec<u64>> = Map.new()
 
     for i in 0u64..pages.len() {
@@ -354,21 +353,22 @@ pub fn compute_series_and_related(mut pages: Vec<marrow.router.PageEntry>, cfg: 
         if !pages[i].is_html || pages[i].is_section_index || pages[i].source_path.starts_with("<taxonomy:") {
             continue
         }
-        let s_terms = marrow.router.extract_taxonomy_terms(pages[i], "series")
-        if !s_terms.is_empty() {
-            let sname = s_terms[0].clone()
-            let sl = marrow.markdown.slugify_heading(sname)
-            if !sl.is_empty() {
-                pages[i].series_name = sname.clone()
-                match series_indices.remove(sl) {
-                    .Some(list) => {
-                        list.push(i)
-                        series_indices.insert(move sl, move list)
-                    }
-                    .None => {
-                        series_slug_order.push(sl.clone())
-                        series_display.insert(sl.clone(), move sname)
-                        series_indices.insert(move sl, [i])
+        if pages[i].params.get_view("series") is .Some(_) {
+            let s_terms = marrow.router.extract_taxonomy_terms(pages[i], "series")
+            if !s_terms.is_empty() {
+                let sname = s_terms[0].clone()
+                let sl = marrow.markdown.slugify_heading(sname)
+                if !sl.is_empty() {
+                    pages[i].series_name = move sname
+                    match series_indices.remove(sl) {
+                        .Some(list) => {
+                            list.push(i)
+                            series_indices.insert(move sl, move list)
+                        }
+                        .None => {
+                            series_slug_order.push(sl.clone())
+                            series_indices.insert(move sl, [i])
+                        }
                     }
                 }
             }
@@ -376,7 +376,7 @@ pub fn compute_series_and_related(mut pages: Vec<marrow.router.PageEntry>, cfg: 
     }
 
     for sl in series_slug_order {
-        let idxs = series_indices.lookup(sl) ?? []
+        let idxs = series_indices.remove(sl) ?? []
         idxs.sort_by { ai, bi => cmp_series_pages(pages[ai], pages[bi]) }
         let links: Vec<marrow.router.PageLink> = Vec.with_capacity(idxs.len())
         for idx in idxs {
@@ -395,11 +395,10 @@ pub fn compute_series_and_related(mut pages: Vec<marrow.router.PageEntry>, cfg: 
     }
 
     // 2. Auto-computed related content ($page.related)
-    if cfg.related_limit == 0u64 {
+    let limit = cfg.related_limit
+    if limit == 0u64 {
         return
     }
-    let content_idxs: Vec<u64> = []
-    let page_terms: Vec<Vec<str>> = []
     let extra_tax_names: Vec<str> = []
     for tc in cfg.taxonomies {
         if tc.name != "tags" {
@@ -407,85 +406,188 @@ pub fn compute_series_and_related(mut pages: Vec<marrow.router.PageEntry>, cfg: 
         }
     }
 
+    // Collect eligible content pages and precompute ISO dates once.
+    // Sorting once by (iso_date DESC, url_path ASC) makes rank `r in 0..m`
+    // the exact canonical tie-break key (integer compare instead of string allocations).
+    let ranked: Vec<(u64, str)> = []
     for i in 0u64..pages.len() {
         if !pages[i].is_html || pages[i].is_section_index || pages[i].source_path.starts_with("<taxonomy:") {
             continue
         }
-        content_idxs.push(i)
-        let terms: Vec<str> = []
-        let seen_t: Set<str> = Set.new()
-        for t in pages[i].tags {
-            let sl = marrow.markdown.slugify_heading(t)
-            if !sl.is_empty() && !seen_t.contains(sl) {
-                seen_t.insert(sl.clone())
-                terms.push(move sl)
-            }
-        }
-        for tname in extra_tax_names {
-            for t in marrow.router.extract_taxonomy_terms(pages[i], tname) {
-                let sl = "$tname:${marrow.markdown.slugify_heading(t)}"
-                if !seen_t.contains(sl) {
-                    seen_t.insert(sl.clone())
-                    terms.push(move sl)
-                }
-            }
-        }
-        page_terms.push(move terms)
+        let iso = marrow.template.format_iso_date(pages[i].date)
+        ranked.push((i, move iso))
     }
 
-    if content_idxs.len() < 2u64 {
+    let m = ranked.len()
+    if m < 2u64 {
         return
     }
 
-    for ci in 0u64..content_idxs.len() {
-        let pi = content_idxs[ci]
-        let scored: Vec<(u64, u64)> = []
-        for cj in 0u64..content_idxs.len() {
-            if ci == cj {
-                continue
+    ranked.sort_by { a, b =>
+        let ord = marrow.value.cmp_str(b.1, a.1)
+        if ord != .Equal {
+            ord
+        } else {
+            marrow.value.cmp_str(pages[a.0].url_path, pages[b.0].url_path)
+        }
+    }
+
+    // Build integer-indexed inverted term index and per-section top-(limit+1) lists.
+    let page_links: Vec<marrow.router.PageLink> = Vec.with_capacity(m)
+    let term_to_id: Map<str, u64> = Map.new()
+    let postings: Vec<Vec<u64>> = []
+    let page_term_ids: Vec<Vec<u64>> = Vec.with_capacity(m)
+    let sec_to_id: Map<str, u64> = Map.new()
+    let sec_top_ranks: Vec<Vec<u64>> = []
+    let page_sec_id: Vec<i64> = Vec.with_capacity(m)
+
+    let has_extra_tax = !extra_tax_names.is_empty()
+    let max_sec_top = limit + 1u64
+
+    for r in 0u64..m {
+        let pi = ranked[r].0
+        page_links.push(make_page_link(pages[pi]))
+
+        if pages[pi].section.is_empty() {
+            page_sec_id.push(-1i64)
+        } else {
+            let sid: u64 = match sec_to_id.lookup(pages[pi].section) {
+                .Some(id) => id
+                .None => {
+                    let id = sec_top_ranks.len()
+                    sec_to_id.insert(pages[pi].section.clone(), id)
+                    sec_top_ranks.push([])
+                    id
+                }
             }
-            let pj = content_idxs[cj]
-            let score = 0u64
-            if !pages[pi].section.is_empty() && pages[pi].section == pages[pj].section {
-                score += 1u64
+            page_sec_id.push(sid.to_i64())
+            if sec_top_ranks[sid].len() < max_sec_top {
+                sec_top_ranks[sid].push(r)
             }
-            for ta in page_terms[ci] {
-                for tb in page_terms[cj] {
-                    if ta == tb {
-                        score += 3u64
-                        break
+        }
+
+        let tids: Vec<u64> = []
+        if !pages[pi].tags.is_empty() || has_extra_tax {
+            let seen_t: Set<str> = Set.new()
+            for t in pages[pi].tags {
+                let sl = marrow.markdown.slugify_heading(t)
+                if !sl.is_empty() && !seen_t.contains(sl) {
+                    seen_t.insert(sl.clone())
+                    let tid: u64 = match term_to_id.lookup(sl) {
+                        .Some(id) => id
+                        .None => {
+                            let id = postings.len()
+                            term_to_id.insert(move sl, id)
+                            postings.push([])
+                            id
+                        }
+                    }
+                    postings[tid].push(r)
+                    tids.push(tid)
+                }
+            }
+            for tname in extra_tax_names {
+                for t in marrow.router.extract_taxonomy_terms(pages[pi], tname) {
+                    let sl = "$tname:${marrow.markdown.slugify_heading(t)}"
+                    if !seen_t.contains(sl) {
+                        seen_t.insert(sl.clone())
+                        let tid: u64 = match term_to_id.lookup(sl) {
+                            .Some(id) => id
+                            .None => {
+                                let id = postings.len()
+                                term_to_id.insert(move sl, id)
+                                postings.push([])
+                                id
+                            }
+                        }
+                        postings[tid].push(r)
+                        tids.push(tid)
                     }
                 }
             }
-            if score > 0u64 {
-                scored.push((score, pj))
+        }
+        page_term_ids.push(move tids)
+    }
+
+    // Reusable scratch buffers for sparse accumulation and top-K selection.
+    let scores: Vec<u64> = Vec.with_capacity(m)
+    for _ in 0u64..m {
+        scores.push(0u64)
+    }
+    let touched: Vec<u64> = Vec.with_capacity(64u64)
+    let top: Vec<(u64, u64)> = Vec.with_capacity(limit + 1u64)
+
+    for r in 0u64..m {
+        // Accumulate +3 per shared normalized taxonomy term via integer slice indexing.
+        for tid in page_term_ids[r] {
+            for q in postings[tid] {
+                if q == r {
+                    continue
+                }
+                if scores[q] == 0u64 {
+                    touched.push(q)
+                }
+                scores[q] = scores[q] + 3u64
             }
         }
-        if scored.is_empty() {
-            continue
+
+        let my_sec = page_sec_id[r]
+        top.clear()
+
+        for q in touched {
+            let s = scores[q] + (if my_sec >= 0i64 && page_sec_id[q] == my_sec { 1u64 } else { 0u64 })
+            if top.len() == limit {
+                let last = top[limit - 1u64]
+                if s < last.0 || (s == last.0 && q >= last.1) {
+                    continue
+                }
+            }
+            let ins = top.len()
+            for idx in 0u64..top.len() {
+                let cur = top[idx]
+                if s > cur.0 || (s == cur.0 && q < cur.1) {
+                    ins = idx
+                    break
+                }
+            }
+            top.push((s, q))
+            let j = top.len() - 1u64
+            while j > ins {
+                top[j] = top[j - 1u64]
+                j -= 1u64
+            }
+            top[ins] = (s, q)
+            if top.len() > limit {
+                let _ = top.pop() ?? (0u64, 0u64)
+            }
         }
-        scored.sort_by { a, b =>
-            if a.0 > b.0 {
-                .Less
-            } else if a.0 < b.0 {
-                .Greater
-            } else {
-                let da = marrow.template.format_iso_date(pages[a.1].date)
-                let db = marrow.template.format_iso_date(pages[b.1].date)
-                let ord = marrow.value.cmp_str(db, da)
-                if ord != .Equal {
-                    ord
-                } else {
-                    marrow.value.cmp_str(pages[a.1].url_path, pages[b.1].url_path)
+
+        // Fill remaining slots with score-1 same-section candidates (already sorted by rank ASC).
+        if top.len() < limit && my_sec >= 0i64 {
+            let sid = my_sec.to_u64()
+            for q in sec_top_ranks[sid] {
+                if q == r || scores[q] > 0u64 {
+                    continue
+                }
+                top.push((1u64, q))
+                if top.len() >= limit {
+                    break
                 }
             }
         }
-        let take = if scored.len() > cfg.related_limit { cfg.related_limit } else { scored.len() }
-        let rel_links: Vec<marrow.router.PageLink> = Vec.with_capacity(take)
-        for k in 0u64..take {
-            rel_links.push(make_page_link(pages[scored[k].1]))
+
+        if !top.is_empty() {
+            let rel_links: Vec<marrow.router.PageLink> = Vec.with_capacity(top.len())
+            for k in 0u64..top.len() {
+                rel_links.push(page_links[top[k].1].clone())
+            }
+            pages[ranked[r].0].related = move rel_links
         }
-        pages[pi].related = move rel_links
+
+        for q in touched {
+            scores[q] = 0u64
+        }
+        touched.clear()
     }
 }
 
@@ -600,7 +702,7 @@ pub fn append_taxonomy_pages(
             }
             let pvals: Vec<marrow.value.Value> = Vec.with_capacity(plist.len())
             for tp in plist {
-                pvals.push(marrow.router.page_to_value(tp, ""))
+                pvals.push(marrow.router.page_to_summary_value(tp))
             }
             let tpath = "/$tname/$sl/"
             let turl = join_site_url(cfg.site.url, tpath)
@@ -793,7 +895,7 @@ pub fn expand_paginated_pages(
                 if !target_sec.is_empty() && cp.section != target_sec {
                     continue
                 }
-                all_items.push(marrow.router.page_to_value(cp, ""))
+                all_items.push(marrow.router.page_to_summary_value(cp))
             }
         }
 
