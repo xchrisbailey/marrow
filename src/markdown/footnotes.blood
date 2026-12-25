@@ -148,6 +148,16 @@ priv fn preprocess_footnotes(src: str) -> FootnotePreprocess {
                     } else if c0 == fch {
                         in_f = false
                         fch = 0u8
+                        while i < n {
+                            let ch = body_src.byte(i)
+                            out.push_byte(ch)
+                            i += 1u64
+                            if ch == '\n' {
+                                break
+                            }
+                        }
+                        at_line_start = true
+                        continue
                     }
                 }
             }

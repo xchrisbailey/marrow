@@ -1,0 +1,25 @@
+<footer class="site-footer">
+  <div class="site-footer-inner">
+    <div class="footer-brand">
+      <a class="brand" href="/">
+        <span class="brand-mark"><marrow:inline src="icons/logo-dark.svg" /></span>
+        <span class="brand-word">MARROW</span>
+      </a>
+      <p class="footer-copy">Static sites, down to the bone. Written in <a href="{{ $site.blood_url }}" rel="noopener">Blood</a> with zero JavaScript runtime.</p>
+    </div>
+
+    <div class="footer-links">
+      <a href="/docs/getting-started/">Getting Started</a>
+      <a href="/docs/cli/">CLI Reference</a>
+      <a href="/docs/content-and-markdown/">Markdown</a>
+      <a href="/docs/templates-and-directives/">Directives</a>
+      <a href="/docs/configuration/">Configuration</a>
+      <a href="/docs/benchmarks/">Benchmarks</a>
+      <a href="{{ $site.repo }}" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  <div class="site-footer-bar">
+    <span>Marrow v{{ $site.version }} — Built with Marrow in Blood</span>
+    <span>MIT License · Single native binary</span>
+  </div>
+</footer>

@@ -1,0 +1,222 @@
+---
+title: "Marrow — Static sites, down to the bone"
+summary: "A fast, native static site generator written in Blood. Single binary, zero JavaScript runtime, built-in Markdown, Mermaid, LaTeX, responsive images, and live reload."
+body_class: "surface-dark"
+---
+<section class="hero">
+  <marrow:image src="img/expressway-hero.jpg" widths="800,1400" sizes="100vw" placeholder="blur" loading="eager" fetchpriority="high" class="hero-art" alt="Hand-inked dark expressway at midnight with twin crimson taillight ribbons" />
+  <div class="hero-vignette" aria-hidden="true"></div>
+
+  {{#partial src="nav" surface="dark"}}
+
+  <div class="hero-body">
+    <div class="hero-stack">
+      <div class="masthead-row">
+        <svg class="masthead-svg" viewBox="0 0 800 144" fill="none" role="img" aria-label="MARROW">
+          <defs>
+            <mask id="marrow-cut-mask">
+              <rect x="0" y="0" width="800" height="144" fill="#FFFFFF" />
+              <polygon points="0,98 800,74 800,79.5 0,103.5" fill="#000000" />
+            </mask>
+          </defs>
+          <g mask="url(#marrow-cut-mask)">
+            <text x="0" y="128" fill="#D91627" font-family="'DIN Condensed','Avenir Next Condensed','Impact','Arial Narrow',sans-serif" font-weight="900" font-size="160" letter-spacing="6">MARROW</text>
+          </g>
+          <rect x="0" y="138" width="760" height="2" fill="#EFE9DD" opacity="0.24" />
+          <rect x="0" y="138" width="160" height="2" fill="#EFE9DD" />
+        </svg>
+        <div class="hanko-seal" aria-hidden="true"><span>マロウ</span></div>
+      </div>
+
+      <h1 class="hero-headline">Born in Blood. Built for raw speed.</h1>
+      <p class="hero-lead">A single-binary static site generator with zero JavaScript runtime. Markdown, syntax highlighting, Mermaid diagrams, LaTeX math, responsive images, and SSE live reload — natively compiled.</p>
+
+      <div class="hero-actions">
+        <a class="btn-primary" href="/docs/getting-started/">Get Started &rarr;</a>
+        <a class="btn-ghost" href="#benchmarks">Read Benchmarks</a>
+      </div>
+
+      <div class="install-bar">
+        <code><span class="install-prompt">$</span>{{ $site.install_cmd }}</code>
+        <button type="button" class="copy-btn" data-copy="{{ $site.install_cmd }}" data-label="Copy">Copy</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="stat-strip" aria-label="Key benchmarks">
+  <div class="stat-strip-inner">
+    <div class="stat-cell">
+      <div class="stat-label">Cold Build (100)</div>
+      <div class="stat-value">13.0<span class="stat-unit">ms</span></div>
+    </div>
+    <div class="stat-cell">
+      <div class="stat-label">Peak RSS (100)</div>
+      <div class="stat-value">8.6<span class="stat-unit">MB</span></div>
+    </div>
+    <div class="stat-cell">
+      <div class="stat-label">Throughput (1k)</div>
+      <div class="stat-value">15,341<span class="stat-unit">p/s</span></div>
+    </div>
+    <div class="stat-cell">
+      <div class="stat-label">Runtime Deps</div>
+      <div class="stat-value">0<span class="stat-unit">JS</span></div>
+    </div>
+  </div>
+</section>
+
+<main class="bone-band">
+  <div class="bone-band-inner">
+
+    <section aria-labelledby="plate-arch">
+      <div class="plate-head">
+        <div>
+          <div class="eyebrow">Plate 01 // Architecture</div>
+          <h2 id="plate-arch" class="plate-title">Stripped to the Marrow</h2>
+        </div>
+        <p class="plate-desc">No Node.js toolchain, no Python environment, no garbage collector pause. Just a native Blood binary reading Markdown and emitting clean HTML.</p>
+      </div>
+
+      <figure class="cutaway-fig">
+        <div class="cutaway-frame">
+          <marrow:image src="img/marrow-cutaway.jpg" widths="640,1200" sizes="(max-width: 1200px) 100vw, 1200px" placeholder="blur" alt="Hand-inked cutaway illustration of a bone-white turbine casing enclosing a crimson vascular marrow core" />
+        </div>
+        <figcaption class="cutaway-cap">
+          <span><strong>FIG. 01</strong> — Bone casing: single native executable · Crimson core: Blood 0.3 engine</span>
+          <span>Incremental 1,000-page rebuild: <span class="accent">18.0 ms</span></span>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section id="benchmarks" aria-labelledby="plate-bench" data-bench-root>
+      <div class="plate-head plate-head-strong">
+        <div>
+          <div class="eyebrow">Plate 02 // Benchmarks</div>
+          <h2 id="plate-bench" class="plate-title">Measured Against Zola &amp; Hugo</h2>
+        </div>
+        <div class="bench-toggle" role="group" aria-label="Benchmark metric">
+          <button type="button" class="bench-btn is-active" data-bench-mode="time" aria-pressed="true">Wall Clock (ms)</button>
+          <button type="button" class="bench-btn" data-bench-mode="rss" aria-pressed="false">Peak RSS (MB)</button>
+        </div>
+      </div>
+
+      <div class="bench-rows">
+        {{#each $data.benchmarks.workloads as w}}
+        <div class="bench-row" data-bench-row data-note-time="{{ w.note_time }}" data-note-rss="{{ w.note_rss }}">
+          <div>
+            <div class="bench-name">{{ w.name }}</div>
+            <div class="bench-note" data-bench-note>{{ w.note_time }}</div>
+          </div>
+          <div class="bench-bars">
+            <div class="bench-line">
+              <span class="bench-tool is-marrow">Marrow</span>
+              <div class="bench-track">
+                <div class="bench-fill marrow" data-bar="marrow" data-time-pct="{{ w.time_marrow_pct }}" data-rss-pct="{{ w.rss_marrow_pct }}" style="width: {{ w.time_marrow_pct }}%"></div>
+              </div>
+              <span class="bench-val is-marrow" data-val="marrow" data-time-val="{{ w.marrow_ms }}" data-rss-val="{{ w.marrow_rss }}">{{ w.marrow_ms }}</span>
+            </div>
+            <div class="bench-line">
+              <span class="bench-tool">Zola</span>
+              <div class="bench-track">
+                {{#if w.has_zola}}
+                <div class="bench-fill zola" data-bar="zola" data-time-pct="{{ w.time_zola_pct }}" data-rss-pct="{{ w.rss_zola_pct }}" style="width: {{ w.time_zola_pct }}%"></div>
+                {{/if}}
+              </div>
+              <span class="bench-val" data-val="zola" data-time-val="{{ w.zola_ms }}" data-rss-val="{{ w.zola_rss }}">{{ w.zola_ms }}</span>
+            </div>
+            <div class="bench-line">
+              <span class="bench-tool">Hugo</span>
+              <div class="bench-track">
+                <div class="bench-fill hugo" data-bar="hugo" data-time-pct="{{ w.time_hugo_pct }}" data-rss-pct="{{ w.rss_hugo_pct }}" style="width: {{ w.time_hugo_pct }}%"></div>
+              </div>
+              <span class="bench-val is-hugo" data-val="hugo" data-time-val="{{ w.hugo_ms }}" data-rss-val="{{ w.hugo_rss }}">{{ w.hugo_ms }}</span>
+            </div>
+          </div>
+        </div>
+        {{/each}}
+      </div>
+
+      <p class="bench-footnote">Apple Silicon · <code>blood build --release --opt 3 --lto full</code> · 2 warmups + 9 runs · vs Zola 0.23.6 &amp; Hugo 0.172.3. Lower is better. <a href="/docs/benchmarks/">Full methodology &rarr;</a></p>
+    </section>
+
+    <section class="split-plate" aria-labelledby="plate-cap">
+      <div>
+        <div class="eyebrow">Plate 03 // Capabilities</div>
+        <h2 id="plate-cap" class="plate-title">Batteries Included.</h2>
+
+        <div class="index-list">
+          <div class="index-item">
+            <span class="index-num">01</span>
+            <div>
+              <h4>Native Markdown, Diagrams &amp; Math</h4>
+              <p>GFM, syntax highlighting with line focus, Mermaid SVG diagrams, LaTeX math, callouts, footnotes, auto-TOC, and shortcodes.</p>
+            </div>
+          </div>
+          <div class="index-item">
+            <span class="index-num">02</span>
+            <div>
+              <h4>Expressive Templates &amp; Inheritance</h4>
+              <p>Handlebars-style expressions, layout inheritance (<code>#block</code>, <code>#override</code>, <code>#fill</code>), partials, <code>#expect</code> assertions, i18n, and 35+ filters.</p>
+            </div>
+          </div>
+          <div class="index-item">
+            <span class="index-num">03</span>
+            <div>
+              <h4>Images, OG Cards &amp; Asset Pipeline</h4>
+              <p>Fingerprinted CSS/JS bundles, responsive WebP <code>&lt;picture&gt;</code> with LQIP placeholders, dynamic SVG-to-PNG OG images, feeds, and search index.</p>
+            </div>
+          </div>
+          <div class="index-item">
+            <span class="index-num">04</span>
+            <div>
+              <h4>Incremental Builds &amp; Strict CLI</h4>
+              <p>Dependency-tracked rebuilds, SSE live reload, strict internal and external link checking, route inspection, and shell completions.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="eyebrow">Configuration // marrow.toml</div>
+        <h2 class="plate-title">Clear Config.</h2>
+        <div class="code-plate">
+          <div class="code-plate-head">
+            <span>marrow.toml + layouts/post.hbs</span>
+            <span class="code-plate-tag">TOML / HBS</span>
+          </div>
+          <pre><code><span class="c"># marrow.toml</span>
+[site]
+title = <span class="s">"Marrow"</span>
+url   = <span class="s">"https://marrow.dev/"</span>
+
+[markdown]
+highlight = <span class="k">true</span>
+mermaid   = <span class="k">true</span>
+math      = <span class="k">true</span>
+
+<span class="c">&lt;!-- layouts/post.hbs --&gt;</span>
+<span class="k">&#123;&#123;#block name="content"&#125;&#125;</span>
+  &lt;marrow:image <span class="s">src="hero.jpg" placeholder="blur"</span> /&gt;
+  &lt;marrow:og-image <span class="s">template="og-card"</span> /&gt;
+  &lt;article&gt;<span class="s">&#123;&#123;&#123; $page.content &#125;&#125;&#125;</span>&lt;/article&gt;
+<span class="k">&#123;&#123;/block&#125;&#125;</span></code></pre>
+        </div>
+      </div>
+    </section>
+
+  </div>
+</main>
+
+<section class="cta-strip">
+  <div class="cta-strip-inner">
+    <div>
+      <h3>Start building in seconds.</h3>
+      <p>Install the single native binary and scaffold your first project with <code>marrow init</code>.</p>
+    </div>
+    <div class="hero-actions">
+      <a class="btn-primary" href="/docs/getting-started/">Read the Handbook &rarr;</a>
+    </div>
+  </div>
+</section>
+
+{{#partial src="footer"}}
