@@ -852,3 +852,132 @@ pub fn parse_template(src: str, source_name: str) -> Vec<Node> fails { TemplateE
     let bp = BlockParser { toks: move toks, paired: move paired, pos: 0u64, source: source_name.clone() }
     parse_nodes(mut bp, 0u64)?
 }
+
+@derive(Copy)
+pub struct TemplateRefs {
+    pub uses_pages: bool = false
+    pub uses_sections: bool = false
+    pub uses_tags: bool = false
+    pub uses_taxonomies: bool = false
+    pub uses_related: bool = false
+    pub uses_taxonomy_global: bool = false
+    pub uses_term_pages_on_list: bool = false
+}
+
+priv fn mark_ident_ref(name: str, mut refs: TemplateRefs) {
+    if name == "$$pages" {
+        refs.uses_pages = true
+    } else if name == "$$sections" || name == "$$section" {
+        refs.uses_sections = true
+    } else if name == "$$tags" {
+        refs.uses_tags = true
+    } else if name == "$$taxonomies" {
+        refs.uses_taxonomies = true
+    } else if name == "$$taxonomy" {
+        refs.uses_taxonomy_global = true
+    } else if name == "related" {
+        refs.uses_related = true
+    }
+}
+
+priv fn scan_expr_refs(expr: Expr, mut refs: TemplateRefs) {
+    match expr {
+        .Null => {}
+        .Bool { .. } => {}
+        .Int { .. } => {}
+        .Float { .. } => {}
+        .Str { .. } => {}
+        .Ident { name } => mark_ident_ref(name, mut refs)
+        .Path { root, fields, .. } => {
+            mark_ident_ref(root, mut refs)
+            for i in 0u64..fields.len() {
+                let f = fields[i]
+                if f == "related" {
+                    refs.uses_related = true
+                } else if f == "pages" && !(root == "$$term" && i == 0u64) {
+                    refs.uses_term_pages_on_list = true
+                }
+            }
+        }
+        .List { items } => {
+            for it in items {
+                scan_expr_refs(it, mut refs)
+            }
+        }
+        .Member { base, field } => {
+            if field == "related" {
+                refs.uses_related = true
+            } else if field == "pages" {
+                let is_term_root = match base.view() {
+                    .Ident { name } => name == "$$term"
+                    _ => false
+                }
+                if !is_term_root {
+                    refs.uses_term_pages_on_list = true
+                }
+            }
+            scan_expr_refs(base.view(), mut refs)
+        }
+        .Index { base, index } => {
+            scan_expr_refs(base.view(), mut refs)
+            scan_expr_refs(index.view(), mut refs)
+            if !(index.view() is .Int { .. }) {
+                refs.uses_related = true
+                refs.uses_term_pages_on_list = true
+            }
+        }
+        .Unary { expr: inner, .. } => {
+            scan_expr_refs(inner.view(), mut refs)
+        }
+        .Binary { left, right, .. } => {
+            scan_expr_refs(left.view(), mut refs)
+            scan_expr_refs(right.view(), mut refs)
+        }
+        .Ternary { cond, then_e, else_e } => {
+            scan_expr_refs(cond.view(), mut refs)
+            scan_expr_refs(then_e.view(), mut refs)
+            scan_expr_refs(else_e.view(), mut refs)
+        }
+        .Pipe { input, args, .. } => {
+            scan_expr_refs(input.view(), mut refs)
+            for a in args {
+                scan_expr_refs(a, mut refs)
+            }
+        }
+        .Call { args, .. } => {
+            for a in args {
+                scan_expr_refs(a, mut refs)
+            }
+        }
+    }
+}
+
+pub fn scan_nodes_refs(nodes: [Node], mut refs: TemplateRefs) {
+    for n in nodes {
+        match n {
+            .Text { .. } => {}
+            .Output { expr, .. } => scan_expr_refs(expr, mut refs)
+            .If { branches, else_body, .. } => {
+                for br in branches {
+                    scan_expr_refs(br.cond, mut refs)
+                    scan_nodes_refs(br.body.view_of(), mut refs)
+                }
+                scan_nodes_refs(else_body.view_of(), mut refs)
+            }
+            .Each { list_expr, body, .. } => {
+                scan_expr_refs(list_expr, mut refs)
+                scan_nodes_refs(body.view_of(), mut refs)
+            }
+            .Var { expr, .. } => scan_expr_refs(expr, mut refs)
+            .Expect { .. } => {}
+            .Partial { props, body, .. } => {
+                for pr in props {
+                    scan_expr_refs(pr.expr, mut refs)
+                }
+                scan_nodes_refs(body.view_of(), mut refs)
+            }
+            .Block { body, .. } => scan_nodes_refs(body.view_of(), mut refs)
+            .Override { body, .. } => scan_nodes_refs(body.view_of(), mut refs)
+        }
+    }
+}

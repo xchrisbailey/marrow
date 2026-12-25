@@ -106,6 +106,85 @@ priv fn copy_static_rec(src_dir: str, out_dir: str, rel_prefix: str, mut outputs
 }
 
 
+priv fn mark_all_template_refs(mut refs: marrow.template.TemplateRefs) {
+    refs.uses_pages = true
+    refs.uses_sections = true
+    refs.uses_tags = true
+    refs.uses_taxonomies = true
+    refs.uses_related = true
+    refs.uses_taxonomy_global = true
+    refs.uses_term_pages_on_list = true
+}
+
+priv fn scan_raw_template_refs(src: str, mut refs: marrow.template.TemplateRefs) {
+    if src.contains("<marrow:og-image") {
+        mark_all_template_refs(mut refs)
+        return
+    }
+    if src.contains("$$pages") {
+        refs.uses_pages = true
+    }
+    if src.contains("$$section") {
+        refs.uses_sections = true
+    }
+    if src.contains("$$tags") {
+        refs.uses_tags = true
+    }
+    if src.contains("$$taxonomies") {
+        refs.uses_taxonomies = true
+    }
+    if src.contains("related") {
+        refs.uses_related = true
+    }
+    if src.contains("$$taxonomy") {
+        refs.uses_taxonomy_global = true
+    }
+    if src.contains(".pages") {
+        refs.uses_term_pages_on_list = true
+    }
+}
+
+priv fn analyze_site_template_refs(
+    tpl_store: marrow.layouts.TemplateStore,
+    pages: [marrow.router.PageEntry],
+) -> marrow.template.TemplateRefs {
+    let refs = marrow.template.TemplateRefs {}
+    for k in tpl_store.parsed_layouts.keys_view() {
+        if tpl_store.parsed_layouts.get_view(k) is .Some(nodes) {
+            marrow.template.scan_nodes_refs(nodes.view_of(), mut refs)
+        }
+    }
+    for k in tpl_store.parsed_partials.keys_view() {
+        if tpl_store.parsed_partials.get_view(k) is .Some(nodes) {
+            marrow.template.scan_nodes_refs(nodes.view_of(), mut refs)
+        }
+    }
+    for k in tpl_store.layouts.keys_view() {
+        if tpl_store.layouts.get_view(k) is .Some(src) {
+            if src.contains("<marrow:og-image") {
+                mark_all_template_refs(mut refs)
+                return refs
+            }
+        }
+    }
+    for k in tpl_store.partials.keys_view() {
+        if tpl_store.partials.get_view(k) is .Some(src) {
+            if src.contains("<marrow:og-image") {
+                mark_all_template_refs(mut refs)
+                return refs
+            }
+        }
+    }
+    for p in pages {
+        if p.kind == .Template {
+            scan_raw_template_refs(p.body, mut refs)
+        } else if p.kind == .Markdown && p.body.contains("{{<") {
+            scan_raw_template_refs(p.body, mut refs)
+        }
+    }
+    refs
+}
+
 priv fn run_build_core(
     opts: BuildOptions,
     prev_manifest: Option<marrow.graph.BuildManifest>,
@@ -180,7 +259,7 @@ priv fn run_build_core(
         false
     }
     if has_from_data {
-        routes.pages = expand_data_routes(routes.pages, data_res.root, cfg.site.url, tpl_store.parsed_partials)?
+        routes.pages = expand_data_routes(move routes.pages, data_res.root, cfg.site.url, tpl_store.parsed_partials)?
     }
     try {
         marrow.router.validate_frontmatter_schemas(routes.pages.view_of(), cfg)?
@@ -271,10 +350,12 @@ priv fn run_build_core(
         }
     }
 
-    // 3b. Compute ordered series & related content, auto-generate taxonomy pages, and pagination
-    marrow.router.compute_series_and_related(mut routes.pages, cfg)
-    append_taxonomy_pages(mut routes.pages, cfg, tpl_store)
-    routes.pages = expand_paginated_pages(routes.pages, cfg)
+    // 3b. Analyze template references, compute series & (demand-driven) related content,
+    // auto-generate index-based taxonomy pages, and pagination
+    let tpl_refs = analyze_site_template_refs(tpl_store, routes.pages.view_of())
+    marrow.router.compute_series_and_related_opts(mut routes.pages, cfg, tpl_refs.uses_related)
+    append_taxonomy_pages_with_refs(mut routes.pages, cfg, tpl_store, tpl_refs)
+    routes.pages = expand_paginated_pages(move routes.pages, cfg)
 
     // 3c. Determine incremental plan
     let use_incremental = false
@@ -302,9 +383,15 @@ priv fn run_build_core(
         }
     }
 
-    // 4. Build shared template globals ONCE (borrowed across every page and layout)
+    // 4. Build shared template globals ONCE (demand-driven so unreferenced collections cost 0 allocations)
     let active_tax_cfgs = effective_taxonomies(cfg, tpl_store)
-    let collections = marrow.router.build_collection_values_with_taxonomies(routes.pages.view_of(), active_tax_cfgs.view_of())
+    let col_demand = marrow.router.CollectionDemand {
+        pages: tpl_refs.uses_pages,
+        sections: tpl_refs.uses_sections,
+        tags: tpl_refs.uses_tags,
+        taxonomies: tpl_refs.uses_taxonomies,
+    }
+    let collections = marrow.router.build_collection_values_demand(routes.pages.view_of(), active_tax_cfgs.view_of(), col_demand)
     let site_val = cfg.site_value()
     let build_val = marrow.value.empty_obj()
     build_val.set("date", marrow.value.from_str(today.clone()))
