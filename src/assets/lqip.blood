@@ -1,0 +1,218 @@
+namespace marrow.assets
+
+struct ImageMetaParsed {
+    orig_w: u32
+    orig_h: u32
+    orig_ext: str
+    variant_hashes: Map<str, str>
+    dom_color: str
+    lqip_grid: str
+    loaded: bool
+    dirty: bool
+}
+
+priv fn push_hex_u8(v: u8, mut out: std.bytes.Bytes) {
+    let digits = "0123456789abcdef"
+    out.push_byte(digits.byte(((v >> 4u8) & 0xFu8).to_u64()))
+    out.push_byte(digits.byte((v & 0xFu8).to_u64()))
+}
+
+priv fn compute_lqip_meta(w: u32, h: u32, pixels: [u8]) -> (str, str) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu == 0u64 || hu == 0u64 || pixels.len() < wu * hu * 4u64 {
+        return ("", "")
+    }
+    // 4x4 grid averages + overall dominant/average color
+    let tot_r = 0u64
+    let tot_g = 0u64
+    let tot_b = 0u64
+    let tot_n = 0u64
+    let grid_b = std.bytes.Bytes.with_capacity(112u64)
+
+    for gy in 0u64..4u64 {
+        let y0 = (gy * hu) / 4u64
+        let y1 = ((gy + 1u64) * hu) / 4u64
+        let ye = if y1 > y0 { y1 } else if y0 < hu { y0 + 1u64 } else { hu }
+        let ystep = if ye - y0 > 8u64 { (ye - y0) / 8u64 } else { 1u64 }
+        for gx in 0u64..4u64 {
+            let x0 = (gx * wu) / 4u64
+            let x1 = ((gx + 1u64) * wu) / 4u64
+            let xe = if x1 > x0 { x1 } else if x0 < wu { x0 + 1u64 } else { wu }
+            let xstep = if xe - x0 > 8u64 { (xe - x0) / 8u64 } else { 1u64 }
+            let cr = 0u64
+            let cg = 0u64
+            let cb = 0u64
+            let cn = 0u64
+            let y = y0
+            while y < ye {
+                let x = x0
+                while x < xe {
+                    let off = (y * wu + x) * 4u64
+                    let a = pixels[off + 3u64].to_u64()
+                    let wt = if a > 0u64 { a } else { 1u64 }
+                    cr += pixels[off].to_u64() * wt
+                    cg += pixels[off + 1u64].to_u64() * wt
+                    cb += pixels[off + 2u64].to_u64() * wt
+                    cn += wt
+                    x += xstep
+                }
+                y += ystep
+            }
+            let rr = if cn > 0u64 { (cr / cn).to_u8() } else { 128u8 }
+            let gg = if cn > 0u64 { (cg / cn).to_u8() } else { 128u8 }
+            let bb = if cn > 0u64 { (cb / cn).to_u8() } else { 128u8 }
+            tot_r += rr.to_u64()
+            tot_g += gg.to_u64()
+            tot_b += bb.to_u64()
+            tot_n += 1u64
+            if grid_b.len() > 0u64 {
+                grid_b.push_byte(',')
+            }
+            push_hex_u8(rr, mut grid_b)
+            push_hex_u8(gg, mut grid_b)
+            push_hex_u8(bb, mut grid_b)
+        }
+    }
+
+    let dom_b = std.bytes.Bytes.with_capacity(7u64)
+    dom_b.push_byte('#')
+    push_hex_u8(if tot_n > 0u64 { (tot_r / tot_n).to_u8() } else { 128u8 }, mut dom_b)
+    push_hex_u8(if tot_n > 0u64 { (tot_g / tot_n).to_u8() } else { 128u8 }, mut dom_b)
+    push_hex_u8(if tot_n > 0u64 { (tot_b / tot_n).to_u8() } else { 128u8 }, mut dom_b)
+    (dom_b.to_str() ?? "", grid_b.to_str() ?? "")
+}
+
+priv fn build_blur_svg_data_uri(lqip_grid: str) -> str {
+    let cells = lqip_grid.split(",")
+    if cells.len() != 16u64 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 4' preserveAspectRatio='none'%3E%3Cfilter id='b'%3E%3CfeGaussianBlur stdDeviation='0.7'/%3E%3C/filter%3E%3Cg filter='url(%23b)'%3E")
+    for idx in 0u64..16u64 {
+        let gx = idx % 4u64
+        let gy = idx / 4u64
+        b.push_str("%3Crect x='")
+        b.push_u64(gx)
+        b.push_str("' y='")
+        b.push_u64(gy)
+        b.push_str("' width='1' height='1' fill='%23")
+        b.push_str(cells[idx])
+        b.push_str("'/%3E")
+    }
+    b.push_str("%3C/g%3E%3C/svg%3E")
+    b.to_str() ?? ""
+}
+
+
+priv fn load_image_meta(meta_path: str) -> ImageMetaParsed needs { std.sys.Fs } {
+    let variant_hashes: Map<str, str> = Map.new()
+    let cached_meta_opt: Option<str> = try {
+        if std.sys.Fs.exists(meta_path)? {
+            .Some(std.sys.Fs.read_text(meta_path)?)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if cached_meta_opt is .Some(ms) {
+        let lines = ms.lines()
+        if !lines.is_empty() {
+            let hdr_parts = lines[0].trim().split("|")
+            let off = if hdr_parts.len() == 4u64 && hdr_parts[0] == "v2" { 1u64 } else { 0u64 }
+            if hdr_parts.len() == off + 3u64 {
+                let w_opt: Option<u64> = try { .Some(std.num.parse_u64(hdr_parts[off])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                let h_opt: Option<u64> = try { .Some(std.num.parse_u64(hdr_parts[off + 1u64])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                if w_opt is .Some(wv) && h_opt is .Some(hv) && wv > 0u64 && hv > 0u64 {
+                    let dom_color: str = ""
+                    let lqip_grid: str = ""
+                    for li in 1u64..lines.len() {
+                        let ln = lines[li].trim()
+                        if ln.starts_with("v|") {
+                            let vp = ln.split("|")
+                            if vp.len() == 5u64 {
+                                let vk = "${vp[1]}|${vp[2]}|${vp[3]}"
+                                variant_hashes.insert(move vk, vp[4].clone())
+                            }
+                        } else if ln.starts_with("dom|") && ln.len() > 4u64 {
+                            let dv: view str = ln[4..ln.len()]
+                            dom_color = dv.to_owned()
+                        } else if ln.starts_with("lqip|") && ln.len() > 5u64 {
+                            let lv: view str = ln[5..ln.len()]
+                            lqip_grid = lv.to_owned()
+                        }
+                    }
+                    return ImageMetaParsed {
+                        orig_w: wv.to_u32(),
+                        orig_h: hv.to_u32(),
+                        orig_ext: hdr_parts[off + 2u64].clone(),
+                        variant_hashes: move variant_hashes,
+                        dom_color: move dom_color,
+                        lqip_grid: move lqip_grid,
+                        loaded: true,
+                        dirty: off == 0u64,
+                    }
+                }
+            }
+        }
+    }
+    ImageMetaParsed {
+        orig_w: 0u32,
+        orig_h: 0u32,
+        orig_ext: "",
+        variant_hashes: move variant_hashes,
+        dom_color: "",
+        lqip_grid: "",
+        loaded: false,
+        dirty: true,
+    }
+}
+
+priv fn save_image_meta(
+    img_cache_dir: str,
+    meta_path: str,
+    orig_w: u32,
+    orig_h: u32,
+    orig_ext: str,
+    variant_hashes: Map<str, str>,
+    dom_color: str,
+    lqip_grid: str,
+) needs { std.sys.Fs } {
+    let mb = std.bytes.Bytes.new()
+    mb.push_str("v2|")
+    mb.push_u64(orig_w.to_u64())
+    mb.push_byte('|')
+    mb.push_u64(orig_h.to_u64())
+    mb.push_byte('|')
+    mb.push_str(orig_ext)
+    mb.push_byte('\n')
+    if !dom_color.is_empty() {
+        mb.push_str("dom|")
+        mb.push_str(dom_color)
+        mb.push_byte('\n')
+    }
+    if !lqip_grid.is_empty() {
+        mb.push_str("lqip|")
+        mb.push_str(lqip_grid)
+        mb.push_byte('\n')
+    }
+    for vk in variant_hashes.keys_view() {
+        if variant_hashes.get_view(vk) is .Some(vh) {
+            mb.push_str("v|")
+            mb.push_str(vk)
+            mb.push_byte('|')
+            mb.push_str(vh)
+            mb.push_byte('\n')
+        }
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(img_cache_dir)?
+        marrow.util.write_fast_bytes(meta_path, mb.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

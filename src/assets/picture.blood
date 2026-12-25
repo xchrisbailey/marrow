@@ -1,0 +1,190 @@
+namespace marrow.assets
+
+pub fn parse_widths_attr(raw: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if t.is_empty() {
+            continue
+        }
+        let n_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(t)?)
+        } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        if n_opt is .Some(n) {
+            if n > 0u64 && n <= 65535u64 {
+                out.push(n.to_u32())
+            }
+        }
+    }
+    out
+}
+
+
+priv fn build_srcset(variants: [ImageVariant], fmt: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let count = 0u64
+    for v in variants {
+        if v.format == fmt {
+            if count > 0u64 {
+                b.push_str(", ")
+            }
+            b.push_str(v.url)
+            b.push_byte(' ')
+            b.push_u64(v.width.to_u64())
+            b.push_byte('w')
+            count += 1u64
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn find_attr(attrs: [marrow.directives.Attr], name: str) -> Option<str> {
+    for a in attrs {
+        if a.name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn render_picture_html(proc: ProcessedImage, attrs: [marrow.directives.Attr]) -> str {
+    let sizes = find_attr(attrs, "sizes") ?? ""
+    let alt = find_attr(attrs, "alt") ?? ""
+    let loading = find_attr(attrs, "loading") ?? "lazy"
+    let decoding = find_attr(attrs, "decoding") ?? "async"
+    let fetchpriority = find_attr(attrs, "fetchpriority") ?? ""
+    let cls = find_attr(attrs, "class") ?? ""
+    let placeholder = marrow.util.ascii_lower((find_attr(attrs, "placeholder") ?? "").trim())
+    let extra_style = find_attr(attrs, "style") ?? ""
+
+    let ph_style = if placeholder == "blur" && !proc.lqip_grid.is_empty() {
+        let uri = build_blur_svg_data_uri(proc.lqip_grid)
+        if !uri.is_empty() {
+            if !proc.dom_color.is_empty() {
+                "background:url(\"$uri\") center/cover no-repeat;background-color:${proc.dom_color}"
+            } else {
+                "background:url(\"$uri\") center/cover no-repeat"
+            }
+        } else if !proc.dom_color.is_empty() {
+            "background:${proc.dom_color}"
+        } else {
+            ""
+        }
+    } else if (placeholder == "color" || placeholder == "blur") && !proc.dom_color.is_empty() {
+        "background:${proc.dom_color}"
+    } else {
+        ""
+    }
+    let combined_style = if !ph_style.is_empty() && !extra_style.is_empty() {
+        "$ph_style;$extra_style"
+    } else if !ph_style.is_empty() {
+        move ph_style
+    } else {
+        move extra_style
+    }
+
+    // Collect distinct formats in order; last non-webp format (or original) is the <img> fallback
+    let fmts: Vec<str> = []
+    for v in proc.variants {
+        let seen = for f in fmts {
+            if f == v.format {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            fmts.push(v.format.clone())
+        }
+    }
+
+    let fallback_fmt = proc.orig_format.clone()
+    let has_orig = for f in fmts {
+        if f == fallback_fmt {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_orig && !fmts.is_empty() {
+        fallback_fmt = fmts[fmts.len() - 1u64].clone()
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("<picture>")
+
+    for f in fmts {
+        if f == fallback_fmt {
+            continue
+        }
+        let ss = build_srcset(proc.variants.view_of(), f)
+        if !ss.is_empty() {
+            out.push_str("<source type=\"")
+            out.push_str(ext_to_mime(f))
+            out.push_str("\" srcset=\"")
+            out.push_str(ss)
+            out.push_str("\"")
+            if !sizes.is_empty() {
+                out.push_str(" sizes=\"")
+                marrow.util.html_escape_into(sizes, mut out)
+                out.push_str("\"")
+            }
+            out.push_str(" />")
+        }
+    }
+
+    // Pick largest fallback variant as default `src`
+    let fallback_src: str = ""
+    for v in proc.variants {
+        if v.format == fallback_fmt {
+            fallback_src = v.url.clone()
+        }
+    }
+    let fallback_srcset = build_srcset(proc.variants.view_of(), fallback_fmt)
+
+    out.push_str("<img src=\"")
+    out.push_str(fallback_src)
+    out.push_str("\"")
+    if !fallback_srcset.is_empty() {
+        out.push_str(" srcset=\"")
+        out.push_str(fallback_srcset)
+        out.push_str("\"")
+    }
+    if !sizes.is_empty() {
+        out.push_str(" sizes=\"")
+        marrow.util.html_escape_into(sizes, mut out)
+        out.push_str("\"")
+    }
+    out.push_str(" alt=\"")
+    marrow.util.html_escape_into(alt, mut out)
+    out.push_str("\"")
+    if !cls.is_empty() {
+        out.push_str(" class=\"")
+        marrow.util.html_escape_into(cls, mut out)
+        out.push_str("\"")
+    }
+    if !combined_style.is_empty() {
+        out.push_str(" style=\"")
+        marrow.util.html_escape_into(combined_style, mut out)
+        out.push_str("\"")
+    }
+    if !fetchpriority.is_empty() {
+        out.push_str(" fetchpriority=\"")
+        marrow.util.html_escape_into(fetchpriority, mut out)
+        out.push_str("\"")
+    }
+    out.push_str(" loading=\"")
+    marrow.util.html_escape_into(loading, mut out)
+    out.push_str("\" decoding=\"")
+    marrow.util.html_escape_into(decoding, mut out)
+    out.push_str("\" width=\"")
+    out.push_u64(proc.orig_width.to_u64())
+    out.push_str("\" height=\"")
+    out.push_u64(proc.orig_height.to_u64())
+    out.push_str("\" /></picture>")
+
+    out.to_str() ?? ""
+}

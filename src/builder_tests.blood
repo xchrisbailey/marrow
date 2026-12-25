@@ -1189,7 +1189,7 @@ test "compute_series_and_related: exact scoring, tie-breaking, fallback, limit, 
         ],
     }
 
-    compute_series_and_related(mut pages, cfg)
+    marrow.router.compute_series_and_related(mut pages, cfg)
 
     // Exact related order for target (limit = 5):
     // 1. s4-new (score 4, 2026-11-12)
@@ -1209,7 +1209,7 @@ test "compute_series_and_related: exact scoring, tie-breaking, fallback, limit, 
         related_limit: 2u64,
         taxonomies: cfg.taxonomies.clone(),
     }
-    compute_series_and_related(mut pages, cfg_cap)
+    marrow.router.compute_series_and_related(mut pages, cfg_cap)
     assert pages[0].related.len() == 2u64
     assert pages[0].related[0].path == "/posts/s4-new/"
     assert pages[0].related[1].path == "/posts/s4-old/"
@@ -1229,6 +1229,6 @@ test "compute_series_and_related: exact scoring, tie-breaking, fallback, limit, 
         related_limit: 0u64,
         taxonomies: cfg.taxonomies.clone(),
     }
-    compute_series_and_related(mut pages, cfg_zero)
+    marrow.router.compute_series_and_related(mut pages, cfg_zero)
     assert pages[0].related.is_empty()
 }

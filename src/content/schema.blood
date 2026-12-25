@@ -1,0 +1,101 @@
+namespace marrow.router
+
+pub struct SchemaError {
+    pub message: str
+}
+
+pub fn SchemaError.format(e: SchemaError) -> str {
+    e.message.clone()
+}
+
+priv fn field_type_label(ft: marrow.config.FieldType) -> str {
+    match ft {
+        .String => "string"
+        .Date => "date"
+        .Bool => "bool"
+        .Int => "int"
+        .ListString => "list<string>"
+    }
+}
+
+priv fn value_kind_label(v: marrow.value.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { .. } => "bool"
+        .Int { .. } => "int"
+        .Float { .. } => "float"
+        .Str { .. } => "string"
+        .List { .. } => "list"
+        .Obj { .. } => "object"
+    }
+}
+
+priv fn matches_field_type(v: marrow.value.Value, ft: marrow.config.FieldType) -> bool {
+    match ft {
+        .String => v is .Str
+        .Date => match v {
+            .Str { v: s } => marrow.util.is_valid_iso_date(s)
+            _ => false
+        }
+        .Bool => v is .Bool
+        .Int => v is .Int
+        .ListString => match v {
+            .List { items } => {
+                for it in items {
+                    if !(it is .Str) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+/// Validates frontmatter against optional `[collections.<section>]` schemas in `marrow.toml`.
+pub fn validate_frontmatter_schemas(pages: [marrow.router.PageEntry], cfg: marrow.config.Config) fails { SchemaError } {
+    if cfg.collection_schemas.is_empty() {
+        return
+    }
+    let errors: Vec<str> = []
+    for p in pages {
+        if !p.is_html || p.is_section_index || p.section.is_empty() || p.source_path.starts_with("<taxonomy:") {
+            continue
+        }
+        if cfg.collection_schemas.get_view(p.section) is .Some(schema) {
+            for field in schema.fields {
+                let expected = field_type_label(field.field_type)
+                match p.params.get_view(field.name) {
+                    .Some(val) => {
+                        if val is .Null {
+                            if field.required {
+                                errors.push("${p.rel_path}: missing required field '${field.name}' (expected $expected)")
+                            }
+                        } else if !matches_field_type(val.to_owned(), field.field_type) {
+                            let got = value_kind_label(val.to_owned())
+                            errors.push("${p.rel_path}: field '${field.name}' expected $expected, got $got")
+                        }
+                    }
+                    .None => {
+                        if field.required {
+                            errors.push("${p.rel_path}: missing required field '${field.name}' (expected $expected)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        let b = std.bytes.Bytes.new()
+        b.push_str("frontmatter schema validation failed with ")
+        b.push_u64(errors.len())
+        b.push_str(" error(s):\n")
+        for err in errors {
+            b.push_str("  - ")
+            b.push_str(err)
+            b.push_byte('\n')
+        }
+        fail SchemaError { message: b.to_str() ?? "frontmatter schema validation failed" }
+    }
+}
