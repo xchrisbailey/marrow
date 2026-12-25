@@ -768,6 +768,14 @@ pub fn permalink_to_paths(site_url: str, raw_perm: str) -> (str, str, str) {
 }
 
 pub fn page_to_value(p: PageEntry, content_html: str) -> marrow.value.Value {
+    page_to_value_inner(p, content_html, true)
+}
+
+pub fn page_to_summary_value(p: PageEntry) -> marrow.value.Value {
+    page_to_value_inner(p, "", false)
+}
+
+priv fn page_to_value_inner(p: PageEntry, content_html: str, include_related: bool) -> marrow.value.Value {
     let eff_summary = if !p.summary.is_empty() { p.summary.clone() } else { p.excerpt.clone() }
     let entries: Vec<marrow.value.Entry> = Vec.with_capacity(24u64)
     entries.push(marrow.value.Entry { key: "title", value: marrow.value.from_str(p.title.clone()) })
@@ -796,7 +804,7 @@ pub fn page_to_value(p: PageEntry, content_html: str) -> marrow.value.Value {
         }
         entries.push(marrow.value.Entry { key: "series_items", value: marrow.value.from_list(move s_items) })
     }
-    if !p.related.is_empty() {
+    if include_related && !p.related.is_empty() {
         let rel_items: Vec<marrow.value.Value> = Vec.with_capacity(p.related.len())
         for ri in p.related {
             rel_items.push(page_link_to_value(.Some(ri.clone())))
@@ -893,27 +901,33 @@ pub fn build_collection_values_with_taxonomies(pages: [PageEntry], tax_configs: 
     let tag_map: Map<str, Vec<marrow.value.Value>> = Map.new()
 
     for p in pages {
-        let pv = page_to_value(p, "")
+        let pv = page_to_summary_value(p)
         page_vals.push(pv.clone())
 
         if !p.section.is_empty() {
-            if !section_map.contains(p.section) {
-                section_names.push(p.section.clone())
-                section_map.insert(p.section.clone(), [])
+            match section_map.remove(p.section) {
+                .Some(list) => {
+                    list.push(pv.clone())
+                    section_map.insert(p.section.clone(), move list)
+                }
+                .None => {
+                    section_names.push(p.section.clone())
+                    section_map.insert(p.section.clone(), [pv.clone()])
+                }
             }
-            let list = section_map.lookup(p.section) ?? []
-            list.push(pv.clone())
-            section_map.insert(p.section.clone(), move list)
         }
 
         for t in p.tags {
-            if !tag_map.contains(t) {
-                tag_names.push(t.clone())
-                tag_map.insert(t.clone(), [])
+            match tag_map.remove(t) {
+                .Some(list) => {
+                    list.push(pv.clone())
+                    tag_map.insert(t.clone(), move list)
+                }
+                .None => {
+                    tag_names.push(t.clone())
+                    tag_map.insert(t.clone(), [pv.clone()])
+                }
             }
-            let list = tag_map.lookup(t) ?? []
-            list.push(pv.clone())
-            tag_map.insert(t.clone(), move list)
         }
     }
 
@@ -922,13 +936,13 @@ pub fn build_collection_values_with_taxonomies(pages: [PageEntry], tax_configs: 
 
     let sec_entries: Vec<marrow.value.Entry> = []
     for sn in section_names {
-        let items = section_map.lookup(sn) ?? []
+        let items = section_map.remove(sn) ?? []
         marrow.value.entries_set(mut sec_entries, sn.clone(), marrow.value.from_list(move items))
     }
 
     let tag_entries: Vec<marrow.value.Entry> = []
     for tn in tag_names {
-        let items = tag_map.lookup(tn) ?? []
+        let items = tag_map.remove(tn) ?? []
         marrow.value.entries_set(mut tag_entries, tn.clone(), marrow.value.from_list(move items))
     }
 
@@ -957,7 +971,7 @@ pub fn build_collection_values_with_taxonomies(pages: [PageEntry], tax_configs: 
         t_names.sort_by { a, b => marrow.value.cmp_str(a, b) }
         let t_entries: Vec<marrow.value.Entry> = []
         for tn in t_names {
-            let items = t_map.lookup(tn) ?? []
+            let items = t_map.remove(tn) ?? []
             marrow.value.entries_set(mut t_entries, tn.clone(), marrow.value.from_list(move items))
         }
         marrow.value.entries_set(mut tax_root_entries, tc.name.clone(), marrow.value.from_obj(move t_entries))
