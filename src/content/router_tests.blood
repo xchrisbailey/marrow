@@ -1,7 +1,7 @@
 namespace marrow.router
 
 test "discover maps clean urls, double extensions, sections, tags, and skips drafts and underscore files" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/site/content/musings")?
         std.sys.Fs.make_dir_all("/site/content/platform")?
         std.sys.write_text("/site/content/index.hbs", "---\ntitle: Home\n---\n<h1>Home</h1>")?
@@ -53,7 +53,7 @@ test "discover maps clean urls, double extensions, sections, tags, and skips dra
 }
 
 test "discover detects route collisions" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/site/content/about")?
         std.sys.write_text("/site/content/about.md", "# About")?
         std.sys.write_text("/site/content/about/index.hbs", "About")?
@@ -71,7 +71,7 @@ test "discover detects route collisions" {
 }
 
 test "compute_section_neighbors links prev and next chronologically by date" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/site/content/posts")?
         std.sys.write_text("/site/content/posts/index.hbs", "---\ntitle: Posts\n---\n")?
         std.sys.write_text("/site/content/posts/a.md", "---\ntitle: Second\ndate: 2026-06-15\n---\nBody")?
@@ -217,4 +217,51 @@ test "compute_series_and_related: exact scoring, tie-breaking, fallback, limit, 
     }
     compute_series_and_related(mut pages, cfg_zero)
     assert pages[0].related.is_empty()
+}
+
+priv fn run_par_discover_fixture() -> (Vec<str>, Vec<str>, Vec<str>, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RouteError } {
+    std.sys.Fs.make_dir_all("/pd/content/posts")?
+    std.sys.Fs.make_dir_all("/pd/content/notes")?
+    for i in 0u64..24u64 {
+        let ns: str = ""
+        std.text.push_u64(mut ns, i)
+        if i % 6u64 == 0u64 {
+            std.sys.write_text("/pd/content/posts/draft-$ns.md", "---\ntitle: Draft $ns\ndraft: true\n---\nHidden $ns")?
+        } else if i % 2u64 == 0u64 {
+            std.sys.write_text("/pd/content/posts/post-$ns.md", "---\ntitle: Post $ns\ndate: 2026-12-01\ntags: [blood, perf]\n---\nBody $ns")?
+        } else {
+            std.sys.write_text("/pd/content/notes/note-$ns.md", "---\ntitle: Note $ns\ndate: 2026-12-02\n---\nNote body $ns")?
+        }
+    }
+    let rc = discover("/pd", "https://pd.test/", false)?
+    let urls: Vec<str> = []
+    let bhashes: Vec<str> = []
+    let fhashes: Vec<str> = []
+    for p in rc.pages {
+        assert !p.body_hash.is_empty()
+        assert !p.frontmatter_hash.is_empty()
+        assert p.body_hash == marrow.util.hash_str_hex8(p.body)
+        assert p.frontmatter_hash == marrow.util.hash_str_hex8(p.raw_frontmatter)
+        urls.push(p.url_path.clone())
+        bhashes.push(p.body_hash.clone())
+        fhashes.push(p.frontmatter_hash.clone())
+    }
+    (move urls, move bhashes, move fhashes, rc.all_files.len())
+}
+
+test "phase 3: parallel discovery (>= 16 files) is deterministic and precomputes hashes" {
+    let (u_pool, b_pool, f_pool, n_pool) = provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        run_par_discover_fixture()?
+    }
+    let (u_det, b_det, f_det, n_det) = provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        run_par_discover_fixture()?
+    }
+    assert n_pool == 24u64 && n_det == 24u64
+    assert u_pool.len() == 20u64
+    assert u_pool.len() == u_det.len()
+    for i in 0u64..u_pool.len() {
+        assert u_pool[i] == u_det[i]
+        assert b_pool[i] == b_det[i]
+        assert f_pool[i] == f_det[i]
+    }
 }

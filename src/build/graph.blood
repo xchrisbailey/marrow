@@ -329,7 +329,11 @@ pub fn plan_incremental(
             all_css = false
             if cur_by_rel.lookup(rel) is .Some(cur_page) {
                 dirty_urls.insert(cur_page.url_path.clone())
-                let cur_fm_hash = marrow.util.hash_str_hex8(cur_page.raw_frontmatter)
+                let cur_fm_hash = if !cur_page.frontmatter_hash.is_empty() {
+                    cur_page.frontmatter_hash.clone()
+                } else {
+                    marrow.util.hash_str_hex8(cur_page.raw_frontmatter)
+                }
                 match prev_by_rel.lookup(rel) {
                     .Some(prev_rec) => {
                         if prev_rec.frontmatter_hash != cur_fm_hash {
