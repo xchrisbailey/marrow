@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            target: darwin-arm64
+            blood_target: macos-arm64
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+            blood_target: linux-x64
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+            blood_target: linux-arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood CLI
+        shell: bash
+        env:
+          BLOOD_TARGET: ${{ matrix.blood_target }}
+        run: |
+          set -euo pipefail
+          manifest="$(curl -fsSL https://anoma.ly/release/blood/cli/stable.json)"
+          rel_url="$(printf '%s' "$manifest" | jq -r --arg t "$BLOOD_TARGET" '.release.targets[$t].url')"
+          expected_sha="$(printf '%s' "$manifest" | jq -r --arg t "$BLOOD_TARGET" '.release.targets[$t].sha256')"
+          if [ -z "$rel_url" ] || [ "$rel_url" = "null" ]; then
+            echo "error: Blood target '$BLOOD_TARGET' not found in stable manifest" >&2
+            exit 1
+          fi
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL "https://anoma.ly${rel_url}" -o "$archive"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
+          else
+            actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          fi
+          if [ "$actual_sha" != "$expected_sha" ]; then
+            echo "error: Blood checksum mismatch (expected $expected_sha, got $actual_sha)" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          blood_bin="$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -n 1)"
+          if [ -z "$blood_bin" ]; then
+            echo "error: could not locate blood binary in archive" >&2
+            exit 1
+          fi
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+          "$blood_bin" --version
+
+      - name: Verify release tag matches MARROW_VERSION
+        shell: bash
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag_ver="${TAG#v}"
+          src_ver="$(grep -E '^pub const MARROW_VERSION:' src/main.blood | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ -z "$src_ver" ]; then
+            echo "error: could not read MARROW_VERSION from src/main.blood" >&2
+            exit 1
+          fi
+          if [ "$tag_ver" != "$src_ver" ]; then
+            echo "error: tag version ($tag_ver) does not match MARROW_VERSION ($src_ver)" >&2
+            exit 1
+          fi
+          echo "Verified version: $src_ver"
+
+      - name: Run check, tests, and lint
+        shell: bash
+        run: |
+          blood check
+          blood test
+          blood lint src/
+
+      - name: Package release archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          chmod +x scripts/package-release.sh
+          ./scripts/package-release.sh --target "$TARGET" --version "${TAG#v}" --out dist
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: marrow-${{ matrix.target }}
+          path: dist/marrow-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum marrow-*.tar.gz > checksums.txt
+          cat checksums.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/marrow-*.tar.gz dist/checksums.txt --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" dist/marrow-*.tar.gz dist/checksums.txt \
+              --repo "$REPO" \
+              --title "$TAG" \
+              --generate-notes
+          fi
