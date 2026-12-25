@@ -8,28 +8,86 @@ priv fn is_tag_name_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '!'
 }
 
-priv fn is_raw_preserve_tag(lc_name: str) -> bool {
-    lc_name == "pre" || lc_name == "code" || lc_name == "script" || lc_name == "style" || lc_name == "textarea"
+priv fn ascii_lc_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
 
-priv fn is_block_tag(lc_name: str) -> bool {
-    lc_name == "!doctype" || lc_name == "html" || lc_name == "head" || lc_name == "body"
-        || lc_name == "meta" || lc_name == "link" || lc_name == "title" || lc_name == "base"
-        || lc_name == "div" || lc_name == "section" || lc_name == "article" || lc_name == "header"
-        || lc_name == "footer" || lc_name == "nav" || lc_name == "main" || lc_name == "aside"
-        || lc_name == "ul" || lc_name == "ol" || lc_name == "li" || lc_name == "dl" || lc_name == "dt" || lc_name == "dd"
-        || lc_name == "table" || lc_name == "thead" || lc_name == "tbody" || lc_name == "tfoot"
-        || lc_name == "tr" || lc_name == "th" || lc_name == "td" || lc_name == "caption"
-        || lc_name == "p" || lc_name == "h1" || lc_name == "h2" || lc_name == "h3"
-        || lc_name == "h4" || lc_name == "h5" || lc_name == "h6"
-        || lc_name == "blockquote" || lc_name == "figure" || lc_name == "figcaption"
-        || lc_name == "hr" || lc_name == "br" || lc_name == "form" || lc_name == "fieldset"
-        || lc_name == "script" || lc_name == "style" || lc_name == "noscript" || lc_name == "template"
+priv fn span_eq_icase(s: str, start: u64, end: u64, lit: str) -> bool {
+    let slen = end - start
+    if slen != lit.len() {
+        return false
+    }
+    for k in 0u64..slen {
+        if ascii_lc_byte(s.byte(start + k)) != lit.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns non-zero preserve-tag kind: 1=pre, 2=code, 3=script, 4=style, 5=textarea, 0=none.
+priv fn raw_preserve_kind(s: str, start: u64, end: u64) -> u8 {
+    let n = end - start
+    if n == 3u64 && span_eq_icase(s, start, end, "pre") { return 1u8 }
+    if n == 4u64 && span_eq_icase(s, start, end, "code") { return 2u8 }
+    if n == 6u64 && span_eq_icase(s, start, end, "script") { return 3u8 }
+    if n == 5u64 && span_eq_icase(s, start, end, "style") { return 4u8 }
+    if n == 8u64 && span_eq_icase(s, start, end, "textarea") { return 5u8 }
+    0u8
+}
+
+priv fn is_block_tag_span(s: str, start: u64, end: u64) -> bool {
+    let n = end - start
+    if n == 1u64 {
+        return span_eq_icase(s, start, end, "p")
+    }
+    if n == 2u64 {
+        return span_eq_icase(s, start, end, "ul") || span_eq_icase(s, start, end, "ol")
+            || span_eq_icase(s, start, end, "li") || span_eq_icase(s, start, end, "dl")
+            || span_eq_icase(s, start, end, "dt") || span_eq_icase(s, start, end, "dd")
+            || span_eq_icase(s, start, end, "tr") || span_eq_icase(s, start, end, "th")
+            || span_eq_icase(s, start, end, "td") || span_eq_icase(s, start, end, "h1")
+            || span_eq_icase(s, start, end, "h2") || span_eq_icase(s, start, end, "h3")
+            || span_eq_icase(s, start, end, "h4") || span_eq_icase(s, start, end, "h5")
+            || span_eq_icase(s, start, end, "h6") || span_eq_icase(s, start, end, "hr")
+            || span_eq_icase(s, start, end, "br")
+    }
+    if n == 3u64 {
+        return span_eq_icase(s, start, end, "div") || span_eq_icase(s, start, end, "nav")
+    }
+    if n == 4u64 {
+        return span_eq_icase(s, start, end, "html") || span_eq_icase(s, start, end, "head")
+            || span_eq_icase(s, start, end, "body") || span_eq_icase(s, start, end, "meta")
+            || span_eq_icase(s, start, end, "link") || span_eq_icase(s, start, end, "base")
+            || span_eq_icase(s, start, end, "main") || span_eq_icase(s, start, end, "form")
+    }
+    if n == 5u64 {
+        return span_eq_icase(s, start, end, "title") || span_eq_icase(s, start, end, "aside")
+            || span_eq_icase(s, start, end, "table") || span_eq_icase(s, start, end, "thead")
+            || span_eq_icase(s, start, end, "tbody") || span_eq_icase(s, start, end, "tfoot")
+            || span_eq_icase(s, start, end, "style")
+    }
+    if n == 6u64 {
+        return span_eq_icase(s, start, end, "header") || span_eq_icase(s, start, end, "footer")
+            || span_eq_icase(s, start, end, "figure") || span_eq_icase(s, start, end, "script")
+    }
+    if n == 7u64 {
+        return span_eq_icase(s, start, end, "section") || span_eq_icase(s, start, end, "article")
+            || span_eq_icase(s, start, end, "caption")
+    }
+    if n == 8u64 {
+        return span_eq_icase(s, start, end, "!doctype") || span_eq_icase(s, start, end, "fieldset")
+            || span_eq_icase(s, start, end, "noscript") || span_eq_icase(s, start, end, "template")
+    }
+    if n == 10u64 {
+        return span_eq_icase(s, start, end, "figcaption") || span_eq_icase(s, start, end, "blockquote")
+    }
+    false
 }
 
 /// Pure-Blood HTML minifier: strips HTML comments (preserving `<!--[if ...` conditional comments)
 /// and collapses redundant inter-tag and text whitespace while preserving `<pre>`, `<code>`,
-/// `<script>`, `<style>`, and `<textarea>` verbatim.
+/// `<script>`, `<style>`, and `<textarea>` verbatim. Zero per-tag heap allocations.
 pub fn minify_html(html: str) -> str {
     let n = html.len()
     if n == 0u64 {
@@ -37,7 +95,7 @@ pub fn minify_html(html: str) -> str {
     }
     let out = std.bytes.Bytes.with_capacity(n)
     let i = 0u64
-    let preserve_tag: str = ""
+    let preserve_kind: u8 = 0u8
     let preserve_depth = 0u64
     let prev_was_block = true
     let prev_was_open_block = false
@@ -63,7 +121,6 @@ pub fn minify_html(html: str) -> str {
                 let raw_tag: view str = html[i..tag_end]
                 out.push_str(raw_tag)
 
-                // Check if this opens or closes preserve_tag
                 let j = i + 1u64
                 let is_close = j < tag_end && html.byte(j) == '/'
                 if is_close { j += 1u64 }
@@ -71,18 +128,16 @@ pub fn minify_html(html: str) -> str {
                 while j < tag_end && is_tag_name_byte(html.byte(j)) {
                     j += 1u64
                 }
-                let tname_v: view str = html[ns..j]
-                let tname = marrow.template.ascii_lower(tname_v.to_owned())
-                if tname == preserve_tag {
+                let rkind = raw_preserve_kind(html, ns, j)
+                if rkind == preserve_kind {
                     if is_close {
                         preserve_depth -= 1u64
                         if preserve_depth == 0u64 {
-                            preserve_tag = ""
-                            prev_was_block = is_block_tag(tname)
+                            preserve_kind = 0u8
+                            prev_was_block = is_block_tag_span(html, ns, j)
                             prev_was_open_block = false
                         }
                     } else {
-                        // Self-closing tag does not increase depth
                         let self_close = tag_end >= 2u64 && html.byte(tag_end - 2u64) == '/'
                         if !self_close {
                             preserve_depth += 1u64
@@ -150,18 +205,17 @@ pub fn minify_html(html: str) -> str {
             while j < tag_end && is_tag_name_byte(html.byte(j)) {
                 j += 1u64
             }
-            let tname_v: view str = html[ns..j]
-            let tname = marrow.template.ascii_lower(tname_v.to_owned())
 
             let raw_tag: view str = html[i..tag_end]
             out.push_str(raw_tag)
 
             let self_close = tag_end >= 2u64 && html.byte(tag_end - 2u64) == '/'
-            if !is_close && !self_close && is_raw_preserve_tag(tname) {
-                preserve_tag = tname.clone()
+            let rkind = raw_preserve_kind(html, ns, j)
+            if !is_close && !self_close && rkind != 0u8 {
+                preserve_kind = rkind
                 preserve_depth = 1u64
             }
-            let blk = is_block_tag(tname)
+            let blk = is_block_tag_span(html, ns, j)
             prev_was_block = blk
             prev_was_open_block = blk && !is_close && !self_close
             i = tag_end
@@ -178,11 +232,9 @@ pub fn minify_html(html: str) -> str {
                 }
                 i += 1u64
             }
-            // Drop leading/trailing document whitespace
             if out.len() == 0u64 || i >= n {
                 continue
             }
-            // Peek next tag name if immediately followed by `<`
             let next_is_block = false
             let next_is_close_block = false
             if html.byte(i) == '<' {
@@ -196,13 +248,10 @@ pub fn minify_html(html: str) -> str {
                     while j < n && is_tag_name_byte(html.byte(j)) {
                         j += 1u64
                     }
-                    let nv: view str = html[ns..j]
-                    next_is_block = is_block_tag(marrow.template.ascii_lower(nv.to_owned()))
+                    next_is_block = is_block_tag_span(html, ns, j)
                     next_is_close_block = next_is_block && nclose
                 }
             }
-            // Drop inter-tag whitespace around block elements, inside opening/closing block boundaries,
-            // or collapse text/inline whitespace to a single space
             let drop_ws = (prev_was_block && html.byte(i) == '<')
                 || prev_was_open_block
                 || next_is_close_block
