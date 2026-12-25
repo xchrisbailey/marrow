@@ -6,9 +6,15 @@ pub struct RenderStats {
     pub used_data_keys: Vec<str>
 }
 
+pub struct BlockEntry {
+    pub name: str
+    pub html: str
+}
+
 pub struct RenderOutput {
     pub html: str
     pub stats: RenderStats
+    pub blocks: Vec<BlockEntry> = []
 }
 
 pub struct PageLocals {
@@ -37,6 +43,49 @@ struct EvalState {
     used_collections: bool
     used_data_set: Set<str>
     used_data_keys: Vec<str>
+    emitted_blocks: Vec<BlockEntry>
+}
+
+priv fn lookup_block_view(blocks: [BlockEntry], name: str) -> Option<view str> from { blocks } {
+    for i in 0u64..blocks.len() {
+        if blocks[i].name == name {
+            return .Some(blocks[i].html)
+        }
+    }
+    .None
+}
+
+priv fn set_emitted_block(mut blocks: Vec<BlockEntry>, move name: str, move html: str) {
+    for i in 0u64..blocks.len() {
+        if blocks[i].name == name {
+            blocks[i].html = move html
+            return
+        }
+    }
+    blocks.push(BlockEntry { name: move name, html: move html })
+}
+
+priv fn merge_blocks(incoming: [BlockEntry], move emitted: Vec<BlockEntry>) -> Vec<BlockEntry> {
+    if incoming.is_empty() {
+        return emitted
+    }
+    if emitted.is_empty() {
+        let out: Vec<BlockEntry> = Vec.with_capacity(incoming.len())
+        for b in incoming {
+            out.push(b.clone())
+        }
+        return out
+    }
+    let out: Vec<BlockEntry> = Vec.with_capacity(incoming.len() + emitted.len())
+    for b in incoming {
+        out.push(b.clone())
+    }
+    for e in emitted {
+        if lookup_block_view(out.view_of(), e.name) is .None {
+            out.push(e.clone())
+        }
+    }
+    out
 }
 
 priv fn is_page_content_expr(expr: Expr) -> bool {
@@ -467,6 +516,7 @@ priv fn render_nodes(
     shared: marrow.value.Value,
     locals: PageLocals,
     partials: Map<str, Vec<Node>>,
+    incoming_blocks: [BlockEntry],
     nodes: [Node],
     source: str,
     mut out: std.bytes.Bytes,
@@ -531,7 +581,7 @@ priv fn render_nodes(
                 let ran = for br in branches {
                     if eval_truthy(mut st, shared, locals, br.cond, source, line)? {
                         st.scopes.push([])
-                        render_nodes(mut st, shared, locals, partials, br.body.view_of(), source, mut out)?
+                        render_nodes(mut st, shared, locals, partials, incoming_blocks, br.body.view_of(), source, mut out)?
                         st.scopes.truncate(st.scopes.len() - 1u64)
                         break true
                     }
@@ -540,7 +590,7 @@ priv fn render_nodes(
                 }
                 if !ran && !else_body.is_empty() {
                     st.scopes.push([])
-                    render_nodes(mut st, shared, locals, partials, else_body.view_of(), source, mut out)?
+                    render_nodes(mut st, shared, locals, partials, incoming_blocks, else_body.view_of(), source, mut out)?
                     st.scopes.truncate(st.scopes.len() - 1u64)
                 }
             }
@@ -559,7 +609,7 @@ priv fn render_nodes(
                                         frame.push(marrow.value.Entry { key: inm.clone(), value: marrow.value.from_int(idx.to_i64()) })
                                     }
                                     st.scopes.push(move frame)
-                                    render_nodes(mut st, shared, locals, partials, body.view_of(), source, mut out)?
+                                    render_nodes(mut st, shared, locals, partials, incoming_blocks, body.view_of(), source, mut out)?
                                     st.scopes.truncate(st.scopes.len() - 1u64)
                                 }
                             }
@@ -578,7 +628,7 @@ priv fn render_nodes(
                                     frame.push(marrow.value.Entry { key: inm.clone(), value: marrow.value.from_int(idx.to_i64()) })
                                 }
                                 st.scopes.push(move frame)
-                                render_nodes(mut st, shared, locals, partials, body.view_of(), source, mut out)?
+                                render_nodes(mut st, shared, locals, partials, incoming_blocks, body.view_of(), source, mut out)?
                                 st.scopes.truncate(st.scopes.len() - 1u64)
                             }
                         }
@@ -586,7 +636,7 @@ priv fn render_nodes(
                     }
                 }
             }
-            .Partial { src, props, line } => {
+            .Partial { src, props, body, has_body, line } => {
                 // Cycle check
                 for active in st.partial_stack {
                     if active == src {
@@ -624,13 +674,22 @@ priv fn render_nodes(
                     marrow.value.entries_set(mut frame, prop.name.clone(), move pv)
                 }
 
+                // Render block partial inner body in caller scope and expose as `children` and `slot`
+                if has_body {
+                    let child_buf = std.bytes.Bytes.new()
+                    render_nodes(mut st, shared, locals, partials, incoming_blocks, body.view_of(), source, mut child_buf)?
+                    let child_html = child_buf.to_str() ?? ""
+                    marrow.value.entries_set(mut frame, "children", marrow.value.from_str(child_html.clone()))
+                    marrow.value.entries_set(mut frame, "slot", marrow.value.from_str(move child_html))
+                }
+
                 let partial_label = "partials/$src.hbs"
 
                 // Isolate partial lexical scope (only its props + globals)
                 let saved_scopes = std.mem.replace(mut st.scopes, [move frame])
                 st.partial_stack.push(src.clone())
                 let res: Result<(), TemplateError> = try {
-                    render_nodes(mut st, shared, locals, partials, partial_nodes.view_of(), partial_label, mut out)?
+                    render_nodes(mut st, shared, locals, partials, incoming_blocks, partial_nodes.view_of(), partial_label, mut out)?
                     .Ok(())
                 } catch {
                     e => .Err(e)
@@ -642,7 +701,61 @@ priv fn render_nodes(
                     .Err(e) => fail e
                 }
             }
+            .Block { name, body, .. } => {
+                if lookup_block_view(incoming_blocks, name) is .Some(ov) {
+                    out.push_str(ov)
+                } else if lookup_block_view(st.emitted_blocks.view_of(), name) is .Some(ov) {
+                    out.push_str(ov)
+                } else if !body.is_empty() {
+                    st.scopes.push([])
+                    render_nodes(mut st, shared, locals, partials, incoming_blocks, body.view_of(), source, mut out)?
+                    st.scopes.truncate(st.scopes.len() - 1u64)
+                }
+            }
+            .Override { name, body, .. } => {
+                // Child overrides (incoming_blocks) win over outer layout overrides.
+                if lookup_block_view(incoming_blocks, name) is .None {
+                    let ov_buf = std.bytes.Bytes.new()
+                    st.scopes.push([])
+                    render_nodes(mut st, shared, locals, partials, incoming_blocks, body.view_of(), source, mut ov_buf)?
+                    st.scopes.truncate(st.scopes.len() - 1u64)
+                    set_emitted_block(mut st.emitted_blocks, name.clone(), ov_buf.to_str() ?? "")
+                }
+            }
         }
+    }
+}
+
+pub fn render_parsed_with_blocks(
+    nodes: [Node],
+    source_name: str,
+    shared: marrow.value.Value,
+    locals: PageLocals,
+    partials: Map<str, Vec<Node>>,
+    incoming_blocks: [BlockEntry],
+    capacity_hint: u64,
+) -> RenderOutput fails { TemplateError } {
+    let st = EvalState {
+        scopes: [[]],
+        partial_stack: [],
+        used_partials_set: Set.new(),
+        used_partials: [],
+        used_collections: false,
+        used_data_set: Set.new(),
+        used_data_keys: [],
+        emitted_blocks: [],
+    }
+    let out = std.bytes.Bytes.with_capacity(capacity_hint)
+    render_nodes(mut st, shared, locals, partials, incoming_blocks, nodes, source_name, mut out)?
+    let merged = merge_blocks(incoming_blocks, move st.emitted_blocks)
+    RenderOutput {
+        html: out.to_str() ?? "",
+        stats: RenderStats {
+            used_partials: move st.used_partials,
+            used_collections: st.used_collections,
+            used_data_keys: move st.used_data_keys,
+        },
+        blocks: move merged,
     }
 }
 
@@ -654,25 +767,8 @@ pub fn render_parsed(
     partials: Map<str, Vec<Node>>,
     capacity_hint: u64,
 ) -> RenderOutput fails { TemplateError } {
-    let st = EvalState {
-        scopes: [[]],
-        partial_stack: [],
-        used_partials_set: Set.new(),
-        used_partials: [],
-        used_collections: false,
-        used_data_set: Set.new(),
-        used_data_keys: [],
-    }
-    let out = std.bytes.Bytes.with_capacity(capacity_hint)
-    render_nodes(mut st, shared, locals, partials, nodes, source_name, mut out)?
-    RenderOutput {
-        html: out.to_str() ?? "",
-        stats: RenderStats {
-            used_partials: move st.used_partials,
-            used_collections: st.used_collections,
-            used_data_keys: move st.used_data_keys,
-        },
-    }
+    let empty_blocks: Vec<BlockEntry> = []
+    render_parsed_with_blocks(nodes, source_name, shared, locals, partials, empty_blocks.view_of(), capacity_hint)?
 }
 
 pub fn render_parsed_with_scope(
@@ -692,9 +788,11 @@ pub fn render_parsed_with_scope(
         used_collections: false,
         used_data_set: Set.new(),
         used_data_keys: [],
+        emitted_blocks: [],
     }
+    let empty_blocks: Vec<BlockEntry> = []
     let out = std.bytes.Bytes.with_capacity(capacity_hint)
-    render_nodes(mut st, shared, locals, partials, nodes, source_name, mut out)?
+    render_nodes(mut st, shared, locals, partials, empty_blocks.view_of(), nodes, source_name, mut out)?
     RenderOutput {
         html: out.to_str() ?? "",
         stats: RenderStats {
@@ -702,6 +800,7 @@ pub fn render_parsed_with_scope(
             used_collections: st.used_collections,
             used_data_keys: move st.used_data_keys,
         },
+        blocks: move st.emitted_blocks,
     }
 }
 

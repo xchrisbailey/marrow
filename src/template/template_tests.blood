@@ -130,3 +130,53 @@ test "rfc822 and rfc3339 date filters" {
     assert format_rfc822("2026-12-16") == "Wed, 16 Dec 2026 00:00:00 GMT"
     assert format_rfc3339("2026-12-16") == "2026-12-16T00:00:00Z"
 }
+
+test "block partials expose children and slot alongside self-closing partials" {
+    let g = make_globals()
+    let partials: Map<str, str> = Map.new()
+    partials.insert("badge", "<span>{{ label }}</span>")
+    partials.insert("card", "<div class=\"card\"><h2>{{ title }}</h2><div class=\"body\">{{{ children }}}</div><div class=\"slot\">{{{ slot }}}</div></div>")
+
+    let tpl = "{{#var who = \"Marrow\"}}{{#partial src=\"badge\" label=\"Top\"}}{{#partial src=\"card\" title=\"Greeting\"}}<p>Hello {{ who }}!</p>{{/partial}}"
+    let out = render_with_partials(tpl, "page.hbs", g, partials)?
+    assert out.html == "<span>Top</span><div class=\"card\"><h2>Greeting</h2><div class=\"body\"><p>Hello Marrow!</p></div><div class=\"slot\"><p>Hello Marrow!</p></div></div>"
+    assert out.stats.used_partials.len() == 2u64
+}
+
+test "nested block partials and explicit self-closing partial inside block partial" {
+    let g = make_globals()
+    let partials: Map<str, str> = Map.new()
+    partials.insert("icon", "<i>{{ name }}</i>")
+    partials.insert("box", "<section data-k=\"{{ k }}\">{{{ children }}}</section>")
+
+    let tpl = "{{#partial src=\"box\" k=\"outer\"}}{{#partial src=\"icon\" name=\"star\" /}}{{#partial src=\"box\" k=\"inner\"}}ok{{/partial}}{{/partial}}"
+    let out = render_with_partials(tpl, "page.hbs", g, partials)?
+    assert out.html == "<section data-k=\"outer\"><i>star</i><section data-k=\"inner\">ok</section></section>"
+}
+
+test "named blocks with defaults, override, and fill" {
+    let g = make_globals()
+    let empty_partials: Map<str, Vec<Node>> = Map.new()
+    let locals = empty_page_locals()
+
+    // Child template overrides "head" and fills "footer"
+    let child_nodes = parse_template("{{#override \"head\"}}<meta name=\"x\" content=\"1\" />{{/override}}{{#fill \"footer\"}}<p>Custom</p>{{/fill}}<main>Body</main>", "child.hbs")?
+    let child_out = render_parsed(child_nodes.view_of(), "child.hbs", g, locals, empty_partials, 64u64)?
+    assert child_out.html == "<main>Body</main>"
+    assert child_out.blocks.len() == 2u64
+
+    // Outer layout consumes "head", "footer", and falls back to default for "sidebar"
+    let layout_nodes = parse_template("<head>{{#block \"head\"}}<meta name=\"default\" />{{/block}}</head><aside>{{#block \"sidebar\"}}DefaultSide{{/block}}</aside><footer>{{#block \"footer\"}}DefaultFoot{{/block}}</footer>", "html.hbs")?
+    let final_out = render_parsed_with_blocks(layout_nodes.view_of(), "html.hbs", g, locals, empty_partials, child_out.blocks.view_of(), 128u64)?
+    assert final_out.html == "<head><meta name=\"x\" content=\"1\" /></head><aside>DefaultSide</aside><footer><p>Custom</p></footer>"
+}
+
+test "unmatched closing partial fails cleanly" {
+    let failed = try {
+        let _ = parse_template("hello {{/partial}}", "bad.hbs")?
+        false
+    } catch {
+        TemplateError { message, .. } => message.contains("/partial")
+    }
+    assert failed
+}

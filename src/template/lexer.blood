@@ -25,7 +25,14 @@ pub enum TplTokenKind {
     EndEach
     Var { header: str }
     Expect { header: str }
-    Partial { header: str }
+    Partial { header: str, self_closing: bool }
+    EndPartial
+    Block { header: str }
+    EndBlock
+    Override { header: str }
+    EndOverride
+    Fill { header: str }
+    EndFill
 }
 
 pub struct TplToken {
@@ -173,7 +180,23 @@ pub fn lex_template(src: str, source_name: str) -> Vec<TplToken> fails { Templat
             } else if has_kw_prefix(kw, "expect") {
                 tokens.push(TplToken { kind: .Expect { header: rest_after(kw, 6u64) }, line: tag_line })
             } else if has_kw_prefix(kw, "partial") {
-                tokens.push(TplToken { kind: .Partial { header: rest_after(kw, 7u64) }, line: tag_line })
+                let raw_hdr = rest_after(kw, 7u64)
+                let is_self_closing = false
+                let hdr = if raw_hdr.ends_with("/") {
+                    let prefix_v: view str = raw_hdr[0..(raw_hdr.len() - 1u64)]
+                    let trimmed = prefix_v.to_owned().trim()
+                    is_self_closing = true
+                    move trimmed
+                } else {
+                    move raw_hdr
+                }
+                tokens.push(TplToken { kind: .Partial { header: move hdr, self_closing: is_self_closing }, line: tag_line })
+            } else if has_kw_prefix(kw, "block") {
+                tokens.push(TplToken { kind: .Block { header: rest_after(kw, 5u64) }, line: tag_line })
+            } else if has_kw_prefix(kw, "override") {
+                tokens.push(TplToken { kind: .Override { header: rest_after(kw, 8u64) }, line: tag_line })
+            } else if has_kw_prefix(kw, "fill") {
+                tokens.push(TplToken { kind: .Fill { header: rest_after(kw, 4u64) }, line: tag_line })
             } else {
                 fail TemplateError {
                     source: source_name.clone(),
@@ -188,6 +211,14 @@ pub fn lex_template(src: str, source_name: str) -> Vec<TplToken> fails { Templat
                 tokens.push(TplToken { kind: .EndIf, line: tag_line })
             } else if kw == "each" {
                 tokens.push(TplToken { kind: .EndEach, line: tag_line })
+            } else if kw == "partial" {
+                tokens.push(TplToken { kind: .EndPartial, line: tag_line })
+            } else if kw == "block" {
+                tokens.push(TplToken { kind: .EndBlock, line: tag_line })
+            } else if kw == "override" {
+                tokens.push(TplToken { kind: .EndOverride, line: tag_line })
+            } else if kw == "fill" {
+                tokens.push(TplToken { kind: .EndFill, line: tag_line })
             } else {
                 fail TemplateError {
                     source: source_name.clone(),

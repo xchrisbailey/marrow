@@ -193,6 +193,7 @@ priv fn render_page_pure(
     }
 
     let md_to_cache: Option<marrow.markdown.MarkdownResult> = .None
+    let page_blocks: Vec<marrow.template.BlockEntry> = []
 
     let body_res: Result<str, BuildError> = match page.kind {
         .Markdown => match work.cached_md {
@@ -275,6 +276,7 @@ priv fn render_page_pure(
             for dk in res.stats.used_data_keys {
                 push_unique(mut used_data_keys, mut used_data_seen, dk)
             }
+            page_blocks = move res.blocks
             .Ok(move res.html)
         } catch {
             be => .Err(be)
@@ -303,12 +305,13 @@ priv fn render_page_pure(
         locals.has_page_content = true
         let lres: Result<marrow.template.RenderOutput, BuildError> = match tpl_store.parsed_layouts.get_view(lkey) {
             .Some(lnodes) => try {
-                .Ok(marrow.template.render_parsed(
+                .Ok(marrow.template.render_parsed_with_blocks(
                     lnodes.view_of(),
                     "layouts/$lkey.hbs",
                     shared_globals,
                     locals,
                     tpl_store.parsed_partials,
+                    page_blocks.view_of(),
                     locals.page_content.len() + 256u64,
                 )?)
             } catch {
@@ -321,6 +324,7 @@ priv fn render_page_pure(
                     used_collections: false,
                     used_data_keys: [],
                 },
+                blocks: page_blocks.clone(),
             })
         }
         let lout = match move lres {
@@ -346,6 +350,7 @@ priv fn render_page_pure(
         for dk in lout.stats.used_data_keys {
             push_unique(mut used_data_keys, mut used_data_seen, dk)
         }
+        page_blocks = move lout.blocks
         current_html = move lout.html
     }
 

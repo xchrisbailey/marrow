@@ -57,7 +57,9 @@ pub enum Node {
     Each { list_expr: Expr, item_name: str, index_name: Option<str>, body: Vec<Node>, line: u64 }
     Var { name: str, expr: Expr, line: u64 }
     Expect { names: Vec<str>, line: u64 }
-    Partial { src: str, props: Vec<PartialProp>, line: u64 }
+    Partial { src: str, props: Vec<PartialProp>, body: Vec<Node>, has_body: bool, line: u64 }
+    Block { name: str, body: Vec<Node>, line: u64 }
+    Override { name: str, body: Vec<Node>, line: u64 }
 }
 
 struct ExprParser {
@@ -480,17 +482,141 @@ priv fn parse_partial_prop_value(mut p: ExprParser) -> Expr fails { TemplateErro
     parse_expr_unary(mut p)?
 }
 
+priv fn parse_block_name(header: str, directive: str, source_name: str, line: u64) -> str fails { TemplateError } {
+    let toks = lex_expr(header, source_name, line)?
+    let p = ExprParser { toks: move toks, pos: 0u64, source: source_name.clone(), line: line }
+    let name = match ep_bump(mut p) {
+        .Str { v } => move v
+        .Ident { v } => move v
+        _ => fail ep_err(p, "expected block name in #$directive")
+    }
+    if !(ep_peek(p) is .Eof) {
+        fail ep_err(p, "unexpected trailing tokens in #$directive")
+    }
+    if name.is_empty() {
+        fail TemplateError { source: source_name.clone(), line: line, message: "empty block name in #$directive" }
+    }
+    name
+}
+
+@derive(Copy)
+enum OpenFrame {
+    If
+    Each
+    Block
+    Override
+    Fill
+    Partial { idx: u64 }
+}
+
+priv fn pop_partials(mut stack: Vec<OpenFrame>) {
+    while !stack.is_empty() {
+        let last = stack.len() - 1u64
+        match stack[last] {
+            .Partial { .. } => stack.truncate(last)
+            _ => break
+        }
+    }
+}
+
+priv fn compute_paired_partials(toks: [TplToken], source_name: str) -> Vec<bool> fails { TemplateError } {
+    let paired: Vec<bool> = Vec.with_capacity(toks.len())
+    for _ in 0u64..toks.len() {
+        paired.push(false)
+    }
+    let stack: Vec<OpenFrame> = []
+    for i in 0u64..toks.len() {
+        let tok = toks[i]
+        match tok.kind {
+            .If { .. } => stack.push(.If)
+            .Elif { .. } => pop_partials(mut stack)
+            .Else => pop_partials(mut stack)
+            .EndIf => {
+                pop_partials(mut stack)
+                if !stack.is_empty() {
+                    let last = stack.len() - 1u64
+                    if stack[last] is .If {
+                        stack.truncate(last)
+                    }
+                }
+            }
+            .Each { .. } => stack.push(.Each)
+            .EndEach => {
+                pop_partials(mut stack)
+                if !stack.is_empty() {
+                    let last = stack.len() - 1u64
+                    if stack[last] is .Each {
+                        stack.truncate(last)
+                    }
+                }
+            }
+            .Block { .. } => stack.push(.Block)
+            .EndBlock => {
+                pop_partials(mut stack)
+                if !stack.is_empty() {
+                    let last = stack.len() - 1u64
+                    if stack[last] is .Block {
+                        stack.truncate(last)
+                    }
+                }
+            }
+            .Override { .. } => stack.push(.Override)
+            .EndOverride => {
+                pop_partials(mut stack)
+                if !stack.is_empty() {
+                    let last = stack.len() - 1u64
+                    if stack[last] is .Override {
+                        stack.truncate(last)
+                    }
+                }
+            }
+            .Fill { .. } => stack.push(.Fill)
+            .EndFill => {
+                pop_partials(mut stack)
+                if !stack.is_empty() {
+                    let last = stack.len() - 1u64
+                    if stack[last] is .Fill {
+                        stack.truncate(last)
+                    }
+                }
+            }
+            .Partial { self_closing, .. } => {
+                if !self_closing {
+                    stack.push(.Partial { idx: i })
+                }
+            }
+            .EndPartial => {
+                if stack.is_empty() {
+                    fail TemplateError { source: source_name.clone(), line: tok.line, message: "unexpected /partial without matching #partial" }
+                }
+                let last = stack.len() - 1u64
+                match stack[last] {
+                    .Partial { idx } => {
+                        paired[idx] = true
+                        stack.truncate(last)
+                    }
+                    _ => fail TemplateError { source: source_name.clone(), line: tok.line, message: "unexpected /partial without matching #partial" }
+                }
+            }
+            _ => {}
+        }
+    }
+    paired
+}
+
 struct BlockParser {
     toks: Vec<TplToken>
+    paired: Vec<bool>
     pos: u64
     source: str
 }
 
 priv fn parse_nodes(mut bp: BlockParser, stop_mode: u64) -> Vec<Node> fails { TemplateError } {
-    // stop_mode: 0 = EOF, 1 = inside #if (stop on #elif, #else, /if), 2 = inside #each (stop on /each)
+    // stop_mode: 0 = EOF, 1 = #if, 2 = #each, 3 = #partial, 4 = #block, 5 = #override, 6 = #fill
     let out: Vec<Node> = []
     while bp.pos < bp.toks.len() {
-        let tok = bp.toks[bp.pos].clone()
+        let cur_idx = bp.pos
+        let tok = bp.toks[cur_idx].clone()
         match tok.kind {
             .Elif { .. } => {
                 if stop_mode == 1u64 {
@@ -516,6 +642,30 @@ priv fn parse_nodes(mut bp: BlockParser, stop_mode: u64) -> Vec<Node> fails { Te
                 }
                 fail TemplateError { source: bp.source.clone(), line: tok.line, message: "unexpected /each without matching #each" }
             }
+            .EndPartial => {
+                if stop_mode == 3u64 {
+                    return out
+                }
+                fail TemplateError { source: bp.source.clone(), line: tok.line, message: "unexpected /partial without matching #partial" }
+            }
+            .EndBlock => {
+                if stop_mode == 4u64 {
+                    return out
+                }
+                fail TemplateError { source: bp.source.clone(), line: tok.line, message: "unexpected /block without matching #block" }
+            }
+            .EndOverride => {
+                if stop_mode == 5u64 {
+                    return out
+                }
+                fail TemplateError { source: bp.source.clone(), line: tok.line, message: "unexpected /override without matching #override" }
+            }
+            .EndFill => {
+                if stop_mode == 6u64 {
+                    return out
+                }
+                fail TemplateError { source: bp.source.clone(), line: tok.line, message: "unexpected /fill without matching #fill" }
+            }
             .Text { text } => {
                 bp.pos += 1u64
                 out.push(.Text { text: move text })
@@ -535,10 +685,66 @@ priv fn parse_nodes(mut bp: BlockParser, stop_mode: u64) -> Vec<Node> fails { Te
                 let names = parse_expect_header(header, bp.source, tok.line)?
                 out.push(.Expect { names: move names, line: tok.line })
             }
-            .Partial { header } => {
+            .Partial { header, .. } => {
+                let p_line = tok.line
+                let is_paired = bp.paired[cur_idx]
                 bp.pos += 1u64
-                let (src, props) = parse_partial_header(header, bp.source, tok.line)?
-                out.push(.Partial { src: move src, props: move props, line: tok.line })
+                let (src, props) = parse_partial_header(header, bp.source, p_line)?
+                if is_paired {
+                    let body = parse_nodes(mut bp, 3u64)?
+                    if bp.pos >= bp.toks.len() {
+                        fail TemplateError { source: bp.source.clone(), line: p_line, message: "unclosed #partial block (missing /partial)" }
+                    }
+                    match bp.toks[bp.pos].kind {
+                        .EndPartial => { bp.pos += 1u64 }
+                        _ => fail TemplateError { source: bp.source.clone(), line: p_line, message: "unclosed #partial block (missing /partial)" }
+                    }
+                    out.push(.Partial { src: move src, props: move props, body: move body, has_body: true, line: p_line })
+                } else {
+                    out.push(.Partial { src: move src, props: move props, body: [], has_body: false, line: p_line })
+                }
+            }
+            .Block { header } => {
+                let b_line = tok.line
+                bp.pos += 1u64
+                let name = parse_block_name(header, "block", bp.source, b_line)?
+                let body = parse_nodes(mut bp, 4u64)?
+                if bp.pos >= bp.toks.len() {
+                    fail TemplateError { source: bp.source.clone(), line: b_line, message: "unclosed #block '$name' (missing /block)" }
+                }
+                match bp.toks[bp.pos].kind {
+                    .EndBlock => { bp.pos += 1u64 }
+                    _ => fail TemplateError { source: bp.source.clone(), line: b_line, message: "unclosed #block '$name' (missing /block)" }
+                }
+                out.push(.Block { name: move name, body: move body, line: b_line })
+            }
+            .Override { header } => {
+                let o_line = tok.line
+                bp.pos += 1u64
+                let name = parse_block_name(header, "override", bp.source, o_line)?
+                let body = parse_nodes(mut bp, 5u64)?
+                if bp.pos >= bp.toks.len() {
+                    fail TemplateError { source: bp.source.clone(), line: o_line, message: "unclosed #override '$name' (missing /override)" }
+                }
+                match bp.toks[bp.pos].kind {
+                    .EndOverride => { bp.pos += 1u64 }
+                    _ => fail TemplateError { source: bp.source.clone(), line: o_line, message: "unclosed #override '$name' (missing /override)" }
+                }
+                out.push(.Override { name: move name, body: move body, line: o_line })
+            }
+            .Fill { header } => {
+                let f_line = tok.line
+                bp.pos += 1u64
+                let name = parse_block_name(header, "fill", bp.source, f_line)?
+                let body = parse_nodes(mut bp, 6u64)?
+                if bp.pos >= bp.toks.len() {
+                    fail TemplateError { source: bp.source.clone(), line: f_line, message: "unclosed #fill '$name' (missing /fill)" }
+                }
+                match bp.toks[bp.pos].kind {
+                    .EndFill => { bp.pos += 1u64 }
+                    _ => fail TemplateError { source: bp.source.clone(), line: f_line, message: "unclosed #fill '$name' (missing /fill)" }
+                }
+                out.push(.Override { name: move name, body: move body, line: f_line })
             }
             .If { expr } => {
                 let if_line = tok.line
@@ -602,6 +808,7 @@ priv fn parse_nodes(mut bp: BlockParser, stop_mode: u64) -> Vec<Node> fails { Te
 
 pub fn parse_template(src: str, source_name: str) -> Vec<Node> fails { TemplateError } {
     let toks = lex_template(src, source_name)?
-    let bp = BlockParser { toks: move toks, pos: 0u64, source: source_name.clone() }
+    let paired = compute_paired_partials(toks.view_of(), source_name)?
+    let bp = BlockParser { toks: move toks, paired: move paired, pos: 0u64, source: source_name.clone() }
     parse_nodes(mut bp, 0u64)?
 }

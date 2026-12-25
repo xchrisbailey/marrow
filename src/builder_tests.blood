@@ -672,3 +672,37 @@ test "phase F: incremental css-only rebuild returns updated css_urls for hot-swa
         assert DEV_RELOAD_SCRIPT.contains("swapCss(d.urls)")
     }
 }
+
+test "v3 phase 1: block partials and named blocks across layout chain" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/p1/content/posts")?
+        std.sys.Fs.make_dir_all("/p1/layouts/posts")?
+        std.sys.Fs.make_dir_all("/p1/partials")?
+        std.sys.Fs.make_dir_all("/p1/assets/styles")?
+        std.sys.write_text("/p1/marrow.toml", "[site]\ntitle = \"P1\"\nurl = \"https://p1.test/\"\n")?
+        std.sys.write_text("/p1/assets/styles/extra.css", ".extra { color: red; }\n")?
+        std.sys.write_text("/p1/partials/card.hbs", "<div class=\"card\"><h3>{{ title }}</h3>{{{ children }}}</div>")?
+        std.sys.write_text("/p1/layouts/html.hbs", "<!doctype html><html><head><title>{{ $$page.title }}</title>{{#block \"head\"}}<meta name=\"fallback\" content=\"1\" />{{/block}}</head><body>{{{ $$page.content }}}<footer>{{#block \"scripts\"}}{{/block}}</footer></body></html>")?
+        std.sys.write_text("/p1/layouts/posts/single.hbs", "{{#override \"head\"}}<meta name=\"section\" content=\"posts\" />{{#block \"post_head\"}}{{/block}}{{/override}}<article>{{{ $$page.content }}}</article>")?
+        std.sys.write_text("/p1/content/index.hbs", "---\ntitle: Home\n---\n{{#override \"head\"}}<marrow:style src=\"styles/extra.css\" />{{/override}}{{#fill \"scripts\"}}<script>window.__hi=1;</script>{{/fill}}{{#partial src=\"card\" title=\"Welcome\"}}<p>Inner body for {{ $$page.title }}</p>{{/partial}}")?
+        std.sys.write_text("/p1/content/about.hbs", "---\ntitle: About\n---\n<p>Default head here</p>")?
+        std.sys.write_text("/p1/content/posts/hello.hbs", "---\ntitle: Hello Post\n---\n{{#override \"post_head\"}}<meta name=\"post-only\" content=\"yes\" />{{/override}}<p>Post body</p>")?
+
+        let rep = build_site(BuildOptions { root: "/p1", today_override: "2026-12-25" })?
+        assert rep.pages_rendered == 3u64
+
+        let idx_html = std.sys.Fs.read_text("/p1/public/index.html")?
+        assert idx_html.contains("<link rel=\"stylesheet\" href=\"/extra.")
+        assert !idx_html.contains("name=\"fallback\"")
+        assert idx_html.contains("<script>window.__hi=1;</script>")
+        assert idx_html.contains("<div class=\"card\"><h3>Welcome</h3><p>Inner body for Home</p></div>")
+
+        let about_html = std.sys.Fs.read_text("/p1/public/about/index.html")?
+        assert about_html.contains("<meta name=\"fallback\" content=\"1\" />")
+
+        let post_html = std.sys.Fs.read_text("/p1/public/posts/hello/index.html")?
+        assert post_html.contains("<meta name=\"section\" content=\"posts\" />")
+        assert post_html.contains("<meta name=\"post-only\" content=\"yes\" />")
+        assert !post_html.contains("name=\"fallback\"")
+    }
+}
