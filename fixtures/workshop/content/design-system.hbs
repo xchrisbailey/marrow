@@ -1,0 +1,9 @@
+---
+title: Design system — srcery.computer
+summary: Colors, typography, and spacing tokens.
+---
+<main id="main" class="container design-guide">
+  <h1>Design system.</h1>
+  <nav class="g-toc"><ol>{{#each $data.guide.chapters as (chapter, i)}}<li><a href="#{{ chapter[0] }}"><span>{{ i + 1 | pad_start(2, "0") }}</span> {{ chapter[1] }}</a></li>{{/each}}</ol></nav>
+  <div class="g-steps">{{#each $data.guide.steps as step}}<div><code>space-{{ step / 4 }}</code> ({{ step }}px)</div>{{/each}}</div>
+</main>

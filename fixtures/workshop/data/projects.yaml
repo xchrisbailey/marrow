@@ -1,0 +1,51 @@
+platformLabels:
+  iphone: iPhone
+  ipad: iPad
+  mac: Mac
+  watch: Apple Watch
+  web: Web
+
+platformOptions:
+  - value: iphone
+    label: iPhone
+  - value: mac
+    label: Mac
+  - value: web
+    label: Web
+
+projects:
+  - id: cauldron
+    title: Cauldron
+    description: A personal recipe box, meal planner, shopping list, and food log for iPhone and Mac.
+    category: "Food & cooking"
+    status: Alpha
+    platforms:
+      - iphone
+      - mac
+    site: https://cauldron.srcery.computer
+    href: https://github.com/xchrisbailey/cauldron.srcery
+    featured:
+      headline: A little order in the kitchen.
+      detail: Save a recipe, plan the week, and gather what you need.
+      availability: In alpha. Tester applications are not open yet.
+  - id: grimoire
+    title: Grimoire
+    description: A native Markdown editor for Mac.
+    category: Writing
+    status: Beta
+    platforms:
+      - mac
+    site: https://grimoire.srcery.computer
+    href: https://github.com/xchrisbailey/grimoire.srcery
+    featured:
+      headline: Your words. Your files.
+      detail: An editor that feels like a notebook and saves ordinary Markdown.
+      availability: In beta. Expect a few rough edges.
+  - id: marrow
+    title: Marrow
+    description: A native static site generator written in Blood.
+    category: Developer tools
+    status: In progress
+    platforms:
+      - mac
+      - web

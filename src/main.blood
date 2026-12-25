@@ -1,5 +1,120 @@
 namespace marrow
 
-pub fn main() -> u8 {
-    0
+/// Marrow — fast native static site generator written in Blood.
+@derive(cli.Command)
+pub enum Cli {
+    /// Build the static site into the output directory.
+    Build {
+        @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
+        root: str,
+        @cli.Command(short: "o", long: "out", help: "Override output directory", default: "")
+        out: str,
+        @cli.Command(long: "minify", help: "Minify CSS and JS outputs")
+        minify: bool,
+        @cli.Command(long: "drafts", help: "Include draft pages")
+        drafts: bool,
+        @cli.Command(long: "clean", help: "Clean output directory before building")
+        clean: bool,
+    },
+    /// Serve the site locally with file watching and live reload.
+    Dev {
+        @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
+        root: str,
+        @cli.Command(long: "host", help: "Bind address", default: "127.0.0.1")
+        host: str,
+        @cli.Command(short: "p", long: "port", help: "Listen port", default: "3000")
+        port: u16,
+        @cli.Command(long: "drafts", help: "Include draft pages")
+        drafts: bool,
+    },
+    /// Remove generated output directory and incremental cache.
+    Clean {
+        @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
+        root: str,
+    },
+    /// Scaffold a minimal Marrow project directory.
+    Init {
+        @cli.Command(positional: true, help: "Target directory", default: ".")
+        dir: str,
+    },
+}
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$s\n")
+    let _ = try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn run_cli(cmd: Cli) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    match cmd {
+        .Build { root, out, minify, drafts, clean } => {
+            let opts = marrow.builder.BuildOptions {
+                root: root.clone(),
+                out_dir_override: out.clone(),
+                minify_override: if minify { .Some(true) } else { .None },
+                drafts_override: if drafts { .Some(true) } else { .None },
+                clean: clean,
+                dev_mode: false,
+            }
+            let report = try {
+                marrow.builder.build_site(opts)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    return 1u8
+                }
+            }
+            println_out("marrow built ${report.pages_rendered} pages, ${report.feeds_written} feeds, ${report.assets_emitted} assets in ${report.elapsed_ms}ms")
+            0u8
+        }
+        .Dev { root, host, port, .. } => {
+            println_out("marrow dev ($root) on http://$host:$port/ (server wired in Phase 6)")
+            0u8
+        }
+        .Clean { root } => {
+            let ok = try {
+                marrow.builder.clean_site(root)?
+                true
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    false
+                }
+            }
+            if !ok {
+                return 1u8
+            }
+            println_out("marrow cleaned $root")
+            0u8
+        }
+        .Init { dir } => {
+            let ok = try {
+                marrow.builder.init_site(dir)?
+                true
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    false
+                }
+            }
+            if !ok {
+                return 1u8
+            }
+            println_out("marrow initialized starter site in $dir")
+            0u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let cmd = cli.parse_versioned<marrow.Cli>("marrow", "0.1.0", std.os.args())?
+        run_cli(cmd)
+    } catch {
+        u => cli.report(u)
+    }
 }

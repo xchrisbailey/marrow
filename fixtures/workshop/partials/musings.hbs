@@ -1,0 +1,8 @@
+{{#expect archive}}
+{{#var posts = $pages | where_prefix("path", "/musings/") | where("params.date") | where_not("params.draft") | where_lte("params.date", $build.date) | sort_by("params.date", "desc")}}
+{{#if archive}}<h1>{{ posts | len > 0 ? 'Musings.' : 'Musings, soon.' }}</h1>{{#else}}<h2>Musings</h2>{{/if}}
+{{#if posts | len > 0}}
+<ul class="musing-list">{{#each posts as post}}<li><time datetime="{{ post.date }}">{{ post.date }}</time> <a href="{{ post.path }}">{{ post.title }}</a><p>{{ post.summary }}</p></li>{{/each}}</ul>
+{{#else}}
+<p class="musings-empty">Nothing here yet.</p>
+{{/if}}

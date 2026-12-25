@@ -1,0 +1,44 @@
+[site]
+title = "srcery.computer"
+url = "https://srcery.computer/"
+lang = "en"
+description = "My personal software factory. Apps for everyday life, tools for building things, and notes along the way."
+
+[build]
+out_dir = "public"
+minify = false
+drafts = false
+
+[markdown]
+heading_ids = true
+unsafe_html = true
+highlight = true
+mermaid = true
+
+[images]
+widths = [320, 640]
+formats = ["webp", "original"]
+jpeg_quality = 82
+
+[assets.js]
+bundler = "auto"
+
+[[feeds]]
+path = "/musings/feed.xml"
+format = "rss"
+title = "Musings — srcery.computer"
+description = "Notes from a personal software factory."
+section = "musings"
+exclude_drafts = true
+exclude_future = true
+limit = 50
+
+[[feeds]]
+path = "/musings/atom.xml"
+format = "atom"
+title = "Musings — srcery.computer"
+description = "Notes from a personal software factory."
+section = "musings"
+exclude_drafts = true
+exclude_future = true
+limit = 50

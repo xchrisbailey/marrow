@@ -1,0 +1,18 @@
+{{#expect platform}}
+{{#var selected = platform || 'all'}}
+{{#var entries = $data.projects.projects}}
+{{#var visible = selected == 'all' ? entries : (entries | where_contains("platforms", selected))}}
+<section id="directory" data-directory>
+  <p class="result-count">{{ visible | len }} of {{ entries | len }} projects{{ selected == 'all' ? '' : ' for ' + $data.projects.platformLabels[selected] }}.</p>
+  {{#each entries as project}}
+  <details class="listing-row{{ project.featured ? ' featured' : '' }}" data-project="{{ project.id }}" data-platforms="{{ project.platforms | join(' ') }}"{{ selected != 'all' && !(project.platforms | contains(selected)) ? ' hidden' : '' }}>
+    <summary><span class="listing-name">{{ project.title | lower }}</span> <span class="badge">{{ project.status }}</span> <span class="listing-platforms">{{ project.platforms | map_lookup($data.projects.platformLabels) | map_lower | join(' ') }}</span></summary>
+    {{#if project.featured}}
+    <p>{{ project.featured.detail }}</p>
+    <div class="listing-shot">{{#partial src="product-screen" project=project.id priority=false}}</div>
+    {{#else}}
+    <p>{{ project.description }}</p>
+    {{/if}}
+  </details>
+  {{/each}}
+</section>

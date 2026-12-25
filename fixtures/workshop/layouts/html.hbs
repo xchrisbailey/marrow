@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="{{ $site.lang }}" data-theme="system" class="no-js">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{{ $page.title }}</title>
+<meta name="description" content="{{ $page.summary }}" />
+{{#if $page.params.noindex}}<meta name="robots" content="noindex,follow" />{{/if}}
+<link rel="canonical" href="{{ $page.params.noindex ? $site.url : $page.url }}" />
+<link rel="icon" href="<marrow:asset src='img/favicon.svg' />" />
+<link rel="preload" href="<marrow:asset src='fonts/sample.woff2' />" as="font" type="font/woff2" crossorigin="anonymous" />
+<marrow:style src="styles/app.css" />
+{{#if $page.path === '/design-system/'}}<marrow:style src="styles/guide.css" />{{/if}}
+<marrow:feed-link path="/musings/feed.xml" />
+<marrow:feed-link path="/musings/atom.xml" />
+</head>
+<body>
+{{#partial src="header"}}
+{{{ $page.content }}}
+{{#partial src="footer"}}
+<marrow:script src="scripts/site.js" />
+{{#if $page.path === '/design-system/'}}<marrow:script src="scripts/guide.js" />{{/if}}
+</body>
+</html>

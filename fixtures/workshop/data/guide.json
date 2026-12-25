@@ -1,0 +1,8 @@
+{
+  "chapters": [
+    ["identity", "Identity"],
+    ["color", "Color"],
+    ["type", "Typography"]
+  ],
+  "steps": [4, 8, 12, 16, 24]
+}

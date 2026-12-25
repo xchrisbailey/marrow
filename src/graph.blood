@@ -1,0 +1,343 @@
+namespace marrow.graph
+
+pub struct PageRecord {
+    pub source_path: str
+    pub out_rel: str
+    pub url_path: str
+    pub frontmatter_hash: str
+    pub body_hash: str
+    pub checked_layouts: Vec<str>
+    pub used_partials: Vec<str>
+    pub used_data_keys: Vec<str>
+    pub used_collections: bool
+    pub asset_deps: Vec<str>
+}
+
+pub struct BuildManifest {
+    pub version: u64 = 1u64
+    pub config_hash: str = ""
+    pub pages: Vec<PageRecord> = []
+    pub outputs: Vec<str> = []
+}
+
+pub struct InvalidationPlan {
+    pub full_rebuild: bool
+    pub dirty_urls: Set<str>
+    pub rebuild_feeds: bool
+    pub css_only: bool
+}
+
+priv fn str_vec_to_val(xs: [str]) -> marrow.value.Value {
+    let items: Vec<marrow.value.Value> = Vec.with_capacity(xs.len())
+    for x in xs {
+        items.push(marrow.value.from_str(x.clone()))
+    }
+    marrow.value.from_list(move items)
+}
+
+priv fn val_to_str_vec(v: Option<marrow.value.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Some(val) {
+        match val {
+            .List { items } => {
+                for it in items {
+                    if it.as_str() is .Some(s) {
+                        out.push(move s)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn manifest_to_value(m: BuildManifest) -> marrow.value.Value {
+    let root = marrow.value.empty_obj()
+    root.set("version", marrow.value.from_int(m.version.to_i64()))
+    root.set("config_hash", marrow.value.from_str(m.config_hash.clone()))
+
+    let page_vals: Vec<marrow.value.Value> = Vec.with_capacity(m.pages.len())
+    for p in m.pages {
+        let pv = marrow.value.empty_obj()
+        pv.set("source_path", marrow.value.from_str(p.source_path.clone()))
+        pv.set("out_rel", marrow.value.from_str(p.out_rel.clone()))
+        pv.set("url_path", marrow.value.from_str(p.url_path.clone()))
+        pv.set("frontmatter_hash", marrow.value.from_str(p.frontmatter_hash.clone()))
+        pv.set("body_hash", marrow.value.from_str(p.body_hash.clone()))
+        pv.set("checked_layouts", str_vec_to_val(p.checked_layouts.view_of()))
+        pv.set("used_partials", str_vec_to_val(p.used_partials.view_of()))
+        pv.set("used_data_keys", str_vec_to_val(p.used_data_keys.view_of()))
+        pv.set("used_collections", marrow.value.from_bool(p.used_collections))
+        pv.set("asset_deps", str_vec_to_val(p.asset_deps.view_of()))
+        page_vals.push(move pv)
+    }
+    root.set("pages", marrow.value.from_list(move page_vals))
+    root.set("outputs", str_vec_to_val(m.outputs.view_of()))
+    root
+}
+
+pub fn manifest_from_value(v: marrow.value.Value) -> BuildManifest {
+    let m = BuildManifest {}
+    if v.get("version") is .Some(ver) {
+        if ver.as_int() is .Some(n) {
+            if n > 0 {
+                m.version = n.to_u64()
+            }
+        }
+    }
+    if v.get("config_hash") is .Some(ch) {
+        m.config_hash = ch.as_str() ?? ""
+    }
+    if v.get("pages") is .Some(pv) {
+        match pv {
+            .List { items } => {
+                for it in items {
+                    let rec = PageRecord {
+                        source_path: (it.get("source_path") ?? marrow.value.null()).as_str() ?? "",
+                        out_rel: (it.get("out_rel") ?? marrow.value.null()).as_str() ?? "",
+                        url_path: (it.get("url_path") ?? marrow.value.null()).as_str() ?? "",
+                        frontmatter_hash: (it.get("frontmatter_hash") ?? marrow.value.null()).as_str() ?? "",
+                        body_hash: (it.get("body_hash") ?? marrow.value.null()).as_str() ?? "",
+                        checked_layouts: val_to_str_vec(it.get("checked_layouts")),
+                        used_partials: val_to_str_vec(it.get("used_partials")),
+                        used_data_keys: val_to_str_vec(it.get("used_data_keys")),
+                        used_collections: (it.get("used_collections") ?? marrow.value.null()).as_bool() ?? false,
+                        asset_deps: val_to_str_vec(it.get("asset_deps")),
+                    }
+                    m.pages.push(move rec)
+                }
+            }
+            _ => {}
+        }
+    }
+    m.outputs = val_to_str_vec(v.get("outputs"))
+    m
+}
+
+pub fn load_manifest(root: str) -> Option<BuildManifest> needs { std.sys.Fs } {
+    let path = std.path.join(root, ".marrow/cache/manifest.json")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists {
+        return .None
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return .None
+    }
+    let val = try {
+        marrow.value.parse_json(text)?
+    } catch {
+        _ => return .None
+    }
+    .Some(manifest_from_value(val))
+}
+
+pub fn save_manifest(root: str, m: BuildManifest) needs { std.sys.Fs } {
+    let cache_dir = std.path.join(root, ".marrow/cache")
+    let path = std.path.join(cache_dir, "manifest.json")
+    let json = marrow.value.to_json(manifest_to_value(m))
+    let _ = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.write_text(path, json)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn strip_root_prefix(root: str, p: str) -> str {
+    let norm_root = if root.ends_with("/") {
+        let v: view str = root[0..(root.len() - 1u64)]
+        v.to_owned()
+    } else {
+        root.clone()
+    }
+    if p.starts_with("$norm_root/") {
+        let v: view str = p[(norm_root.len() + 1u64)..p.len()]
+        return v.to_owned()
+    }
+    if p.starts_with("./") {
+        let v: view str = p[2..p.len()]
+        return v.to_owned()
+    }
+    p.clone()
+}
+
+priv fn strip_hbs_key(sub: str) -> str {
+    if sub.ends_with(".hbs") && sub.len() > 4u64 {
+        let v: view str = sub[0..(sub.len() - 4u64)]
+        return v.to_owned()
+    }
+    if sub.ends_with(".html") && sub.len() > 5u64 {
+        let v: view str = sub[0..(sub.len() - 5u64)]
+        return v.to_owned()
+    }
+    sub.clone()
+}
+
+priv fn vec_contains_str(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn first_data_key(sub: str) -> str {
+    // e.g., "projects.yaml" -> "projects", "nested/meta.toml" -> "nested"
+    let slash_opt: Option<u64> = try {
+        .Some(sub.find("/")?)
+    } catch {
+        _ => .None
+    }
+    if slash_opt is .Some(at) {
+        let v: view str = sub[0..at]
+        return v.to_owned()
+    }
+    let (stem, _) = marrow.assets.split_ext(sub)
+    stem
+}
+
+/// Plans an incremental rebuild from a previous manifest and a list of changed file paths.
+pub fn plan_incremental(
+    prev: BuildManifest,
+    changed_paths: [str],
+    current_pages: [marrow.router.PageEntry],
+    root: str,
+    current_config_hash: str,
+) -> InvalidationPlan {
+    let dirty_urls: Set<str> = Set.new()
+    if prev.config_hash != current_config_hash {
+        return InvalidationPlan {
+            full_rebuild: true,
+            dirty_urls: move dirty_urls,
+            rebuild_feeds: true,
+            css_only: false,
+        }
+    }
+
+    // Index previous records by source_path and url_path
+    let prev_by_src: Map<str, PageRecord> = Map.new()
+    for rec in prev.pages {
+        prev_by_src.insert(rec.source_path.clone(), rec.clone())
+    }
+    let cur_by_src: Map<str, marrow.router.PageEntry> = Map.new()
+    for p in current_pages {
+        cur_by_src.insert(p.source_path.clone(), p.clone())
+    }
+
+    let collections_dirty = false
+    let rebuild_feeds = false
+    let all_css = !changed_paths.is_empty()
+
+    // Check for added or removed pages
+    for p in current_pages {
+        if !prev_by_src.contains(p.source_path) {
+            dirty_urls.insert(p.url_path.clone())
+            collections_dirty = true
+            rebuild_feeds = true
+            all_css = false
+        }
+    }
+    for rec in prev.pages {
+        if !cur_by_src.contains(rec.source_path) {
+            collections_dirty = true
+            rebuild_feeds = true
+            all_css = false
+        }
+    }
+
+    for raw_p in changed_paths {
+        let rel = strip_root_prefix(root, raw_p)
+        let abs = if raw_p.starts_with("/") { raw_p.clone() } else { std.path.join(root, rel) }
+
+        if rel == "marrow.toml" {
+            return InvalidationPlan {
+                full_rebuild: true,
+                dirty_urls: move dirty_urls,
+                rebuild_feeds: true,
+                css_only: false,
+            }
+        }
+
+        if rel.starts_with("layouts/") {
+            all_css = false
+            let sub: view str = rel[8..rel.len()]
+            let key = strip_hbs_key(sub.to_owned())
+            for rec in prev.pages {
+                if vec_contains_str(rec.checked_layouts.view_of(), key) {
+                    dirty_urls.insert(rec.url_path.clone())
+                }
+            }
+        } else if rel.starts_with("partials/") {
+            all_css = false
+            let sub: view str = rel[9..rel.len()]
+            let key = strip_hbs_key(sub.to_owned())
+            for rec in prev.pages {
+                if vec_contains_str(rec.used_partials.view_of(), key) {
+                    dirty_urls.insert(rec.url_path.clone())
+                }
+            }
+        } else if rel.starts_with("data/") {
+            all_css = false
+            let sub: view str = rel[5..rel.len()]
+            let dkey = first_data_key(sub.to_owned())
+            for rec in prev.pages {
+                if vec_contains_str(rec.used_data_keys.view_of(), dkey) {
+                    dirty_urls.insert(rec.url_path.clone())
+                }
+            }
+        } else if rel.starts_with("content/") {
+            all_css = false
+            if cur_by_src.lookup(abs) is .Some(cur_page) {
+                dirty_urls.insert(cur_page.url_path.clone())
+                let cur_fm_hash = marrow.assets.hash_str_hex8(cur_page.raw_frontmatter)
+                match prev_by_src.lookup(abs) {
+                    .Some(prev_rec) => {
+                        if prev_rec.frontmatter_hash != cur_fm_hash {
+                            collections_dirty = true
+                            rebuild_feeds = true
+                        }
+                    }
+                    .None => {
+                        collections_dirty = true
+                        rebuild_feeds = true
+                    }
+                }
+            } else {
+                // Content file deleted or became a draft
+                collections_dirty = true
+                rebuild_feeds = true
+            }
+        } else if rel.starts_with("assets/") {
+            if !rel.ends_with(".css") {
+                all_css = false
+            }
+            for rec in prev.pages {
+                if vec_contains_str(rec.asset_deps.view_of(), abs) || vec_contains_str(rec.asset_deps.view_of(), rel) {
+                    dirty_urls.insert(rec.url_path.clone())
+                }
+            }
+        } else {
+            all_css = false
+        }
+    }
+
+    if collections_dirty {
+        for rec in prev.pages {
+            if rec.used_collections {
+                dirty_urls.insert(rec.url_path.clone())
+            }
+        }
+    }
+
+    InvalidationPlan {
+        full_rebuild: false,
+        dirty_urls: move dirty_urls,
+        rebuild_feeds: rebuild_feeds,
+        css_only: all_css,
+    }
+}

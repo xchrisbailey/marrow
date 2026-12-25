@@ -1,0 +1,8 @@
+@import "./fonts.css";
+@import "./tokens.css";
+
+body {
+  background: var(--color-canvas);
+  color: var(--color-text);
+  margin: 0;
+}
