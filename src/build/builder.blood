@@ -172,13 +172,24 @@ priv fn run_build_core(
     }
 
     // 2b. Expand data-driven routes (`from_data` / `paginate_data`) before validation, neighbors & collections
-    routes.pages = expand_data_routes(routes.pages, data_res.root, cfg.site.url, tpl_store.parsed_partials)?
+    let has_from_data = for p in routes.pages {
+        if !p.from_data.is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_from_data {
+        routes.pages = expand_data_routes(routes.pages, data_res.root, cfg.site.url, tpl_store.parsed_partials)?
+    }
     try {
         marrow.router.validate_frontmatter_schemas(routes.pages.view_of(), cfg)?
     } catch {
         e => fail BuildError { stage: "schema", message: e.format() }
     }
-    marrow.router.compute_section_neighbors(mut routes.pages)
+    if has_from_data {
+        marrow.router.compute_section_neighbors(mut routes.pages)
+    }
 
     // 3. Pre-render non-shortcode Markdown pages (with disk cache + parallel misses)
     // so TOC, word_count, reading_time, and auto-excerpt/summary populate $page, taxonomies, and pagination!
