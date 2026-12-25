@@ -26,6 +26,26 @@ Measured on Apple Silicon (`blood build --release --opt 3 --lto full`, 2 warmups
 
 \* Rich Blog 500 includes 2 syntax-highlighted code blocks per post, 20 tags, and RSS feed generation.
 
+## Installation
+
+Install the latest prebuilt binary (adds `~/.marrow/bin` to your `PATH` and enables completions for `zsh`, `bash`, or `fish`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xchrisbailey/marrow/main/install.sh | sh
+```
+
+If installing from a private repository, pass `GITHUB_TOKEN` (or `GH_TOKEN`). Supported environment variables and flags:
+
+| Variable / Flag | Default | Description |
+| --- | --- | --- |
+| `MARROW_VERSION` / `--version` | `latest` | Pin a specific release tag (e.g. `v0.3.0`) |
+| `MARROW_HOME` | `~/.marrow` | Base install directory (completions stored under `$MARROW_HOME/completions`) |
+| `MARROW_INSTALL_DIR` / `--dir` | `$MARROW_HOME/bin` | Binary install directory |
+| `MARROW_SHELL` / `--shell` | `$SHELL` | Override detected shell (`zsh`, `bash`, `fish`, `sh`) |
+| `MARROW_NO_MODIFY_PATH` / `--no-modify-path` | `0` | Skip editing shell rc files for `PATH` |
+| `MARROW_NO_COMPLETIONS` / `--no-completions` | `0` | Skip installing shell completions |
+| `GITHUB_TOKEN` / `GH_TOKEN` | — | Auth token for private GitHub Releases |
+
 ## Building from Source
 
 Requires the Blood toolchain (`blood`). From the repository root:
@@ -213,6 +233,19 @@ Remove the generated output directory (`build.out_dir`) and incremental cache (`
 ### `marrow completions <shell>`
 
 Print shell completion script for `bash`, `zsh`, or `fish`.
+
+### `marrow update`
+
+Check for and install Marrow updates from GitHub Releases, verifying SHA-256 checksums, replacing the binary atomically, and refreshing any installed shell completions.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--check` | `false` | Check without installing (exit `0` if current, `1` if update available, `2` on error) |
+| `--version` | latest | Install a specific release tag (e.g. `v0.3.0`) |
+| `--force` | `false` | Reinstall even if already on the target version |
+| `--json` | `false` | Emit update status as JSON |
+
+Respects `GITHUB_TOKEN` / `GH_TOKEN` (or `MARROW_GITHUB_TOKEN`) for private repositories, and `MARROW_REPO` / `MARROW_API_URL` overrides.
 
 ## Content & Routing
 
