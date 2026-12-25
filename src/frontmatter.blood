@@ -38,6 +38,46 @@ priv fn find_line_end(s: str, from: u64) -> (u64, u64) {
     (n, n)
 }
 
+priv fn detect_unquoted_colon_hint(raw_fm: str) -> Option<str> {
+    let lines = raw_fm.lines()
+    for idx in 0u64..lines.len() {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("-") {
+            continue
+        }
+        // Find the first `:` separating key and value
+        let first_colon_opt: Option<u64> = try {
+            .Some(trimmed.find(":")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let .Some(c1) = first_colon_opt else { continue }
+        if c1 == 0u64 || c1 + 1u64 >= trimmed.len() {
+            continue
+        }
+        let key_v: view str = trimmed[0..c1]
+        let key = key_v.to_owned().trim()
+        let val_v: view str = trimmed[(c1 + 1u64)..trimmed.len()]
+        let val = val_v.to_owned().trim()
+        if val.is_empty() {
+            continue
+        }
+        let first_ch = val.byte(0u64)
+        // Skip already quoted strings, flow collections, and block scalar indicators
+        if first_ch == '"' || first_ch == '\'' || first_ch == '[' || first_ch == '{' || first_ch == '|' || first_ch == '>' {
+            continue
+        }
+        // Check for a colon followed by space/tab or at end of line (unquoted YAML mapping indicator)
+        if val.contains(": ") || val.contains(":\t") || val.ends_with(":") {
+            let line_no = idx + 1u64
+            let esc_val = val.replace("\"", "\\\"")
+            return .Some("hint: line $line_no ('$trimmed') contains an unquoted colon in a scalar value; quote the value, e.g. $key: \"$esc_val\"")
+        }
+    }
+    .None
+}
+
 pub fn split(input: str) -> FrontmatterResult fails { FrontmatterError } {
     let start_off = if has_utf8_bom(input) { 3u64 } else { 0u64 }
     let n = input.len()
@@ -82,9 +122,19 @@ pub fn split(input: str) -> FrontmatterResult fails { FrontmatterError } {
                     marrow.value.parse_toml(raw_fm)?
                 }
             } catch {
-                marrow.value.ParseError { format, message } => fail .ParseFailed {
-                    format: move format,
-                    message: move message,
+                marrow.value.ParseError { format, message } => {
+                    let final_msg = if is_yaml {
+                        match detect_unquoted_colon_hint(raw_fm) {
+                            .Some(hint) => "$message ($hint)"
+                            .None => move message
+                        }
+                    } else {
+                        move message
+                    }
+                    fail .ParseFailed {
+                        format: move format,
+                        message: move final_msg,
+                    }
                 }
             }
 

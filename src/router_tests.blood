@@ -69,3 +69,32 @@ test "discover detects route collisions" {
         assert collided
     }
 }
+
+test "compute_section_neighbors links prev and next chronologically by date" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/content/posts")?
+        std.sys.write_text("/site/content/posts/index.hbs", "---\ntitle: Posts\n---\n")?
+        std.sys.write_text("/site/content/posts/a.md", "---\ntitle: Second\ndate: 2026-06-15\n---\nBody")?
+        std.sys.write_text("/site/content/posts/b.md", "---\ntitle: First\ndate: 2026-01-10\n---\nBody")?
+        std.sys.write_text("/site/content/posts/c.md", "---\ntitle: Third\ndate: 2026-12-20\n---\nBody")?
+
+        let rc = discover("/site", "https://example.com/", false)?
+        let checked = 0u64
+        for p in rc.pages {
+            if p.slug == "b" {
+                assert p.prev is .None
+                assert match p.next { .Some(n) => n.title == "Second" && n.path == "/posts/a/", .None => false }
+                checked += 1u64
+            } else if p.slug == "a" {
+                assert match p.prev { .Some(pr) => pr.title == "First" && pr.path == "/posts/b/", .None => false }
+                assert match p.next { .Some(nx) => nx.title == "Third" && nx.path == "/posts/c/", .None => false }
+                checked += 1u64
+            } else if p.slug == "c" {
+                assert match p.prev { .Some(pr) => pr.title == "Second" && pr.path == "/posts/a/", .None => false }
+                assert p.next is .None
+                checked += 1u64
+            }
+        }
+        assert checked == 3u64
+    }
+}

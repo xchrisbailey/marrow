@@ -39,3 +39,17 @@ test "unterminated frontmatter returns error" {
     }
     assert failed
 }
+
+test "unquoted colon in yaml scalar gives actionable quoting hint" {
+    let src = "---\ntitle: Foo: Bar\ndate: 2026-12-24\n---\nBody\n"
+    let msg_opt: Option<str> = try {
+        let _ = split(src)?
+        .None
+    } catch {
+        FrontmatterError.ParseFailed { message, .. } => .Some(move message)
+        FrontmatterError.Unterminated { .. } => .None
+    }
+    let .Some(msg) = msg_opt else { assert false; return }
+    assert msg.contains("unquoted colon")
+    assert msg.contains("title: \"Foo: Bar\"")
+}

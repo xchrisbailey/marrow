@@ -56,3 +56,29 @@ test "scope_svg_ids scopes ids, url(), and href()" {
     assert out.contains("url(#m-1234-arr)")
     assert out.contains("href=\"#m-1234-arr\"")
 }
+
+test "render_full extracts toc, word_count, reading_time, and auto-excerpt / more split" {
+    let src = """
+# Welcome
+
+First paragraph with **bold** words for the auto excerpt.
+
+## Deep Dive
+
+### Details
+
+Second paragraph.
+"""
+    let res = render_full(src, MarkdownOptions {})
+    assert res.toc.len() == 3u64
+    assert res.toc[0].level == 1u64 && res.toc[0].id == "welcome" && res.toc[0].text == "Welcome"
+    assert res.toc[1].level == 2u64 && res.toc[1].id == "deep-dive" && res.toc[1].text == "Deep Dive"
+    assert res.toc[2].level == 3u64 && res.toc[2].id == "details" && res.toc[2].text == "Details"
+    assert res.word_count >= 12u64
+    assert res.reading_time == 1u64
+    assert res.excerpt == "First paragraph with bold words for the auto excerpt."
+
+    let with_more = "Intro teaser paragraph.\n\n<!-- more -->\n\nRest of the long article.\n"
+    let res2 = render_full(with_more, MarkdownOptions {})
+    assert res2.excerpt == "Intro teaser paragraph."
+}

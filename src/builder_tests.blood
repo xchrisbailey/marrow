@@ -289,3 +289,52 @@ test "parallel page rendering (>= 16 pages) is deterministic across PoolTasks an
         assert run_with_pool[i] == run_det[i]
     }
 }
+
+test "phase C: page toc, word_count, reading_time, auto-excerpt, prev/next, and markdown shortcodes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/pc/content/posts")?
+        std.sys.Fs.make_dir_all("/pc/layouts/posts")?
+        std.sys.Fs.make_dir_all("/pc/partials")?
+        std.sys.write_text("/pc/marrow.toml", "[site]\ntitle = \"Blog\"\nurl = \"https://blog.test/\"\n")?
+        std.sys.write_text("/pc/layouts/html.hbs", "<!doctype html><html><body>{{{ $$page.content }}}</body></html>")?
+        std.sys.write_text("/pc/layouts/posts/single.hbs", """
+<article data-words="{{ $$page.word_count }}" data-read="{{ $$page.reading_time }}" data-sum="{{ $$page.summary }}">
+<nav class="toc">{{#each $$page.toc as h}}<a data-lvl="{{ h.level }}" href="#{{ h.id }}">{{ h.text }}</a>{{/each}}</nav>
+{{{ $$page.content }}}
+{{#if $$page.prev}}<a class="prev" href="{{ $$page.prev.path }}">{{ $$page.prev.title }}</a>{{/if}}
+{{#if $$page.next}}<a class="next" href="{{ $$page.next.path }}">{{ $$page.next.title }}</a>{{/if}}
+</article>
+""")?
+        std.sys.write_text("/pc/partials/callout.hbs", "<aside class=\"callout callout-{{ tone }}\"><strong>{{ title }}</strong></aside>")?
+        std.sys.write_text("/pc/content/posts/first.md", "---\ntitle: First Post\ndate: 2026-01-01\n---\n\nFirst teaser line.\n\n<!-- more -->\n\n## Heading One\n\nBody text.\n")?
+        std.sys.write_text("/pc/content/posts/second.md", "---\ntitle: Second Post\ndate: 2026-02-01\n---\n\n## Alpha\n\n{{< callout tone=\"warn\" title=\"Heads Up\" >}}\n\n```md\n{{< callout tone=\"literal\" title=\"Ignore\" >}}\n```\n\n## Beta\n\nSome closing words here.\n")?
+
+        let opts = BuildOptions { root: "/pc", today_override: "2026-12-24" }
+        let rep = build_site(opts)?
+        assert rep.pages_rendered == 2u64
+
+        let first_html = std.sys.Fs.read_text("/pc/public/posts/first/index.html")?
+        assert first_html.contains("data-sum=\"First teaser line.\"")
+        assert first_html.contains("data-read=\"1\"")
+        assert first_html.contains("href=\"#heading-one\">Heading One</a>")
+        assert first_html.contains("class=\"next\" href=\"/posts/second/\">Second Post</a>")
+        assert !first_html.contains("class=\"prev\"")
+
+        let second_html = std.sys.Fs.read_text("/pc/public/posts/second/index.html")?
+        assert second_html.contains("<aside class=\"callout callout-warn\"><strong>Heads Up</strong></aside>")
+        // Code fence kept literal shortcode syntax intact
+        assert second_html.contains("tone=&quot;literal&quot;")
+        assert second_html.contains("href=\"#alpha\">Alpha</a>")
+        assert second_html.contains("href=\"#beta\">Beta</a>")
+        assert second_html.contains("class=\"prev\" href=\"/posts/first/\">First Post</a>")
+
+        // Incremental edit to callout partial invalidates second.md!
+        std.sys.write_text("/pc/partials/callout.hbs", "<aside class=\"v2-{{ tone }}\">{{ title }}</aside>")?
+        let ch: Vec<str> = ["/pc/partials/callout.hbs"]
+        let rep2 = build_incremental(opts, rep.manifest, ch.view_of())?
+        assert rep2.pages_rendered == 1u64
+        assert rep2.pages_skipped == 1u64
+        let second_v2 = std.sys.Fs.read_text("/pc/public/posts/second/index.html")?
+        assert second_v2.contains("<aside class=\"v2-warn\">Heads Up</aside>")
+    }
+}

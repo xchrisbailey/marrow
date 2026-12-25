@@ -193,10 +193,53 @@ priv fn render_page_pure(
         .Markdown => match work.cached_md {
             .Some(cached) => .Ok(cached.html.clone())
             .None => {
-                let md_res = marrow.markdown.render_full(page.body, md_opts)
-                let html_str = md_res.html.clone()
-                md_to_cache = .Some(move md_res)
-                .Ok(move html_str)
+                if page.body.contains("{{<") {
+                    let sc_res: Result<marrow.markdown.ShortcodeExpansion, BuildError> = try {
+                        .Ok(marrow.markdown.expand_shortcodes(
+                            page.body,
+                            page.rel_path,
+                            shared_globals,
+                            locals,
+                            tpl_store.parsed_partials,
+                        )?)
+                    } catch {
+                        se => .Err(BuildError { stage: "shortcode", message: se.message })
+                    }
+                    match move sc_res {
+                        .Ok(exp) => {
+                            if exp.used_collections {
+                                used_collections = true
+                            }
+                            for pn in exp.used_partials {
+                                push_unique(mut used_partials, mut used_partials_seen, pn)
+                            }
+                            for dk in exp.used_data_keys {
+                                push_unique(mut used_data_keys, mut used_data_seen, dk)
+                            }
+                            let md_res = marrow.markdown.render_full(exp.markdown, md_opts)
+                            let final_md_html = if exp.slots.is_empty() {
+                                move md_res.html
+                            } else {
+                                marrow.markdown.restore_shortcode_slots(md_res.html, exp.slots.view_of())
+                            }
+                            locals.page.set("toc", marrow.markdown.toc_to_value(md_res.toc.view_of()))
+                            locals.page.set("word_count", marrow.value.from_int(md_res.word_count.to_i64()))
+                            locals.page.set("reading_time", marrow.value.from_int(md_res.reading_time.to_i64()))
+                            locals.page.set("excerpt", marrow.value.from_str(md_res.excerpt.clone()))
+                            if page.summary.is_empty() {
+                                locals.page.set("summary", marrow.value.from_str(md_res.excerpt.clone()))
+                                locals.page.set("description", marrow.value.from_str(md_res.excerpt.clone()))
+                            }
+                            .Ok(move final_md_html)
+                        }
+                        .Err(be) => .Err(move be)
+                    }
+                } else {
+                    let md_res = marrow.markdown.render_full(page.body, md_opts)
+                    let html_str = md_res.html.clone()
+                    md_to_cache = .Some(move md_res)
+                    .Ok(move html_str)
+                }
             }
         }
         .Html => .Ok(page.body.clone())
@@ -537,7 +580,79 @@ priv fn run_build_core(
         }
     }
 
-    // 4. Build shared template globals ONCE (borrowed across every page and layout)
+    // 4. Pre-render non-shortcode Markdown pages (with disk cache + parallel misses)
+    // so TOC, word_count, reading_time, and auto-excerpt/summary populate $page and $pages/$sections!
+    let md_opts = marrow.markdown.MarkdownOptions {
+        heading_ids: cfg.heading_ids,
+        unsafe_html: cfg.unsafe_html,
+        highlight: cfg.highlight,
+        mermaid: cfg.mermaid,
+    }
+    let reg = marrow.assets.new_registry(opts.root, cfg)
+
+    let pre_md_by_idx: Map<u64, marrow.markdown.MarkdownResult> = Map.new()
+    let md_miss_indices: Vec<u64> = []
+    let md_miss_hashes: Vec<str> = []
+
+    for i in 0u64..routes.pages.len() {
+        if routes.pages[i].kind != .Markdown {
+            continue
+        }
+        if routes.pages[i].body.contains("{{<") {
+            // Shortcode Markdown pages render after shared_globals/partials are ready;
+            // still populate approximate word_count/reading_time upfront for collection views.
+            let wc = marrow.markdown.count_words_plain(routes.pages[i].body)
+            routes.pages[i].word_count = wc
+            routes.pages[i].reading_time = marrow.markdown.reading_time_minutes(wc)
+            continue
+        }
+        let bhash = marrow.assets.hash_str_hex8(routes.pages[i].body)
+        match marrow.markdown.load_md_cache(reg.cache_dir, bhash, md_opts) {
+            .Some(cached) => {
+                routes.pages[i].toc = cached.toc.clone()
+                routes.pages[i].word_count = cached.word_count
+                routes.pages[i].reading_time = cached.reading_time
+                routes.pages[i].excerpt = cached.excerpt.clone()
+                if routes.pages[i].summary.is_empty() {
+                    routes.pages[i].summary = cached.excerpt.clone()
+                }
+                pre_md_by_idx.insert(i, move cached)
+            }
+            .None => {
+                md_miss_indices.push(i)
+                md_miss_hashes.push(move bhash)
+            }
+        }
+    }
+
+    if !md_miss_indices.is_empty() {
+        let md_outs: Vec<marrow.markdown.MarkdownResult> = if md_miss_indices.len() >= 4u64 {
+            std.tasks.par_map(md_miss_indices.view_of()) { p_idx =>
+                marrow.markdown.render_full(routes.pages[p_idx].body, md_opts)
+            }
+        } else {
+            let seq: Vec<marrow.markdown.MarkdownResult> = Vec.with_capacity(md_miss_indices.len())
+            for p_idx in md_miss_indices {
+                seq.push(marrow.markdown.render_full(routes.pages[p_idx].body, md_opts))
+            }
+            move seq
+        }
+        for mi in 0u64..md_miss_indices.len() {
+            let p_idx = md_miss_indices[mi]
+            let res = md_outs[mi].clone()
+            marrow.markdown.save_md_cache(reg.cache_dir, md_miss_hashes[mi], md_opts, res)
+            routes.pages[p_idx].toc = res.toc.clone()
+            routes.pages[p_idx].word_count = res.word_count
+            routes.pages[p_idx].reading_time = res.reading_time
+            routes.pages[p_idx].excerpt = res.excerpt.clone()
+            if routes.pages[p_idx].summary.is_empty() {
+                routes.pages[p_idx].summary = res.excerpt.clone()
+            }
+            pre_md_by_idx.insert(p_idx, move res)
+        }
+    }
+
+    // Build shared template globals ONCE (borrowed across every page and layout)
     let collections = marrow.router.build_collection_values(routes.pages.view_of())
     let site_val = cfg.site_value()
     let build_val = marrow.value.empty_obj()
@@ -553,14 +668,6 @@ priv fn run_build_core(
     shared_globals.set("$$data", move data_res.root)
     shared_globals.set("$$build", move build_val)
 
-    let md_opts = marrow.markdown.MarkdownOptions {
-        heading_ids: cfg.heading_ids,
-        unsafe_html: cfg.unsafe_html,
-        highlight: cfg.highlight,
-        mermaid: cfg.mermaid,
-    }
-
-    let reg = marrow.assets.new_registry(opts.root, cfg)
     let new_records: Vec<marrow.graph.PageRecord> = []
     let pages_rendered = 0u64
     let pages_skipped = 0u64
@@ -585,11 +692,7 @@ priv fn run_build_core(
             }
         }
         let body_hash = marrow.assets.hash_str_hex8(page.body)
-        let cached_md: Option<marrow.markdown.MarkdownResult> = if page.kind == .Markdown {
-            marrow.markdown.load_md_cache(reg.cache_dir, body_hash, md_opts)
-        } else {
-            .None
-        }
+        let cached_md: Option<marrow.markdown.MarkdownResult> = pre_md_by_idx.remove(p_idx)
         work_items.push(PageRenderWork {
             page_idx: p_idx,
             body_hash: move body_hash,

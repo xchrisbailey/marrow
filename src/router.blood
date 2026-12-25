@@ -7,6 +7,14 @@ pub enum PageKind {
     Html
 }
 
+pub struct PageLink {
+    pub title: str
+    pub path: str
+    pub url: str
+    pub date: str
+    pub slug: str
+}
+
 pub struct PageEntry {
     pub source_path: str
     pub rel_path: str
@@ -28,6 +36,12 @@ pub struct PageEntry {
     pub body: str
     pub raw_frontmatter: str
     pub body_start_line: u64
+    pub toc: Vec<marrow.markdown.TocEntry> = []
+    pub word_count: u64 = 0u64
+    pub reading_time: u64 = 0u64
+    pub excerpt: str = ""
+    pub prev: Option<PageLink> = .None
+    pub next: Option<PageLink> = .None
 }
 
 pub struct RouteCollection {
@@ -345,14 +359,98 @@ pub fn discover(root: str, site_url: str, include_drafts: bool) -> RouteCollecti
     }
 
     pages.sort_by { a, b => marrow.value.cmp_str(a.url_path, b.url_path) }
+    compute_section_neighbors(mut pages)
     RouteCollection { pages: move pages, all_files: move all_files }
 }
 
+priv fn page_link_to_value(link: Option<PageLink>) -> marrow.value.Value {
+    match link {
+        .Some(l) => {
+            let entries: Vec<marrow.value.Entry> = []
+            marrow.value.entries_set(mut entries, "title", marrow.value.from_str(l.title.clone()))
+            marrow.value.entries_set(mut entries, "path", marrow.value.from_str(l.path.clone()))
+            marrow.value.entries_set(mut entries, "url", marrow.value.from_str(l.url.clone()))
+            marrow.value.entries_set(mut entries, "date", marrow.value.from_str(l.date.clone()))
+            marrow.value.entries_set(mut entries, "slug", marrow.value.from_str(l.slug.clone()))
+            marrow.value.from_obj(move entries)
+        }
+        .None => marrow.value.null()
+    }
+}
+
+/// Computes chronological `prev` (older) and `next` (newer) neighbor links
+/// within each non-empty section, sorted ascending by ISO date (tie-break url_path).
+pub fn compute_section_neighbors(mut pages: Vec<PageEntry>) {
+    let sec_indices: Map<str, Vec<u64>> = Map.new()
+    let sec_names: Vec<str> = []
+
+    for i in 0u64..pages.len() {
+        pages[i].prev = .None
+        pages[i].next = .None
+        if !pages[i].is_html || pages[i].is_section_index || pages[i].section.is_empty() {
+            continue
+        }
+        let sec = pages[i].section.clone()
+        match sec_indices.remove(sec) {
+            .Some(list) => {
+                list.push(i)
+                sec_indices.insert(move sec, move list)
+            }
+            .None => {
+                sec_names.push(sec.clone())
+                sec_indices.insert(move sec, [i])
+            }
+        }
+    }
+
+    for sec in sec_names {
+        let idxs = sec_indices.lookup(sec) ?? []
+        if idxs.len() < 2u64 {
+            continue
+        }
+        idxs.sort_by { ai, bi =>
+            let da = marrow.template.format_iso_date(pages[ai].date)
+            let db = marrow.template.format_iso_date(pages[bi].date)
+            let ord = marrow.value.cmp_str(da, db)
+            if ord != .Equal {
+                ord
+            } else {
+                marrow.value.cmp_str(pages[ai].url_path, pages[bi].url_path)
+            }
+        }
+        for pos in 0u64..idxs.len() {
+            let cur_i = idxs[pos]
+            if pos > 0u64 {
+                let prev_i = idxs[pos - 1u64]
+                pages[cur_i].prev = .Some(PageLink {
+                    title: pages[prev_i].title.clone(),
+                    path: pages[prev_i].url_path.clone(),
+                    url: pages[prev_i].url.clone(),
+                    date: pages[prev_i].date.clone(),
+                    slug: pages[prev_i].slug.clone(),
+                })
+            }
+            if pos + 1u64 < idxs.len() {
+                let next_i = idxs[pos + 1u64]
+                pages[cur_i].next = .Some(PageLink {
+                    title: pages[next_i].title.clone(),
+                    path: pages[next_i].url_path.clone(),
+                    url: pages[next_i].url.clone(),
+                    date: pages[next_i].date.clone(),
+                    slug: pages[next_i].slug.clone(),
+                })
+            }
+        }
+    }
+}
+
 pub fn page_to_value(p: PageEntry, content_html: str) -> marrow.value.Value {
+    let eff_summary = if !p.summary.is_empty() { p.summary.clone() } else { p.excerpt.clone() }
     let entries: Vec<marrow.value.Entry> = []
     marrow.value.entries_set(mut entries, "title", marrow.value.from_str(p.title.clone()))
-    marrow.value.entries_set(mut entries, "summary", marrow.value.from_str(p.summary.clone()))
-    marrow.value.entries_set(mut entries, "description", marrow.value.from_str(p.summary.clone()))
+    marrow.value.entries_set(mut entries, "summary", marrow.value.from_str(eff_summary.clone()))
+    marrow.value.entries_set(mut entries, "description", marrow.value.from_str(move eff_summary))
+    marrow.value.entries_set(mut entries, "excerpt", marrow.value.from_str(p.excerpt.clone()))
     marrow.value.entries_set(mut entries, "date", marrow.value.from_str(p.date.clone()))
     marrow.value.entries_set(mut entries, "draft", marrow.value.from_bool(p.draft))
     marrow.value.entries_set(mut entries, "path", marrow.value.from_str(p.url_path.clone()))
@@ -360,6 +458,11 @@ pub fn page_to_value(p: PageEntry, content_html: str) -> marrow.value.Value {
     marrow.value.entries_set(mut entries, "section", marrow.value.from_str(p.section.clone()))
     marrow.value.entries_set(mut entries, "slug", marrow.value.from_str(p.slug.clone()))
     marrow.value.entries_set(mut entries, "content", marrow.value.from_str(content_html.clone()))
+    marrow.value.entries_set(mut entries, "toc", marrow.markdown.toc_to_value(p.toc.view_of()))
+    marrow.value.entries_set(mut entries, "word_count", marrow.value.from_int(p.word_count.to_i64()))
+    marrow.value.entries_set(mut entries, "reading_time", marrow.value.from_int(p.reading_time.to_i64()))
+    marrow.value.entries_set(mut entries, "prev", page_link_to_value(p.prev))
+    marrow.value.entries_set(mut entries, "next", page_link_to_value(p.next))
 
     let tag_vals: Vec<marrow.value.Value> = []
     for t in p.tags {

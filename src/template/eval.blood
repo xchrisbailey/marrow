@@ -675,6 +675,36 @@ pub fn render_parsed(
     }
 }
 
+pub fn render_parsed_with_scope(
+    nodes: [Node],
+    source_name: str,
+    shared: marrow.value.Value,
+    locals: PageLocals,
+    partials: Map<str, Vec<Node>>,
+    move initial_frame: Vec<marrow.value.Entry>,
+    capacity_hint: u64,
+) -> RenderOutput fails { TemplateError } {
+    let st = EvalState {
+        scopes: [move initial_frame],
+        partial_stack: [],
+        used_partials_set: Set.new(),
+        used_partials: [],
+        used_collections: false,
+        used_data_set: Set.new(),
+        used_data_keys: [],
+    }
+    let out = std.bytes.Bytes.with_capacity(capacity_hint)
+    render_nodes(mut st, shared, locals, partials, nodes, source_name, mut out)?
+    RenderOutput {
+        html: out.to_str() ?? "",
+        stats: RenderStats {
+            used_partials: move st.used_partials,
+            used_collections: st.used_collections,
+            used_data_keys: move st.used_data_keys,
+        },
+    }
+}
+
 priv fn render_with_partials(src: str, source_name: str, globals: marrow.value.Value, partials: Map<str, str>) -> RenderOutput fails { TemplateError } {
     let nodes = parse_template(src, source_name)?
     let parsed_partials: Map<str, Vec<Node>> = Map.new()

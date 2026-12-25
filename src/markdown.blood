@@ -27,7 +27,146 @@ pub fn options_hash(opts: MarkdownOptions) -> str {
     let u = if opts.unsafe_html { "1" } else { "0" }
     let hl = if opts.highlight { "1" } else { "0" }
     let m = if opts.mermaid { "1" } else { "0" }
-    "v1-$h$u$hl$m"
+    "v2-$h$u$hl$m"
+}
+
+pub fn toc_to_value(toc: [TocEntry]) -> marrow.value.Value {
+    let items: Vec<marrow.value.Value> = Vec.with_capacity(toc.len())
+    for t in toc {
+        let obj = marrow.value.empty_obj()
+        obj.set("level", marrow.value.from_int(t.level.to_i64()))
+        obj.set("id", marrow.value.from_str(t.id.clone()))
+        obj.set("text", marrow.value.from_str(t.text.clone()))
+        items.push(move obj)
+    }
+    marrow.value.from_list(move items)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128u8 || b == '\'' || b == '-'
+}
+
+pub fn count_words_plain(text: str) -> u64 {
+    let words = 0u64
+    let in_word = false
+    let has_alnum = false
+    let n = text.len()
+    for i in 0u64..n {
+        let ch = text.byte(i)
+        if is_word_byte(ch) {
+            if !in_word {
+                in_word = true
+                has_alnum = false
+            }
+            if ch != '\'' && ch != '-' {
+                has_alnum = true
+            }
+        } else {
+            if in_word && has_alnum {
+                words += 1u64
+            }
+            in_word = false
+            has_alnum = false
+        }
+    }
+    if in_word && has_alnum {
+        words += 1u64
+    }
+    words
+}
+
+pub fn reading_time_minutes(word_count: u64) -> u64 {
+    if word_count == 0u64 {
+        0u64
+    } else {
+        (word_count + 199u64) / 200u64
+    }
+}
+
+priv fn truncate_excerpt(raw: str, max_len: u64) -> str {
+    let collapsed = std.bytes.Bytes.with_capacity(raw.len())
+    let pending_sp = false
+    for i in 0u64..raw.len() {
+        let ch = raw.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            if collapsed.len() > 0u64 {
+                pending_sp = true
+            }
+        } else {
+            if pending_sp {
+                collapsed.push_byte(' ')
+                pending_sp = false
+            }
+            collapsed.push_byte(ch)
+        }
+    }
+    let clean = collapsed.to_str() ?? ""
+    if clean.len() <= max_len {
+        return clean
+    }
+    let cut = clean.floor_char_boundary(max_len)
+    // Back up to last space for clean word boundary if reasonable
+    let space_cut = cut
+    while space_cut > 0u64 && space_cut + 32u64 >= cut {
+        if clean.byte(space_cut) == ' ' {
+            break
+        }
+        space_cut -= 1u64
+    }
+    let end_idx = if space_cut > 0u64 && clean.byte(space_cut) == ' ' { space_cut } else { cut }
+    let head: view str = clean[0..end_idx]
+    "${head}..."
+}
+
+/// Locates `<!-- more -->` (case-insensitive, optional whitespace) in Markdown source.
+/// Returns `(start_idx, end_idx)` of the marker if found.
+priv fn find_more_marker(src: str) -> Option<(u64, u64)> {
+    let n = src.len()
+    let pos = 0u64
+    while pos < n {
+        let start = try {
+            src.find_from("<!--", pos)?
+        } catch {
+            std.NotFound { .. } => return .None
+        }
+        let end = try {
+            src.find_from("-->", start + 4u64)?
+        } catch {
+            std.NotFound { .. } => return .None
+        }
+        let inner_v: view str = src[(start + 4u64)..end]
+        let inner = marrow.template.ascii_lower(inner_v.to_owned().trim())
+        if inner == "more" {
+            return .Some((start, end + 3u64))
+        }
+        pos = end + 3u64
+    }
+    .None
+}
+
+priv fn extract_plain_summary(md_src: str) -> str {
+    let out = std.bytes.Bytes.new()
+    md.parse_events(md_src, .Gfm) { batch, mut inl =>
+        let events = batch.events
+        let text = batch.text
+        for idx in 0u64..events.len() {
+            match events[idx] {
+                .Para { text: pspan, .. } => {
+                    if pspan.end <= text.len() && pspan.start <= pspan.end {
+                        let p = collect_plain_text(mut inl, text[pspan.start..pspan.end]).trim()
+                        if !p.is_empty() {
+                            if out.len() > 0u64 {
+                                out.push_byte(' ')
+                            }
+                            out.push_str(p)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out.to_str() ?? ""
 }
 
 pub fn slugify_heading(text: str) -> str {
@@ -369,9 +508,20 @@ priv fn render_table(mut inl: md.Inlines, table_bytes: [u8], columns: [md.TableC
 }
 
 pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
+    let more_marker = find_more_marker(src)
+    let explicit_excerpt = match more_marker {
+        .Some((m_start, _)) => {
+            let before_v: view str = src[0..m_start]
+            truncate_excerpt(extract_plain_summary(before_v.to_owned()), 400u64)
+        }
+        .None => ""
+    }
+
     let out = std.bytes.Bytes.with_capacity(src.len() + 128u64)
     let slug_counts: Map<str, u64> = Map.new()
     let toc: Vec<TocEntry> = []
+    let word_count = 0u64
+    let first_para_plain: str = ""
 
     md.parse_events(src, .Gfm) { batch, mut inl =>
         let events = batch.events
@@ -434,6 +584,7 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
                     out.push_str("<h")
                     out.push_u64(lvl)
                     let plain = collect_plain_text(mut inl, hbytes)
+                    word_count += count_words_plain(plain)
                     let heading_id: str = ""
                     if opts.heading_ids {
                         let base_slug = slugify_heading(plain)
@@ -466,6 +617,14 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
                     } else {
                         text[0..0]
                     }
+                    let plain = collect_plain_text(mut inl, pbytes)
+                    word_count += count_words_plain(plain)
+                    if first_para_plain.is_empty() {
+                        let trimmed = plain.trim()
+                        if !trimmed.is_empty() && !trimmed.starts_with("@@MARROW_SC_") {
+                            first_para_plain = move trimmed
+                        }
+                    }
                     let tight = md.is_tight_para(events, idx)
                     if !tight {
                         out.push_str("<p>")
@@ -488,10 +647,13 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
                             .Some(fig) => out.push_str(fig)
                             .None => out.push_str(marrow.highlight.plain_code(lang, code_str))
                         }
-                    } else if opts.highlight {
-                        out.push_str(marrow.highlight.highlight_code(lang, code_str))
                     } else {
-                        out.push_str(marrow.highlight.plain_code(lang, code_str))
+                        word_count += count_words_plain(code_str)
+                        if opts.highlight {
+                            out.push_str(marrow.highlight.highlight_code(lang, code_str))
+                        } else {
+                            out.push_str(marrow.highlight.plain_code(lang, code_str))
+                        }
                     }
                 }
                 .Raw { text: rspan } => {
@@ -507,6 +669,8 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
                 .Table { text: tspan, layout } => {
                     if tspan.end <= text.len() && tspan.start <= tspan.end {
                         let tbytes = text[tspan.start..tspan.end]
+                        let tstr = std.text.from_utf8_slice(tbytes) ?? ""
+                        word_count += count_words_plain(tstr)
                         render_table(mut inl, tbytes, batch.columns, layout, opts.unsafe_html, mut out)
                     }
                 }
@@ -514,13 +678,295 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
         }
     }
 
+    let final_excerpt = if !explicit_excerpt.is_empty() {
+        move explicit_excerpt
+    } else if !first_para_plain.is_empty() {
+        truncate_excerpt(first_para_plain, 200u64)
+    } else {
+        ""
+    }
+
     MarkdownResult {
         html: out.to_str() ?? "",
         toc: move toc,
-        word_count: 0u64,
-        reading_time: 0u64,
-        excerpt: "",
+        word_count: word_count,
+        reading_time: reading_time_minutes(word_count),
+        excerpt: move final_excerpt,
     }
+}
+
+pub struct ShortcodeError {
+    pub message: str
+}
+
+pub struct ShortcodeExpansion {
+    pub markdown: str
+    pub slots: Vec<str>
+    pub used_partials: Vec<str>
+    pub used_data_keys: Vec<str>
+    pub used_collections: bool
+}
+
+priv fn is_sc_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '/'
+}
+
+priv fn parse_shortcode_call(inner: str) -> Option<(str, Vec<marrow.value.Entry>)> {
+    let s = inner.trim()
+    let n = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let i = 0u64
+    while i < n && is_sc_ident_char(s.byte(i)) {
+        i += 1u64
+    }
+    if i == 0u64 {
+        return .None
+    }
+    let name_v: view str = s[0..i]
+    let name = name_v.to_owned()
+    let args: Vec<marrow.value.Entry> = []
+
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let ks = i
+        while i < n && is_sc_ident_char(s.byte(i)) {
+            i += 1u64
+        }
+        if i == ks {
+            return .None
+        }
+        let kv: view str = s[ks..i]
+        let key = kv.to_owned()
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i < n && s.byte(i) == '=' {
+            i += 1u64
+            while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+                i += 1u64
+            }
+            if i >= n {
+                marrow.value.entries_set(mut args, move key, marrow.value.from_str(""))
+                break
+            }
+            let ch = s.byte(i)
+            if ch == '"' || ch == '\'' {
+                let q = ch
+                i += 1u64
+                let vb = std.bytes.Bytes.new()
+                while i < n && s.byte(i) != q {
+                    if s.byte(i) == '\\' && i + 1u64 < n {
+                        i += 1u64
+                        let esc = s.byte(i)
+                        if esc == 'n' { vb.push_byte('\n') }
+                        else if esc == 't' { vb.push_byte('\t') }
+                        else { vb.push_byte(esc) }
+                    } else {
+                        vb.push_byte(s.byte(i))
+                    }
+                    i += 1u64
+                }
+                if i < n {
+                    i += 1u64
+                }
+                marrow.value.entries_set(mut args, move key, marrow.value.from_str(vb.to_str() ?? ""))
+            } else {
+                let vs = i
+                while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\n' && s.byte(i) != '\r' {
+                    i += 1u64
+                }
+                let vv: view str = s[vs..i]
+                let raw_val = vv.to_owned()
+                let parsed_val = if raw_val == "true" {
+                    marrow.value.from_bool(true)
+                } else if raw_val == "false" {
+                    marrow.value.from_bool(false)
+                } else {
+                    let int_opt: Option<i64> = try {
+                        .Some(std.num.parse_i64(raw_val)?)
+                    } catch {
+                        std.Malformed { .. } => .None
+                        std.Overflow { .. } => .None
+                    }
+                    match int_opt {
+                        .Some(iv) => marrow.value.from_int(iv)
+                        .None => marrow.value.from_str(move raw_val)
+                    }
+                }
+                marrow.value.entries_set(mut args, move key, move parsed_val)
+            }
+        } else {
+            marrow.value.entries_set(mut args, move key, marrow.value.from_bool(true))
+        }
+    }
+    .Some((move name, move args))
+}
+
+/// Expands `{{< partial_name key="val" ... >}}` shortcodes in a Markdown body
+/// (skipping fenced code blocks and inline code spans) into placeholder tokens
+/// that are restored after Markdown parsing via `restore_shortcode_slots`.
+pub fn expand_shortcodes(
+    src: str,
+    rel_path: str,
+    shared_globals: marrow.value.Value,
+    locals: marrow.template.PageLocals,
+    parsed_partials: Map<str, Vec<marrow.template.Node>>,
+) -> ShortcodeExpansion fails { ShortcodeError } {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let slots: Vec<str> = []
+    let used_partials: Vec<str> = []
+    let used_partials_seen: Set<str> = Set.new()
+    let used_data_keys: Vec<str> = []
+    let used_data_seen: Set<str> = Set.new()
+    let used_collections = false
+
+    let n = src.len()
+    let i = 0u64
+    let at_line_start = true
+    let in_fence = false
+    let fence_char: u8 = 0u8
+    let inline_ticks = 0u64
+
+    while i < n {
+        // Track fenced code blocks (``` or ~~~) at start of line
+        if at_line_start && inline_ticks == 0u64 {
+            let j = i
+            while j < n && src.byte(j) == ' ' && j - i < 3u64 {
+                j += 1u64
+            }
+            if j + 2u64 < n {
+                let c0 = src.byte(j)
+                if (c0 == '`' || c0 == '~') && src.byte(j + 1u64) == c0 && src.byte(j + 2u64) == c0 {
+                    if !in_fence {
+                        in_fence = true
+                        fence_char = c0
+                    } else if c0 == fence_char {
+                        in_fence = false
+                        fence_char = 0u8
+                    }
+                }
+            }
+        }
+
+        if in_fence {
+            let ch = src.byte(i)
+            out.push_byte(ch)
+            at_line_start = ch == '\n'
+            i += 1u64
+            continue
+        }
+
+        // Track inline code spans (`...`)
+        if src.byte(i) == '`' {
+            let tstart = i
+            while i < n && src.byte(i) == '`' {
+                out.push_byte('`')
+                i += 1u64
+            }
+            let cnt = i - tstart
+            if inline_ticks == 0u64 {
+                inline_ticks = cnt
+            } else if inline_ticks == cnt {
+                inline_ticks = 0u64
+            }
+            at_line_start = false
+            continue
+        }
+
+        if inline_ticks == 0u64 && i + 2u64 < n && src.byte(i) == '{' && src.byte(i + 1u64) == '{' && src.byte(i + 2u64) == '<' {
+            let close_opt: Option<u64> = try {
+                .Some(src.find_from(">}}", i + 3u64)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            if close_opt is .Some(close_at) {
+                let inner_v: view str = src[(i + 3u64)..close_at]
+                if parse_shortcode_call(inner_v.to_owned()) is .Some((pname, frame)) {
+                    let pnodes = match parsed_partials.get_view(pname) {
+                        .Some(pn) => pn
+                        .None => fail ShortcodeError {
+                            message: "shortcode partial '$pname' not found (in $rel_path)",
+                        }
+                    }
+                    if !used_partials_seen.contains(pname) {
+                        used_partials_seen.insert(pname.clone())
+                        used_partials.push(pname.clone())
+                    }
+                    let rendered = try {
+                        marrow.template.render_parsed_with_scope(
+                            pnodes.view_of(),
+                            "partials/$pname.hbs",
+                            shared_globals,
+                            locals,
+                            parsed_partials,
+                            move frame,
+                            128u64,
+                        )?
+                    } catch {
+                        te => fail ShortcodeError {
+                            message: "shortcode '$pname' in $rel_path failed: ${te.format()}",
+                        }
+                    }
+                    if rendered.stats.used_collections {
+                        used_collections = true
+                    }
+                    for up in rendered.stats.used_partials {
+                        if !used_partials_seen.contains(up) {
+                            used_partials_seen.insert(up.clone())
+                            used_partials.push(up.clone())
+                        }
+                    }
+                    for dk in rendered.stats.used_data_keys {
+                        if !used_data_seen.contains(dk) {
+                            used_data_seen.insert(dk.clone())
+                            used_data_keys.push(dk.clone())
+                        }
+                    }
+                    let slot_idx = slots.len()
+                    slots.push(move rendered.html)
+                    out.push_str("@@MARROW_SC_")
+                    out.push_u64(slot_idx)
+                    out.push_str("@@")
+                    i = close_at + 3u64
+                    at_line_start = false
+                    continue
+                }
+            }
+        }
+
+        let ch = src.byte(i)
+        out.push_byte(ch)
+        at_line_start = ch == '\n'
+        i += 1u64
+    }
+
+    ShortcodeExpansion {
+        markdown: out.to_str() ?? "",
+        slots: move slots,
+        used_partials: move used_partials,
+        used_data_keys: move used_data_keys,
+        used_collections: used_collections,
+    }
+}
+
+pub fn restore_shortcode_slots(html: str, slots: [str]) -> str {
+    let cur = html.clone()
+    for i in 0u64..slots.len() {
+        let num_s: str = ""
+        std.text.push_u64(mut num_s, i)
+        let token = "@@MARROW_SC_$num_s@@"
+        let wrapped = "<p>$token</p>"
+        cur = cur.replace(wrapped, slots[i])
+        cur = cur.replace(token, slots[i])
+    }
+    cur
 }
 
 priv fn render(src: str, opts: MarkdownOptions) -> str {
