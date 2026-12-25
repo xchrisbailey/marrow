@@ -1,0 +1,303 @@
+namespace marrow.markdown
+
+struct FootnoteEntry {
+    id: str
+    slug: str
+    body: str
+    ref_ids: Vec<str>
+}
+
+struct FootnotePreprocess {
+    markdown: str
+    ref_slots: Vec<str>
+    ordered: Vec<FootnoteEntry>
+}
+
+priv fn is_valid_fn_id(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_ws_byte(b) || b == ']' || b == '[' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_fn_def_header(line: str) -> Option<(str, str)> {
+    if !line.starts_with("[^") {
+        return .None
+    }
+    let close_opt: Option<u64> = try {
+        .Some(line.find("]:")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(close_at) = close_opt else { return .None }
+    let id_v: view str = line[2..close_at]
+    let id = id_v.to_owned()
+    if !is_valid_fn_id(id) {
+        return .None
+    }
+    let rest_v: view str = line[(close_at + 2u64)..line.len()]
+    .Some((move id, rest_v.to_owned().trim()))
+}
+
+priv fn preprocess_footnotes(src: str) -> FootnotePreprocess {
+    if !src.contains("[^") {
+        return FootnotePreprocess { markdown: src.clone(), ref_slots: [], ordered: [] }
+    }
+
+    // Pass 1: extract [^id]: definitions while skipping fenced code blocks
+    let defs: Map<str, str> = Map.new()
+    let kept = std.bytes.Bytes.with_capacity(src.len())
+    let lines_vec: Vec<str> = []
+    for ln in src.lines() {
+        lines_vec.push(ln.clone())
+    }
+    let li = 0u64
+    let in_fence = false
+    let fence_char: u8 = 0u8
+    while li < lines_vec.len() {
+        let line = lines_vec[li]
+        let trimmed_lead = line.trim_start()
+        if trimmed_lead.len() >= 3u64 {
+            let c0 = trimmed_lead.byte(0u64)
+            if (c0 == '`' || c0 == '~') && trimmed_lead.byte(1u64) == c0 && trimmed_lead.byte(2u64) == c0 {
+                if !in_fence {
+                    in_fence = true
+                    fence_char = c0
+                } else if c0 == fence_char {
+                    in_fence = false
+                    fence_char = 0u8
+                }
+            }
+        }
+        if !in_fence {
+            if parse_fn_def_header(line) is .Some((id, first_text)) {
+                let body = std.bytes.Bytes.new()
+                if !first_text.is_empty() {
+                    body.push_str(first_text)
+                }
+                li += 1u64
+                while li < lines_vec.len() {
+                    let cont = lines_vec[li]
+                    if cont.starts_with("    ") {
+                        let cv: view str = cont[4..cont.len()]
+                        if body.len() > 0u64 { body.push_byte('\n') }
+                        body.push_str(cv)
+                        li += 1u64
+                    } else if cont.starts_with("\t") {
+                        let cv: view str = cont[1..cont.len()]
+                        if body.len() > 0u64 { body.push_byte('\n') }
+                        body.push_str(cv)
+                        li += 1u64
+                    } else if cont.trim().is_empty() {
+                        // Look ahead to see if next non-empty line is indented continuation
+                        if li + 1u64 < lines_vec.len() && (lines_vec[li + 1u64].starts_with("    ") || lines_vec[li + 1u64].starts_with("\t")) {
+                            body.push_byte('\n')
+                            li += 1u64
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                defs.insert(move id, body.to_str() ?? "")
+                continue
+            }
+        }
+        kept.push_str(line)
+        kept.push_byte('\n')
+        li += 1u64
+    }
+
+    if defs.is_empty() {
+        return FootnotePreprocess { markdown: src.clone(), ref_slots: [], ordered: [] }
+    }
+
+    // Pass 2: replace [^id] references (outside code fences & inline code) with slots
+    let body_src = kept.to_str() ?? ""
+    let out = std.bytes.Bytes.with_capacity(body_src.len())
+    let ref_slots: Vec<str> = []
+    let ordered: Vec<FootnoteEntry> = []
+    let id_to_idx: Map<str, u64> = Map.new()
+
+    let n = body_src.len()
+    let i = 0u64
+    let at_line_start = true
+    let in_f = false
+    let fch: u8 = 0u8
+    let ticks = 0u64
+
+    while i < n {
+        if at_line_start && ticks == 0u64 {
+            let j = i
+            while j < n && body_src.byte(j) == ' ' && j - i < 3u64 {
+                j += 1u64
+            }
+            if j + 2u64 < n {
+                let c0 = body_src.byte(j)
+                if (c0 == '`' || c0 == '~') && body_src.byte(j + 1u64) == c0 && body_src.byte(j + 2u64) == c0 {
+                    if !in_f {
+                        in_f = true
+                        fch = c0
+                    } else if c0 == fch {
+                        in_f = false
+                        fch = 0u8
+                    }
+                }
+            }
+        }
+        if in_f {
+            let ch = body_src.byte(i)
+            out.push_byte(ch)
+            at_line_start = ch == '\n'
+            i += 1u64
+            continue
+        }
+        if body_src.byte(i) == '`' {
+            let ts = i
+            while i < n && body_src.byte(i) == '`' {
+                out.push_byte('`')
+                i += 1u64
+            }
+            let cnt = i - ts
+            if ticks == 0u64 { ticks = cnt } else if ticks == cnt { ticks = 0u64 }
+            at_line_start = false
+            continue
+        }
+        if ticks == 0u64 && i + 2u64 < n && body_src.byte(i) == '[' && body_src.byte(i + 1u64) == '^' {
+            let close_opt: Option<u64> = try {
+                .Some(body_src.find_from("]", i + 2u64)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            if close_opt is .Some(close_at) {
+                let id_v: view str = body_src[(i + 2u64)..close_at]
+                let id = id_v.to_owned()
+                if is_valid_fn_id(id) {
+                    if defs.lookup(id) is .Some(def_body) {
+                        let ord_idx = match id_to_idx.lookup(id) {
+                            .Some(existing) => existing
+                            .None => {
+                                let new_idx = ordered.len()
+                                let slug = marrow.util.slugify_heading(id)
+                                let safe_slug = if slug.is_empty() {
+                                    let ns: str = ""
+                                    std.text.push_u64(mut ns, new_idx + 1u64)
+                                    move ns
+                                } else {
+                                    move slug
+                                }
+                                id_to_idx.insert(id.clone(), new_idx)
+                                ordered.push(FootnoteEntry {
+                                    id: id.clone(),
+                                    slug: move safe_slug,
+                                    body: move def_body,
+                                    ref_ids: [],
+                                })
+                                new_idx
+                            }
+                        }
+                        let num = ord_idx + 1u64
+                        let ref_n = ordered[ord_idx].ref_ids.len() + 1u64
+                        let fslug = ordered[ord_idx].slug.clone()
+                        let ref_id = if ref_n == 1u64 {
+                            "fnref-$fslug"
+                        } else {
+                            let rs: str = ""
+                            std.text.push_u64(mut rs, ref_n)
+                            "fnref-$fslug-$rs"
+                        }
+                        let cur_entry = std.mem.replace(mut ordered[ord_idx], FootnoteEntry { id: "", slug: "", body: "", ref_ids: [] })
+                        cur_entry.ref_ids.push(ref_id.clone())
+                        ordered[ord_idx] = move cur_entry
+
+                        let num_s: str = ""
+                        std.text.push_u64(mut num_s, num)
+                        let slot_html = "<sup class=\"footnote-ref\" id=\"$ref_id\"><a href=\"#fn-$fslug\">$num_s</a></sup>"
+                        let slot_idx = ref_slots.len()
+                        ref_slots.push(move slot_html)
+                        out.push_str("@@MARROW_FN_")
+                        out.push_u64(slot_idx)
+                        out.push_str("@@")
+                        i = close_at + 1u64
+                        at_line_start = false
+                        continue
+                    }
+                }
+            }
+        }
+        let ch = body_src.byte(i)
+        out.push_byte(ch)
+        at_line_start = ch == '\n'
+        i += 1u64
+    }
+
+    FootnotePreprocess {
+        markdown: out.to_str() ?? "",
+        ref_slots: move ref_slots,
+        ordered: move ordered,
+    }
+}
+
+priv fn restore_footnote_slots(move html: str, slots: [str]) -> str {
+    if slots.is_empty() {
+        return html
+    }
+    let cur = move html
+    for i in 0u64..slots.len() {
+        let num_s: str = ""
+        std.text.push_u64(mut num_s, i)
+        cur = cur.replace("@@MARROW_FN_$num_s@@", slots[i])
+    }
+    cur
+}
+
+priv fn render_footnotes_section(ordered: [FootnoteEntry], opts: MarkdownOptions) -> str {
+    if ordered.is_empty() {
+        return ""
+    }
+    let inner_opts = MarkdownOptions {
+        heading_ids: false,
+        unsafe_html: opts.unsafe_html,
+        highlight: opts.highlight,
+        mermaid: opts.mermaid,
+        math: opts.math,
+        anchor_links: .None,
+        footnotes: false,
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("<section class=\"footnotes\" role=\"doc-endnotes\">\n<hr />\n<ol>\n")
+    for entry in ordered {
+        out.push_str("<li id=\"fn-")
+        marrow.util.html_escape_into(entry.slug, mut out)
+        out.push_str("\">\n")
+        let rendered = render_full(entry.body, inner_opts).html
+        let backlinks = std.bytes.Bytes.new()
+        for rid in entry.ref_ids {
+            backlinks.push_str(" <a href=\"#")
+            marrow.util.html_escape_into(rid, mut backlinks)
+            backlinks.push_str("\" class=\"footnote-backref\" aria-label=\"Back to content\">&#8617;</a>")
+        }
+        let bl_str = backlinks.to_str() ?? ""
+        let trimmed_r = rendered.trim_end()
+        if trimmed_r.ends_with("</p>") {
+            let head_v: view str = trimmed_r[0..(trimmed_r.len() - 4u64)]
+            out.push_str(head_v)
+            out.push_str(bl_str)
+            out.push_str("</p>\n")
+        } else {
+            out.push_str(rendered)
+            out.push_str(bl_str)
+            out.push_byte('\n')
+        }
+        out.push_str("</li>\n")
+    }
+    out.push_str("</ol>\n</section>\n")
+    out.to_str() ?? ""
+}

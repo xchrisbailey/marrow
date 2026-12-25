@@ -1,0 +1,103 @@
+namespace marrow.markdown
+
+priv fn serialize_md_cache(res: MarkdownResult) -> str {
+    let meta = marrow.value.empty_obj()
+    meta.set("wc", marrow.value.from_int(res.word_count.to_i64()))
+    meta.set("rt", marrow.value.from_int(res.reading_time.to_i64()))
+    meta.set("ex", marrow.value.from_str(res.excerpt.clone()))
+    let toc_items: Vec<marrow.value.Value> = Vec.with_capacity(res.toc.len())
+    for t in res.toc {
+        let tv = marrow.value.empty_obj()
+        tv.set("l", marrow.value.from_int(t.level.to_i64()))
+        tv.set("i", marrow.value.from_str(t.id.clone()))
+        tv.set("t", marrow.value.from_str(t.text.clone()))
+        toc_items.push(move tv)
+    }
+    meta.set("toc", marrow.value.from_list(move toc_items))
+    let b = std.bytes.Bytes.with_capacity(res.html.len() + 128u64)
+    marrow.value.push_json_into(meta, mut b)
+    b.push_byte('\n')
+    b.push_str(res.html)
+    b.to_str() ?? ""
+}
+
+priv fn deserialize_md_cache(raw: str) -> Option<MarkdownResult> {
+    let nl_opt: Option<u64> = try {
+        .Some(raw.find("\n")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(nl) = nl_opt else { return .None }
+    let meta_v: view str = raw[0..nl]
+    let html_v: view str = raw[(nl + 1u64)..raw.len()]
+    let meta = try {
+        marrow.value.parse_json(meta_v.to_owned())?
+    } catch {
+        marrow.value.ParseError { .. } => return .None
+    }
+    let wc = match meta.get_view("wc") {
+        .Some(v) => (v.as_int() ?? 0).to_u64()
+        .None => 0u64
+    }
+    let rt = match meta.get_view("rt") {
+        .Some(v) => (v.as_int() ?? 0).to_u64()
+        .None => 0u64
+    }
+    let ex = match meta.get_view("ex") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let toc: Vec<TocEntry> = []
+    if meta.get_view("toc") is .Some(tv) {
+        if tv is .List { items } {
+            for it in items {
+                let lvl = match it.get_view("l") { .Some(v) => (v.as_int() ?? 1).to_u64(), .None => 1u64 }
+                let id = match it.get_view("i") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let txt = match it.get_view("t") { .Some(v) => v.as_str() ?? "", .None => "" }
+                toc.push(TocEntry { level: lvl, id: move id, text: move txt })
+            }
+        }
+    }
+    .Some(MarkdownResult {
+        html: html_v.to_owned(),
+        toc: move toc,
+        word_count: wc,
+        reading_time: rt,
+        excerpt: move ex,
+    })
+}
+
+pub fn load_md_cache(cache_dir: str, body_hash: str, opts: MarkdownOptions) -> Option<MarkdownResult> needs { std.sys.Fs } {
+    let md_dir = std.path.join(cache_dir, "markdown")
+    let opt_key = options_hash(opts)
+    let cache_path = std.path.join(md_dir, "$body_hash-$opt_key.cache")
+    let cached_opt: Option<str> = try {
+        if std.sys.Fs.exists(cache_path)? {
+            .Some(std.sys.Fs.read_text(cache_path)?)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if cached_opt is .Some(raw) {
+        return deserialize_md_cache(raw)
+    }
+    .None
+}
+
+pub fn save_md_cache(cache_dir: str, body_hash: str, opts: MarkdownOptions, res: MarkdownResult) needs { std.sys.Fs } {
+    let md_dir = std.path.join(cache_dir, "markdown")
+    let opt_key = options_hash(opts)
+    let cache_path = std.path.join(md_dir, "$body_hash-$opt_key.cache")
+    let serialized = serialize_md_cache(res)
+    let bytes = std.bytes.of_str(serialized)
+    let _ = try {
+        std.sys.Fs.make_dir_all(md_dir)?
+        marrow.util.write_fast_bytes(cache_path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

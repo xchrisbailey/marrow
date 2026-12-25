@@ -1,0 +1,740 @@
+namespace marrow.markdown
+
+@derive(Copy)
+pub struct MarkdownOptions {
+    pub heading_ids: bool = true
+    pub unsafe_html: bool = true
+    pub highlight: bool = true
+    pub mermaid: bool = true
+    pub math: bool = true
+    pub anchor_links: marrow.config.AnchorLinks = .None
+    pub footnotes: bool = true
+}
+
+pub struct TocEntry {
+    pub level: u64
+    pub id: str
+    pub text: str
+}
+
+pub struct MarkdownResult {
+    pub html: str
+    pub toc: Vec<TocEntry>
+    pub word_count: u64
+    pub reading_time: u64
+    pub excerpt: str
+}
+
+pub fn options_hash(opts: MarkdownOptions) -> str {
+    let h = if opts.heading_ids { "1" } else { "0" }
+    let u = if opts.unsafe_html { "1" } else { "0" }
+    let hl = if opts.highlight { "1" } else { "0" }
+    let m = if opts.mermaid { "1" } else { "0" }
+    let ma = if opts.math { "1" } else { "0" }
+    let an = match opts.anchor_links {
+        .None => "n"
+        .Left => "l"
+        .Right => "r"
+    }
+    let fn_s = if opts.footnotes { "1" } else { "0" }
+    "v3-$h$u$hl$m$ma$an$fn_s"
+}
+
+pub fn toc_to_value(toc: [TocEntry]) -> marrow.value.Value {
+    let items: Vec<marrow.value.Value> = Vec.with_capacity(toc.len())
+    for t in toc {
+        let obj = marrow.value.empty_obj()
+        obj.set("level", marrow.value.from_int(t.level.to_i64()))
+        obj.set("id", marrow.value.from_str(t.id.clone()))
+        obj.set("text", marrow.value.from_str(t.text.clone()))
+        items.push(move obj)
+    }
+    marrow.value.from_list(move items)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128u8 || b == '\'' || b == '-'
+}
+
+pub fn count_words_plain(text: str) -> u64 {
+    let words = 0u64
+    let in_word = false
+    let has_alnum = false
+    let n = text.len()
+    for i in 0u64..n {
+        let ch = text.byte(i)
+        if is_word_byte(ch) {
+            if !in_word {
+                in_word = true
+                has_alnum = false
+            }
+            if ch != '\'' && ch != '-' {
+                has_alnum = true
+            }
+        } else {
+            if in_word && has_alnum {
+                words += 1u64
+            }
+            in_word = false
+            has_alnum = false
+        }
+    }
+    if in_word && has_alnum {
+        words += 1u64
+    }
+    words
+}
+
+pub fn reading_time_minutes(word_count: u64) -> u64 {
+    if word_count == 0u64 {
+        0u64
+    } else {
+        (word_count + 199u64) / 200u64
+    }
+}
+
+priv fn truncate_excerpt(raw: str, max_len: u64) -> str {
+    let collapsed = std.bytes.Bytes.with_capacity(raw.len())
+    let pending_sp = false
+    for i in 0u64..raw.len() {
+        let ch = raw.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            if collapsed.len() > 0u64 {
+                pending_sp = true
+            }
+        } else {
+            if pending_sp {
+                collapsed.push_byte(' ')
+                pending_sp = false
+            }
+            collapsed.push_byte(ch)
+        }
+    }
+    let clean = collapsed.to_str() ?? ""
+    if clean.len() <= max_len {
+        return clean
+    }
+    let cut = clean.floor_char_boundary(max_len)
+    // Back up to last space for clean word boundary if reasonable
+    let space_cut = cut
+    while space_cut > 0u64 && space_cut + 32u64 >= cut {
+        if clean.byte(space_cut) == ' ' {
+            break
+        }
+        space_cut -= 1u64
+    }
+    let end_idx = if space_cut > 0u64 && clean.byte(space_cut) == ' ' { space_cut } else { cut }
+    let head: view str = clean[0..end_idx]
+    "${head}..."
+}
+
+/// Locates `<!-- more -->` (case-insensitive, optional whitespace) in Markdown source.
+/// Returns `(start_idx, end_idx)` of the marker if found.
+priv fn find_more_marker(src: str) -> Option<(u64, u64)> {
+    let n = src.len()
+    let pos = 0u64
+    while pos < n {
+        let start = try {
+            src.find_from("<!--", pos)?
+        } catch {
+            std.NotFound { .. } => return .None
+        }
+        let end = try {
+            src.find_from("-->", start + 4u64)?
+        } catch {
+            std.NotFound { .. } => return .None
+        }
+        let inner_v: view str = src[(start + 4u64)..end]
+        let inner = marrow.util.ascii_lower(inner_v.to_owned().trim())
+        if inner == "more" {
+            return .Some((start, end + 3u64))
+        }
+        pos = end + 3u64
+    }
+    .None
+}
+
+priv fn extract_plain_summary(md_src: str) -> str {
+    let out = std.bytes.Bytes.new()
+    md.parse_events(md_src, .Gfm) { batch, mut inl =>
+        let events = batch.events
+        let text = batch.text
+        for idx in 0u64..events.len() {
+            match events[idx] {
+                .Para { text: pspan, .. } => {
+                    if pspan.end <= text.len() && pspan.start <= pspan.end {
+                        let p = collect_plain_text(mut inl, text[pspan.start..pspan.end]).trim()
+                        if !p.is_empty() {
+                            if out.len() > 0u64 {
+                                out.push_byte(' ')
+                            }
+                            out.push_str(p)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+
+struct CalloutHeader {
+    kind: str
+    title: str
+    body_offset: u64
+}
+
+priv fn parse_callout_header(pbytes: [u8]) -> Option<CalloutHeader> {
+    let s = std.text.from_utf8_slice(pbytes) ?? ""
+    if !s.starts_with("[!") {
+        return .None
+    }
+    let nl_opt: Option<u64> = try {
+        .Some(s.find("\n")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let first_end = nl_opt ?? s.len()
+    let first_v: view str = s[0..first_end]
+    let first_line = first_v.to_owned()
+    let close_opt: Option<u64> = try {
+        .Some(first_line.find("]")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(close_at) = close_opt else { return .None }
+    if close_at <= 2u64 {
+        return .None
+    }
+    let raw_kind_v: view str = first_line[2..close_at]
+    let lc_kind = marrow.util.ascii_lower(raw_kind_v.to_owned().trim())
+    let default_title = if lc_kind == "note" {
+        "Note"
+    } else if lc_kind == "tip" {
+        "Tip"
+    } else if lc_kind == "important" {
+        "Important"
+    } else if lc_kind == "warning" {
+        "Warning"
+    } else if lc_kind == "caution" {
+        "Caution"
+    } else {
+        return .None
+    }
+    let after_v: view str = first_line[(close_at + 1u64)..first_line.len()]
+    let custom_title = after_v.to_owned().trim()
+    let title = if custom_title.is_empty() { default_title.clone() } else { move custom_title }
+    let body_offset = match nl_opt {
+        .Some(nl) => nl + 1u64
+        .None => s.len()
+    }
+    .Some(CalloutHeader { kind: move lc_kind, title: move title, body_offset: body_offset })
+}
+
+priv fn slice_str(bytes: [u8], sp: md.Span) -> str {
+    if sp.end <= sp.start || sp.end > bytes.len() {
+        return ""
+    }
+    let sub = bytes[sp.start..sp.end]
+    std.text.from_utf8_slice(sub) ?? ""
+}
+
+priv fn push_bytes_escaped(data: [u8], mut out: std.bytes.Bytes) {
+    let s = std.text.from_utf8_slice(data) ?? ""
+    marrow.util.html_escape_into(s, mut out)
+}
+
+priv fn push_inline_tag(tag: md.Tag, close: bool, mut out: std.bytes.Bytes) {
+    if close {
+        out.push_str("</")
+    } else {
+        out.push_str("<")
+    }
+    match tag {
+        .Em => out.push_str("em>")
+        .Strong => out.push_str("strong>")
+        .Del => out.push_str("del>")
+    }
+}
+
+priv fn render_inlines(mut inl: md.Inlines, data: [u8], unsafe_html: bool, mut out: std.bytes.Bytes) {
+    let img_depth = 0u64
+    inl.parse(data) { ev =>
+        match ev {
+            .Text { text } => push_bytes_escaped(text, mut out)
+            .Code { text } => {
+                if img_depth == 0u64 {
+                    out.push_str("<code>")
+                    push_bytes_escaped(text, mut out)
+                    out.push_str("</code>")
+                } else {
+                    push_bytes_escaped(text, mut out)
+                }
+            }
+            .Html { text } => {
+                if img_depth == 0u64 {
+                    if unsafe_html {
+                        out.push_bytes(text)
+                    } else {
+                        push_bytes_escaped(text, mut out)
+                    }
+                }
+            }
+            .Autolink { kind, text, safe } => {
+                let s = std.text.from_utf8_slice(text) ?? ""
+                if img_depth > 0u64 {
+                    marrow.util.html_escape_into(s, mut out)
+                } else if safe {
+                    out.push_str("<a href=\"")
+                    match kind {
+                        .Email => out.push_str("mailto:")
+                        .Www => out.push_str("http://")
+                        _ => {}
+                    }
+                    marrow.util.html_escape_into(s, mut out)
+                    out.push_str("\">")
+                    marrow.util.html_escape_into(s, mut out)
+                    out.push_str("</a>")
+                } else {
+                    marrow.util.html_escape_into(s, mut out)
+                }
+            }
+            .Open { tag } => {
+                if img_depth == 0u64 {
+                    push_inline_tag(tag, false, mut out)
+                }
+            }
+            .Close { tag } => {
+                if img_depth == 0u64 {
+                    push_inline_tag(tag, true, mut out)
+                }
+            }
+            .Link { dest, title, safe } => {
+                if img_depth == 0u64 {
+                    out.push_str("<a href=\"")
+                    if safe {
+                        push_bytes_escaped(dest, mut out)
+                    }
+                    out.push_str("\"")
+                    if title is .Some(t) {
+                        out.push_str(" title=\"")
+                        push_bytes_escaped(t, mut out)
+                        out.push_str("\"")
+                    }
+                    out.push_str(">")
+                }
+            }
+            .EndLink => {
+                if img_depth == 0u64 {
+                    out.push_str("</a>")
+                }
+            }
+            .Image { dest, title, safe } => {
+                if img_depth == 0u64 {
+                    out.push_str("<img src=\"")
+                    if safe {
+                        push_bytes_escaped(dest, mut out)
+                    }
+                    out.push_str("\"")
+                    if title is .Some(t) {
+                        out.push_str(" title=\"")
+                        push_bytes_escaped(t, mut out)
+                        out.push_str("\"")
+                    }
+                    out.push_str(" alt=\"")
+                }
+                img_depth += 1u64
+            }
+            .EndImage => {
+                if img_depth > 0u64 {
+                    img_depth -= 1u64
+                    if img_depth == 0u64 {
+                        out.push_str("\" />")
+                    }
+                }
+            }
+            .Break { kind } => {
+                if img_depth > 0u64 {
+                    out.push_byte(' ')
+                } else {
+                    match kind {
+                        .Hard => out.push_str("<br />\n")
+                        .Soft => out.push_byte('\n')
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_plain_text(mut inl: md.Inlines, data: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    inl.parse(data) { ev =>
+        match ev {
+            .Text { text } => b.push_bytes(text)
+            .Code { text } => b.push_bytes(text)
+            .Autolink { text, .. } => b.push_bytes(text)
+            .Break { .. } => b.push_byte(' ')
+            _ => {}
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn align_attr(a: md.Align) -> str {
+    match a {
+        .None => ""
+        .Left => " style=\"text-align:left\""
+        .Right => " style=\"text-align:right\""
+        .Center => " style=\"text-align:center\""
+    }
+}
+
+priv fn render_table(mut inl: md.Inlines, table_bytes: [u8], columns: [md.TableColumn], layout: md.TableLayout, unsafe_html: bool, mut out: std.bytes.Bytes) {
+    let col_count = layout.end - layout.start
+    if col_count == 0u64 {
+        return
+    }
+    out.push_str("<table>\n<thead>\n<tr>\n")
+    for ci in layout.start..layout.end {
+        let col = columns[ci]
+        out.push_str("<th")
+        out.push_str(align_attr(col.align))
+        out.push_str(">")
+        if col.cell.end > col.cell.start && col.cell.end <= table_bytes.len() {
+            let cell_data = table_bytes[col.cell.start..col.cell.end]
+            render_inlines(mut inl, cell_data, unsafe_html, mut out)
+        }
+        out.push_str("</th>\n")
+    }
+    out.push_str("</tr>\n</thead>\n")
+
+    if layout.body < table_bytes.len() {
+        let body_bytes = table_bytes[layout.body..table_bytes.len()]
+        let body_str = std.text.from_utf8_slice(body_bytes) ?? ""
+        let lines = body_str.lines()
+        let has_rows = false
+        let cell_spans: Vec<md.Span> = []
+        for line in lines {
+            if line.trim().is_empty() {
+                continue
+            }
+            if !has_rows {
+                out.push_str("<tbody>\n")
+                has_rows = true
+            }
+            out.push_str("<tr>\n")
+            cell_spans.clear()
+            let line_bytes = std.bytes.of_str(line)
+            md.split_table_row(line_bytes.view_of(), mut cell_spans)
+            for ci in 0u64..col_count {
+                let col = columns[layout.start + ci]
+                out.push_str("<td")
+                out.push_str(align_attr(col.align))
+                out.push_str(">")
+                if ci < cell_spans.len() {
+                    let sp = cell_spans[ci]
+                    if sp.end > sp.start && sp.end <= line_bytes.len() {
+                        let cell_slice = line_bytes.view_of()[sp.start..sp.end]
+                        let cell_str = (std.text.from_utf8_slice(cell_slice) ?? "").trim()
+                        let cell_trimmed = std.bytes.of_str(cell_str)
+                        render_inlines(mut inl, cell_trimmed.view_of(), unsafe_html, mut out)
+                    }
+                }
+                out.push_str("</td>\n")
+            }
+            out.push_str("</tr>\n")
+        }
+        if has_rows {
+            out.push_str("</tbody>\n")
+        }
+    }
+    out.push_str("</table>\n")
+}
+
+pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
+    let more_marker = find_more_marker(src)
+    let explicit_excerpt = match more_marker {
+        .Some((m_start, _)) => {
+            let before_v: view str = src[0..m_start]
+            truncate_excerpt(extract_plain_summary(before_v.to_owned()), 400u64)
+        }
+        .None => ""
+    }
+
+    let fn_pre = if opts.footnotes && src.contains("[^") {
+        preprocess_footnotes(src)
+    } else {
+        FootnotePreprocess { markdown: src.clone(), ref_slots: [], ordered: [] }
+    }
+    let empty_math: Vec<MathSlot> = []
+    let (work_src, math_slots) = if opts.math && fn_pre.markdown.contains("$") {
+        preprocess_math(fn_pre.markdown)
+    } else {
+        (fn_pre.markdown.clone(), move empty_math)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(work_src.len() + 128u64)
+    let slug_counts: Map<str, u64> = Map.new()
+    let toc: Vec<TocEntry> = []
+    let word_count = 0u64
+    let first_para_plain: str = ""
+    let quote_stack: Vec<bool> = []
+    let next_para_body_offset: Option<u64> = .None
+
+    md.parse_events(work_src, .Gfm) { batch, mut inl =>
+        let events = batch.events
+        let text = batch.text
+        for idx in 0u64..events.len() {
+            let ev = events[idx]
+            match ev {
+                .Quote { count } => {
+                    let callout_opt: Option<CalloutHeader> = if count > 0u64 && idx + 1u64 < events.len() {
+                        match events[idx + 1u64] {
+                            .Para { text: pspan, .. } => {
+                                if pspan.end <= text.len() && pspan.start <= pspan.end {
+                                    parse_callout_header(text[pspan.start..pspan.end])
+                                } else {
+                                    .None
+                                }
+                            }
+                            _ => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    match move callout_opt {
+                        .Some(ch) => {
+                            let outer_n = count - 1u64
+                            for _ in 0u64..outer_n {
+                                out.push_str("<blockquote>\n")
+                                quote_stack.push(false)
+                            }
+                            out.push_str("<aside class=\"callout callout-")
+                            out.push_str(ch.kind)
+                            out.push_str("\">\n<p class=\"callout-title\">")
+                            marrow.util.html_escape_into(ch.title, mut out)
+                            out.push_str("</p>\n")
+                            quote_stack.push(true)
+                            next_para_body_offset = .Some(ch.body_offset)
+                        }
+                        .None => {
+                            for _ in 0u64..count {
+                                out.push_str("<blockquote>\n")
+                                quote_stack.push(false)
+                            }
+                        }
+                    }
+                }
+                .EndQuote { count } => {
+                    for _ in 0u64..count {
+                        let is_callout = if !quote_stack.is_empty() {
+                            let last = quote_stack.len() - 1u64
+                            let v = quote_stack[last]
+                            quote_stack.truncate(last)
+                            v
+                        } else {
+                            false
+                        }
+                        if is_callout {
+                            out.push_str("</aside>\n")
+                        } else {
+                            out.push_str("</blockquote>\n")
+                        }
+                    }
+                }
+                .Item { kind, position, task } => {
+                    match position {
+                        .First { .. } => match kind {
+                            .Bullet => out.push_str("<ul>\n")
+                            .Ordered { start } => {
+                                if start == 1u64 {
+                                    out.push_str("<ol>\n")
+                                } else {
+                                    out.push_str("<ol start=\"")
+                                    out.push_u64(start)
+                                    out.push_str("\">\n")
+                                }
+                            }
+                        }
+                        .Next => {}
+                    }
+                    out.push_str("<li>")
+                    match task {
+                        .None => {}
+                        .Unchecked => out.push_str("<input type=\"checkbox\" disabled /> ")
+                        .Checked => out.push_str("<input type=\"checkbox\" checked disabled /> ")
+                    }
+                }
+                .EndItem => {
+                    out.push_str("</li>\n")
+                }
+                .EndList { kind, count } => {
+                    for _ in 0u64..count {
+                        out.push_str("</li>\n")
+                        match kind {
+                            .Bullet => out.push_str("</ul>\n")
+                            .Ordered { .. } => out.push_str("</ol>\n")
+                        }
+                    }
+                }
+                .Heading { level, text: hspan } => {
+                    let lvl = if level < 1u64 { 1u64 } else if level > 6u64 { 6u64 } else { level }
+                    let hbytes = if hspan.end <= text.len() && hspan.start <= hspan.end {
+                        text[hspan.start..hspan.end]
+                    } else {
+                        text[0..0]
+                    }
+                    out.push_str("<h")
+                    out.push_u64(lvl)
+                    let plain = collect_plain_text(mut inl, hbytes)
+                    word_count += count_words_plain(plain)
+                    let heading_id: str = ""
+                    if opts.heading_ids {
+                        let base_slug = marrow.util.slugify_heading(plain)
+                        if !base_slug.is_empty() {
+                            let seen_n = slug_counts.lookup(base_slug) ?? 0u64
+                            let final_slug = if seen_n == 0u64 {
+                                base_slug.clone()
+                            } else {
+                                let num_s: str = ""
+                                std.text.push_u64(mut num_s, seen_n + 1u64)
+                                "$base_slug-$num_s"
+                            }
+                            slug_counts.insert(move base_slug, seen_n + 1u64)
+                            out.push_str(" id=\"")
+                            marrow.util.html_escape_into(final_slug, mut out)
+                            out.push_str("\"")
+                            heading_id = move final_slug
+                        }
+                    }
+                    out.push_str(">")
+                    if opts.anchor_links == .Left && !heading_id.is_empty() {
+                        out.push_str("<a class=\"heading-anchor\" href=\"#")
+                        marrow.util.html_escape_into(heading_id, mut out)
+                        out.push_str("\" aria-hidden=\"true\">#</a>")
+                    }
+                    render_inlines(mut inl, hbytes, opts.unsafe_html, mut out)
+                    if opts.anchor_links == .Right && !heading_id.is_empty() {
+                        out.push_str("<a class=\"heading-anchor\" href=\"#")
+                        marrow.util.html_escape_into(heading_id, mut out)
+                        out.push_str("\" aria-hidden=\"true\">#</a>")
+                    }
+                    toc.push(TocEntry { level: lvl, id: move heading_id, text: move plain })
+                    out.push_str("</h")
+                    out.push_u64(lvl)
+                    out.push_str(">\n")
+                }
+                .Para { text: pspan, .. } => {
+                    let full_pbytes = if pspan.end <= text.len() && pspan.start <= pspan.end {
+                        text[pspan.start..pspan.end]
+                    } else {
+                        text[0..0]
+                    }
+                    let skip_off = next_para_body_offset
+                    next_para_body_offset = .None
+                    let pbytes = match skip_off {
+                        .Some(off) => {
+                            if off >= full_pbytes.len() {
+                                full_pbytes[0..0]
+                            } else {
+                                full_pbytes[off..full_pbytes.len()]
+                            }
+                        }
+                        .None => full_pbytes
+                    }
+                    if skip_off is .Some(_) && pbytes.is_empty() {
+                        continue
+                    }
+                    let plain = collect_plain_text(mut inl, pbytes)
+                    word_count += count_words_plain(plain)
+                    if first_para_plain.is_empty() {
+                        let trimmed = plain.trim()
+                        if !trimmed.is_empty() && !trimmed.starts_with("@@MARROW_SC_") && !trimmed.starts_with("@@MARROW_MATH_") {
+                            first_para_plain = move trimmed
+                        }
+                    }
+                    let tight = md.is_tight_para(events, idx)
+                    if !tight {
+                        out.push_str("<p>")
+                    }
+                    render_inlines(mut inl, pbytes, opts.unsafe_html, mut out)
+                    if !tight {
+                        out.push_str("</p>\n")
+                    }
+                }
+                .Rule => {
+                    out.push_str("<hr />\n")
+                }
+                .Code { info, text: cspan } => {
+                    let info_str = slice_str(text, info)
+                    let cmeta = marrow.highlight.parse_code_info(info_str)
+                    let code_str = slice_str(text, cspan)
+                    let lc_lang = cmeta.lang.trim()
+                    if opts.mermaid && (lc_lang == "mermaid" || lc_lang == "MERMAID") {
+                        match render_mermaid_block(code_str) {
+                            .Some(fig) => out.push_str(fig)
+                            .None => out.push_str(marrow.highlight.plain_code(cmeta.lang, code_str))
+                        }
+                    } else {
+                        word_count += count_words_plain(code_str)
+                        out.push_str(marrow.highlight.highlight_code_meta(cmeta, code_str, opts.highlight))
+                    }
+                }
+                .Raw { text: rspan } => {
+                    if opts.unsafe_html {
+                        if rspan.end <= text.len() && rspan.start <= rspan.end {
+                            out.push_bytes(text[rspan.start..rspan.end])
+                        }
+                    } else {
+                        let s = slice_str(text, rspan)
+                        marrow.util.html_escape_into(s, mut out)
+                    }
+                }
+                .Table { text: tspan, layout } => {
+                    if tspan.end <= text.len() && tspan.start <= tspan.end {
+                        let tbytes = text[tspan.start..tspan.end]
+                        let tstr = std.text.from_utf8_slice(tbytes) ?? ""
+                        word_count += count_words_plain(tstr)
+                        render_table(mut inl, tbytes, batch.columns, layout, opts.unsafe_html, mut out)
+                    }
+                }
+            }
+        }
+    }
+
+    let final_html = out.to_str() ?? ""
+    if !math_slots.is_empty() {
+        final_html = restore_math_slots(move final_html, math_slots.view_of())
+    }
+    if !fn_pre.ref_slots.is_empty() {
+        final_html = restore_footnote_slots(move final_html, fn_pre.ref_slots.view_of())
+    }
+    if !fn_pre.ordered.is_empty() {
+        let fn_sec = render_footnotes_section(fn_pre.ordered.view_of(), opts)
+        final_html = "$final_html$fn_sec"
+    }
+
+    let final_excerpt = if !explicit_excerpt.is_empty() {
+        move explicit_excerpt
+    } else if !first_para_plain.is_empty() {
+        truncate_excerpt(first_para_plain, 200u64)
+    } else {
+        ""
+    }
+
+    MarkdownResult {
+        html: move final_html,
+        toc: move toc,
+        word_count: word_count,
+        reading_time: reading_time_minutes(word_count),
+        excerpt: move final_excerpt,
+    }
+}
+
+
+priv fn render(src: str, opts: MarkdownOptions) -> str {
+    render_full(src, opts).html
+}

@@ -1,0 +1,398 @@
+namespace marrow.markdown
+
+priv fn hex_u64_8(h: u64) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    let shift = 28u64
+    for _ in 0u64..8u64 {
+        let nib = (h >> shift) & 0xfu64
+        b.push_byte(digits.byte(nib))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+    b.to_str() ?? "00000000"
+}
+
+pub fn scope_svg_ids(svg: str, prefix: str) -> str {
+    // Collect all id="..." values
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let pos = 0u64
+    let needle = "id=\""
+    loop {
+        let found = try {
+            svg.find_from(needle, pos)?
+        } catch {
+            std.NotFound { .. } => break
+        }
+        let val_start = found + 4u64
+        let quote_end = try {
+            svg.find_from("\"", val_start)?
+        } catch {
+            std.NotFound { .. } => break
+        }
+        if quote_end > val_start {
+            // Ensure preceded by whitespace or '<' (not e.g. data-id=")
+            let ok_prev = found == 0u64 || svg.byte(found - 1u64) == ' ' || svg.byte(found - 1u64) == '\t' || svg.byte(found - 1u64) == '\n'
+            if ok_prev {
+                let id_view: view str = svg[val_start..quote_end]
+                let id_str = id_view.to_owned()
+                if !seen.contains(id_str) {
+                    seen.insert(id_str.clone())
+                    ids.push(move id_str)
+                }
+            }
+        }
+        pos = quote_end + 1u64
+    }
+
+    if ids.is_empty() {
+        return svg.clone()
+    }
+
+    let scoped = svg.clone()
+    for id in ids {
+        let next = "$prefix-$id"
+        scoped = scoped.replace("id=\"$id\"", "id=\"$next\"")
+        scoped = scoped.replace("url(#$id)", "url(#$next)")
+        scoped = scoped.replace("href=\"#$id\"", "href=\"#$next\"")
+    }
+    scoped
+}
+
+pub fn render_mermaid_block(code: str) -> Option<str> {
+    let trimmed = code.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let svg_opt = (try mermaid.render_svg_bare(trimmed, mermaid.Style.dark())).ok()
+    let .Some(svg) = svg_opt else {
+        return .None
+    }
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let h = std.hash.xxh64(raw_bytes.view_of(), 0u64)
+    let prefix = "m-${hex_u64_8(h)}"
+    let scoped = scope_svg_ids(svg, prefix)
+    .Some("<figure class=\"mermaid\">$scoped</figure>\n")
+}
+
+priv fn push_f32_2dp(v: f32, mut out: std.bytes.Bytes) {
+    let scaled_f = v.to_f64() * 100.0
+    let neg = scaled_f < 0.0
+    let abs_f = if neg { -scaled_f } else { scaled_f }
+    let rounded = (abs_f + 0.5).to_i64()
+    if rounded == 0 {
+        out.push_byte('0')
+        return
+    }
+    if neg {
+        out.push_byte('-')
+    }
+    let whole = (rounded / 100).to_u64()
+    let frac = (rounded % 100).to_u64()
+    out.push_u64(whole)
+    if frac > 0u64 {
+        out.push_byte('.')
+        if frac < 10u64 {
+            out.push_byte('0')
+            out.push_u64(frac)
+        } else if frac % 10u64 == 0u64 {
+            out.push_u64(frac / 10u64)
+        } else {
+            out.push_u64(frac)
+        }
+    }
+}
+
+priv fn push_codepoint_xml_escaped(cp: u32, mut out: std.bytes.Bytes) {
+    if cp == 0x26u32 {
+        out.push_str("&amp;")
+    } else if cp == 0x3Cu32 {
+        out.push_str("&lt;")
+    } else if cp == 0x3Eu32 {
+        out.push_str("&gt;")
+    } else if cp == 0x22u32 {
+        out.push_str("&quot;")
+    } else if cp == 0x27u32 {
+        out.push_str("&#39;")
+    } else if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn render_math_svg(tex: str, display: bool) -> str {
+    let trimmed = tex.trim()
+    let lopts = if display {
+        math.tex.LayoutOptions.display(20.0f32)
+    } else {
+        math.tex.LayoutOptions.inline(16.0f32)
+    }
+    let mbox_opt: Option<math.tex.MathBox> = try {
+        .Some(math.tex.typeset(trimmed, lopts)?)
+    } catch {
+        math.tex.Error.Parse { .. } => .None
+        math.tex.Error.Layout { .. } => .None
+    }
+    let .Some(mbox) = mbox_opt else {
+        let esc = marrow.util.html_escape(trimmed)
+        if display {
+            return "<div class=\"math math-display math-error\"><code>$esc</code></div>\n"
+        }
+        return "<span class=\"math math-inline math-error\"><code>$esc</code></span>"
+    }
+
+    let pad = 2.0f32
+    let w = mbox.width + pad * 2.0f32
+    let total_h = mbox.height + mbox.depth + pad * 2.0f32
+    let baseline_y = mbox.height + pad
+    let out = std.bytes.Bytes.with_capacity(256u64 + mbox.items.len() * 64u64)
+
+    if display {
+        out.push_str("<div class=\"math math-display\" role=\"math\" aria-label=\"")
+    } else {
+        out.push_str("<span class=\"math math-inline\" role=\"math\" aria-label=\"")
+    }
+    marrow.util.html_escape_into(trimmed, mut out)
+    out.push_str("\"><svg class=\"math-svg\" xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    push_f32_2dp(w, mut out)
+    out.push_str("\" height=\"")
+    push_f32_2dp(total_h, mut out)
+    out.push_str("\" viewBox=\"0 0 ")
+    push_f32_2dp(w, mut out)
+    out.push_byte(' ')
+    push_f32_2dp(total_h, mut out)
+    out.push_str("\"")
+    if !display && mbox.depth > 0.0f32 {
+        out.push_str(" style=\"vertical-align:-")
+        push_f32_2dp(mbox.depth + pad, mut out)
+        out.push_str("px\"")
+    }
+    out.push_str(" fill=\"currentColor\" font-family=\"STIX Two Math, Cambria Math, Latin Modern Math, serif\">")
+
+    for item in mbox.items {
+        match item {
+            .Glyph { x, y, size, codepoint, .. } => {
+                let gx = x + pad
+                let gy = baseline_y - y
+                out.push_str("<text x=\"")
+                push_f32_2dp(gx, mut out)
+                out.push_str("\" y=\"")
+                push_f32_2dp(gy, mut out)
+                out.push_str("\" font-size=\"")
+                push_f32_2dp(size, mut out)
+                out.push_str("\">")
+                push_codepoint_xml_escaped(codepoint, mut out)
+                out.push_str("</text>")
+            }
+            .Rule { x, y, width: rw, height: rh } => {
+                let rx = x + pad
+                let ry = baseline_y - y - rh
+                out.push_str("<rect x=\"")
+                push_f32_2dp(rx, mut out)
+                out.push_str("\" y=\"")
+                push_f32_2dp(ry, mut out)
+                out.push_str("\" width=\"")
+                push_f32_2dp(rw, mut out)
+                out.push_str("\" height=\"")
+                push_f32_2dp(rh, mut out)
+                out.push_str("\" />")
+            }
+            .Text { x, y, size, byte_off, byte_len } => {
+                if mbox.text_at(byte_off, byte_len) is .Some(tstr) {
+                    let tx = x + pad
+                    let ty = baseline_y - y
+                    out.push_str("<text x=\"")
+                    push_f32_2dp(tx, mut out)
+                    out.push_str("\" y=\"")
+                    push_f32_2dp(ty, mut out)
+                    out.push_str("\" font-size=\"")
+                    push_f32_2dp(size, mut out)
+                    out.push_str("\">")
+                    marrow.util.html_escape_into(tstr, mut out)
+                    out.push_str("</text>")
+                }
+            }
+        }
+    }
+
+    if display {
+        out.push_str("</svg></div>\n")
+    } else {
+        out.push_str("</svg></span>")
+    }
+    out.to_str() ?? ""
+}
+
+struct MathSlot {
+    html: str
+    display: bool
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn preprocess_math(src: str) -> (str, Vec<MathSlot>) {
+    if !src.contains("$") {
+        return (src.clone(), [])
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let slots: Vec<MathSlot> = []
+    let n = src.len()
+    let i = 0u64
+    let at_line_start = true
+    let in_fence = false
+    let fence_char: u8 = 0u8
+    let inline_ticks = 0u64
+
+    while i < n {
+        if at_line_start && inline_ticks == 0u64 {
+            let j = i
+            while j < n && src.byte(j) == ' ' && j - i < 3u64 {
+                j += 1u64
+            }
+            if j + 2u64 < n {
+                let c0 = src.byte(j)
+                if (c0 == '`' || c0 == '~') && src.byte(j + 1u64) == c0 && src.byte(j + 2u64) == c0 {
+                    if !in_fence {
+                        in_fence = true
+                        fence_char = c0
+                    } else if c0 == fence_char {
+                        in_fence = false
+                        fence_char = 0u8
+                    }
+                }
+            }
+        }
+
+        if in_fence {
+            let ch = src.byte(i)
+            out.push_byte(ch)
+            at_line_start = ch == '\n'
+            i += 1u64
+            continue
+        }
+
+        if src.byte(i) == '`' {
+            let tstart = i
+            while i < n && src.byte(i) == '`' {
+                out.push_byte('`')
+                i += 1u64
+            }
+            let cnt = i - tstart
+            if inline_ticks == 0u64 {
+                inline_ticks = cnt
+            } else if inline_ticks == cnt {
+                inline_ticks = 0u64
+            }
+            at_line_start = false
+            continue
+        }
+
+        if inline_ticks == 0u64 && src.byte(i) == '$' {
+            let escaped = i > 0u64 && src.byte(i - 1u64) == '\\'
+            if !escaped {
+                // Display math $$...$$
+                if i + 1u64 < n && src.byte(i + 1u64) == '$' {
+                    let close_opt: Option<u64> = try {
+                        .Some(src.find_from("$$", i + 2u64)?)
+                    } catch {
+                        std.NotFound { .. } => .None
+                    }
+                    if close_opt is .Some(close_at) {
+                        let tex_v: view str = src[(i + 2u64)..close_at]
+                        let tex_s = tex_v.to_owned().trim()
+                        if !tex_s.is_empty() {
+                            let idx = slots.len()
+                            slots.push(MathSlot { html: render_math_svg(tex_s, true), display: true })
+                            out.push_str("@@MARROW_MATH_")
+                            out.push_u64(idx)
+                            out.push_str("@@")
+                            i = close_at + 2u64
+                            at_line_start = false
+                            continue
+                        }
+                    }
+                } else if i + 1u64 < n && !is_ws_byte(src.byte(i + 1u64)) {
+                    // Inline math $...$ (must stay within same paragraph, non-ws inside edges, not followed by digit)
+                    let j = i + 1u64
+                    let found_close: Option<u64> = .None
+                    while j < n {
+                        let cj = src.byte(j)
+                        if cj == '\\' && j + 1u64 < n {
+                            j += 2u64
+                            continue
+                        }
+                        if cj == '\n' && j + 1u64 < n && src.byte(j + 1u64) == '\n' {
+                            break
+                        }
+                        if cj == '$' {
+                            let prev_ok = j > i + 1u64 && !is_ws_byte(src.byte(j - 1u64))
+                            let next_ok = (j + 1u64 >= n) || !is_digit_byte(src.byte(j + 1u64))
+                            if prev_ok && next_ok {
+                                found_close = .Some(j)
+                                break
+                            }
+                            break
+                        }
+                        j += 1u64
+                    }
+                    if found_close is .Some(close_at) {
+                        let tex_v: view str = src[(i + 1u64)..close_at]
+                        let tex_s = tex_v.to_owned()
+                        let idx = slots.len()
+                        slots.push(MathSlot { html: render_math_svg(tex_s, false), display: false })
+                        out.push_str("@@MARROW_MATH_")
+                        out.push_u64(idx)
+                        out.push_str("@@")
+                        i = close_at + 1u64
+                        at_line_start = false
+                        continue
+                    }
+                }
+            }
+        }
+
+        let ch = src.byte(i)
+        out.push_byte(ch)
+        at_line_start = ch == '\n'
+        i += 1u64
+    }
+
+    (out.to_str() ?? "", move slots)
+}
+
+priv fn restore_math_slots(move html: str, slots: [MathSlot]) -> str {
+    if slots.is_empty() {
+        return html
+    }
+    let cur = move html
+    for i in 0u64..slots.len() {
+        let num_s: str = ""
+        std.text.push_u64(mut num_s, i)
+        let token = "@@MARROW_MATH_$num_s@@"
+        if slots[i].display {
+            cur = cur.replace("<p>$token</p>\n", slots[i].html)
+            cur = cur.replace("<p>$token</p>", slots[i].html)
+        }
+        cur = cur.replace(token, slots[i].html)
+    }
+    cur
+}
