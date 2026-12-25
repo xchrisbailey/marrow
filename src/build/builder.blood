@@ -304,12 +304,12 @@ priv fn run_build_core(
         shared_globals.set("$$i18n_default_lang", marrow.value.from_str(cfg.i18n.default_lang.clone()))
     }
 
-    let new_records: Vec<marrow.graph.PageRecord> = []
+    // 5. Prepare page render work (skipping unchanged incremental pages)
     let pages_rendered = 0u64
     let pages_skipped = 0u64
-
-    // 5. Prepare page render work (skipping unchanged incremental pages)
+    let ordered_slots: Vec<Option<marrow.graph.PageRecord>> = []
     let work_items: Vec<PageRenderWork> = []
+    let work_slots: Vec<u64> = []
     for p_idx in 0u64..routes.pages.len() {
         let page = routes.pages[p_idx]
         if use_incremental && !dirty_urls.contains(page.url_path) {
@@ -321,7 +321,7 @@ priv fn run_build_core(
                 }
                 if out_exists {
                     reg.outputs.insert(page.out_rel.clone())
-                    new_records.push(move prev_rec)
+                    ordered_slots.push(.Some(move prev_rec))
                     pages_skipped += 1u64
                     continue
                 }
@@ -329,6 +329,8 @@ priv fn run_build_core(
         }
         let body_hash = marrow.util.hash_str_hex8(page.body)
         let cached_md: Option<marrow.markdown.MarkdownResult> = pre_md_by_url.remove(page.url_path)
+        work_slots.push(ordered_slots.len())
+        ordered_slots.push(.None)
         work_items.push(PageRenderWork {
             page_idx: p_idx,
             body_hash: move body_hash,
@@ -336,15 +338,27 @@ priv fn run_build_core(
         })
     }
 
-    // Render pages: parallelize across CPU cores when >= PAR_PAGE_THRESHOLD pages
+    // Pre-create unique parent directories once so parallel workers only touch leaf dirs
+    precreate_parent_dirs(out_dir, routes.pages.view_of(), work_items.view_of())?
+
+    let write_ctx = PageWriteCtx {
+        out_dir: out_dir.clone(),
+        minify: cfg.minify,
+        dev_mode: opts.dev_mode,
+        search_enabled: cfg.search_enabled,
+        prev_records_by_url: move prev_records_by_url,
+    }
+
+    // Render pages (and fuse write for non-directive, non-bundle, non-search pages):
+    // parallelize across CPU cores when >= PAR_PAGE_THRESHOLD pages
     let rendered_outs: Vec<RenderedPageOut> = if work_items.len() >= PAR_PAGE_THRESHOLD {
         std.tasks.par_map(work_items.view_of()) { work =>
-            render_page_pure(routes.pages[work.page_idx], work, shared_globals, tpl_store, md_opts)
+            render_page_pure(routes.pages[work.page_idx], work, shared_globals, tpl_store, md_opts, write_ctx)
         }
     } else {
         let seq: Vec<RenderedPageOut> = Vec.with_capacity(work_items.len())
         for work in work_items {
-            seq.push(render_page_pure(routes.pages[work.page_idx], work, shared_globals, tpl_store, md_opts))
+            seq.push(render_page_pure(routes.pages[work.page_idx], work, shared_globals, tpl_store, md_opts, write_ctx))
         }
         move seq
     }
@@ -378,9 +392,20 @@ priv fn run_build_core(
         }
     }
 
-    // Expand directives and write changed HTML files in deterministic order
+    // Expand directives sequentially (deterministic AssetRegistry) and collect remaining writes
     let search_html_by_url: Map<str, str> = Map.new()
+    let pending_writes: Vec<PendingWrite> = []
+    let wi = 0u64
     for ro in move rendered_outs {
+        let slot_idx = work_slots[wi]
+        wi += 1u64
+        if ro.written_record is .Some(rec) {
+            reg.outputs.insert(rec.out_rel.clone())
+            ordered_slots[slot_idx] = .Some(move rec)
+            pages_rendered += 1u64
+            continue
+        }
+
         let page = routes.pages[ro.page_idx]
         let asset_deps: Vec<str> = []
         let asset_deps_seen: Set<str> = Set.new()
@@ -411,67 +436,136 @@ priv fn run_build_core(
             }
         }
 
-        let final_html = resolve_page_directives(
-            ro.html,
-            cfg,
-            page,
-            shared_globals,
-            tpl_store.parsed_partials,
-            mut reg,
-            mut asset_deps,
-            mut asset_deps_seen,
-        )?
-        if cfg.minify && page.is_html {
-            final_html = marrow.emit.minify_html(final_html)
-        }
-        if opts.dev_mode && page.is_html {
-            final_html = inject_dev_reload(final_html)
-        }
-        if cfg.search_enabled && page.is_html {
-            search_html_by_url.insert(page.url_path.clone(), final_html.clone())
+        let resolved_html = if ro.html.contains("<marrow:") {
+            resolve_page_directives(
+                ro.html,
+                cfg,
+                page,
+                shared_globals,
+                tpl_store.parsed_partials,
+                mut reg,
+                mut asset_deps,
+                mut asset_deps_seen,
+            )?
+        } else {
+            move ro.html
         }
 
-        let html_bytes = std.bytes.of_str(final_html)
-        let out_hash = marrow.util.hash_bytes_hex8(html_bytes.view_of())
-
-        // Skip rewriting unchanged output file when content hash matches previous manifest & file exists
-        let skip_write = match prev_records_by_url.get_view(page.url_path) {
-            .Some(prev_rec) => {
-                if prev_rec.output_hash == out_hash && !out_hash.is_empty() && prev_rec.out_rel == page.out_rel {
-                    try {
-                        std.sys.Fs.exists(std.path.join(out_dir, page.out_rel))?
-                    } catch {
-                        std.sys.IoError { .. } => false
-                    }
-                } else {
-                    false
-                }
-            }
-            .None => false
-        }
-        if !skip_write {
-            try {
-                marrow.assets.write_output_bytes(out_dir, page.out_rel, html_bytes.view_of())?
-            } catch {
-                ae => fail BuildError { stage: "write", message: ae.format() }
-            }
-        }
-        reg.outputs.insert(page.out_rel.clone())
-        pages_rendered += 1u64
-
-        new_records.push(marrow.graph.PageRecord {
-            source_path: page.source_path.clone(),
-            out_rel: page.out_rel.clone(),
-            url_path: page.url_path.clone(),
-            frontmatter_hash: marrow.util.hash_str_hex8(page.raw_frontmatter),
+        pending_writes.push(PendingWrite {
+            slot_idx: slot_idx,
+            page_idx: ro.page_idx,
             body_hash: move ro.body_hash,
-            output_hash: move out_hash,
+            html: move resolved_html,
             checked_layouts: move ro.checked_layouts,
             used_partials: move ro.used_partials,
             used_data_keys: move ro.used_data_keys,
             used_collections: ro.used_collections,
             asset_deps: move asset_deps,
         })
+    }
+
+    // Finalize (minify, dev reload, hash, unchanged check) & write directive/search pages in parallel
+    if !pending_writes.is_empty() {
+        let write_outs: Vec<PendingWriteOut> = if pending_writes.len() >= PAR_PAGE_THRESHOLD {
+            std.tasks.par_map(pending_writes.view_of()) { pw =>
+                let page = routes.pages[pw.page_idx]
+                let wr: Result<(marrow.graph.PageRecord, str), BuildError> = try {
+                    .Ok(finalize_and_write_page(
+                        page,
+                        write_ctx,
+                        move pw.html.clone(),
+                        move pw.body_hash.clone(),
+                        move pw.checked_layouts.clone(),
+                        move pw.used_partials.clone(),
+                        move pw.used_data_keys.clone(),
+                        pw.used_collections,
+                        move pw.asset_deps.clone(),
+                    )?)
+                } catch {
+                    be => .Err(be)
+                }
+                match move wr {
+                    .Ok((rec, s_html)) => {
+                        let s_url = if !s_html.is_empty() { rec.url_path.clone() } else { "" }
+                        PendingWriteOut {
+                            slot_idx: pw.slot_idx,
+                            record: .Some(move rec),
+                            search_url: move s_url,
+                            search_html: move s_html,
+                            err: .None,
+                        }
+                    }
+                    .Err(be) => PendingWriteOut {
+                        slot_idx: pw.slot_idx,
+                        record: .None,
+                        search_url: "",
+                        search_html: "",
+                        err: .Some(move be),
+                    }
+                }
+            }
+        } else {
+            let seq: Vec<PendingWriteOut> = Vec.with_capacity(pending_writes.len())
+            for pw in move pending_writes {
+                let page = routes.pages[pw.page_idx]
+                let wr: Result<(marrow.graph.PageRecord, str), BuildError> = try {
+                    .Ok(finalize_and_write_page(
+                        page,
+                        write_ctx,
+                        move pw.html,
+                        move pw.body_hash,
+                        move pw.checked_layouts,
+                        move pw.used_partials,
+                        move pw.used_data_keys,
+                        pw.used_collections,
+                        move pw.asset_deps,
+                    )?)
+                } catch {
+                    be => .Err(be)
+                }
+                match move wr {
+                    .Ok((rec, s_html)) => {
+                        let s_url = if !s_html.is_empty() { rec.url_path.clone() } else { "" }
+                        seq.push(PendingWriteOut {
+                            slot_idx: pw.slot_idx,
+                            record: .Some(move rec),
+                            search_url: move s_url,
+                            search_html: move s_html,
+                            err: .None,
+                        })
+                    }
+                    .Err(be) => seq.push(PendingWriteOut {
+                        slot_idx: pw.slot_idx,
+                        record: .None,
+                        search_url: "",
+                        search_html: "",
+                        err: .Some(move be),
+                    })
+                }
+            }
+            move seq
+        }
+
+        for wo in move write_outs {
+            if wo.err is .Some(be) {
+                fail move be
+            }
+            if wo.record is .Some(rec) {
+                if !wo.search_html.is_empty() {
+                    search_html_by_url.insert(move wo.search_url, move wo.search_html)
+                }
+                reg.outputs.insert(rec.out_rel.clone())
+                ordered_slots[wo.slot_idx] = .Some(move rec)
+                pages_rendered += 1u64
+            }
+        }
+    }
+
+    let new_records: Vec<marrow.graph.PageRecord> = Vec.with_capacity(ordered_slots.len())
+    for slot in move ordered_slots {
+        if slot is .Some(rec) {
+            new_records.push(move rec)
+        }
     }
 
     // 5b. Emit HTML redirect stubs (and optional _redirects) for frontmatter `aliases`
@@ -509,9 +603,9 @@ priv fn run_build_core(
         }
         if !use_incremental || rebuild_feeds {
             let xml = marrow.emit.generate_feed(cfg, feed, routes.pages.view_of(), today)
-            let xml_bytes = std.bytes.of_str(xml)
+            let xml_raw: [u8] = xml
             try {
-                marrow.assets.write_output_bytes(out_dir, rel, xml_bytes.view_of())?
+                marrow.assets.write_output_bytes(out_dir, rel, xml_raw)?
             } catch {
                 ae => fail BuildError { stage: "feeds", message: ae.format() }
             }
