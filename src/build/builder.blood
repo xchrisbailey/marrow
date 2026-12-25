@@ -1031,6 +1031,7 @@ priv fn check_site(opts: BuildOptions) -> marrow.checker.CheckReport needs { std
 }
 
 
+@derive(Copy)
 pub struct CheckOptions {
     pub check_external: bool = false
     pub no_build: bool = false
