@@ -80,7 +80,7 @@ test "loopback http serving and live sse broadcast over real reactor" {
         defer {
             reactor.close_sockets(transport)
         }
-        let handler = DevHandler.new(move files)
+        let handler = DevHandler.new_with_base(move files, false, "")
 
         // 1. Client 1 requests GET /
         let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound_port), .None)?
@@ -170,7 +170,7 @@ test "v3 phase 6: bind_with_fallback skips occupied port and dev SPA fallback se
         let reactor = http.Reactor.open(http.Config {}, raw_fd, 32u64)?
         let transport = http.SocketTransport { listener: raw_fd }
         defer { reactor.close_sockets(transport) }
-        let handler = DevHandler.new(move files, true)
+        let handler = DevHandler.new_with_base(move files, true, "")
 
         // Unknown non-asset route falls back to index.html (200 OK)
         let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound_port), .None)?
@@ -195,5 +195,54 @@ test "v3 phase 6: bind_with_fallback skips occupied port and dev SPA fallback se
         let r2 = resp2.to_str() ?? ""
         assert r2.contains("404 Not Found")
         assert r2.contains("Custom 404")
+    }
+}
+
+test "qol phase 4: DevHandler base_path redirects root and strips prefix" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let (listener, bound_port) = bind_with_fallback(http.LOOPBACK, 0u16, 0u16)?
+        let nb_ok = try {
+            std.sys.Net.set_nonblocking(listener, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let raw_fd = std.os.into_raw(move listener)
+        defer {
+            let fd = std.os.from_raw(raw_fd)
+            std.sys.Net.close_quiet(move fd)
+        }
+        assert nb_ok
+
+        let files: Map<str, Vec<u8>> = Map.new()
+        files.insert("guide/index.html", std.bytes.of_str("<h1>Guide</h1>"))
+        let reactor = http.Reactor.open(http.Config {}, raw_fd, 32u64)?
+        let transport = http.SocketTransport { listener: raw_fd }
+        defer { reactor.close_sockets(transport) }
+        let handler = DevHandler.new_with_base(move files, false, "/docs/")
+
+        // Root redirects to /docs/
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound_port), .None)?
+        defer { std.sys.Net.close_quiet(move c1) }
+        std.sys.Net.set_nonblocking(c1, true)?
+        let req1 = std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        std.sys.Net.send(c1, req1.view_of())?
+        let resp1 = std.bytes.Bytes.new()
+        recv_available(c1, mut resp1, mut reactor, transport, mut handler)
+        let r1 = resp1.to_str() ?? ""
+        assert r1.contains("302")
+        assert r1.contains("Location: /docs/")
+
+        // Prefixed route serves stripped content
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound_port), .None)?
+        defer { std.sys.Net.close_quiet(move c2) }
+        std.sys.Net.set_nonblocking(c2, true)?
+        let req2 = std.bytes.of_str("GET /docs/guide/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        std.sys.Net.send(c2, req2.view_of())?
+        let resp2 = std.bytes.Bytes.new()
+        recv_available(c2, mut resp2, mut reactor, transport, mut handler)
+        let r2 = resp2.to_str() ?? ""
+        assert r2.contains("200 OK")
+        assert r2.contains("<h1>Guide</h1>")
     }
 }

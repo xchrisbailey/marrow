@@ -50,6 +50,10 @@ pub enum Cli {
         strict: bool,
         @cli.Command(long: "external", help: "Also validate external http:// and https:// links")
         external: bool,
+        @cli.Command(long: "no-build", help: "Check existing output directory without rebuilding")
+        no_build: bool,
+        @cli.Command(long: "ignore", help: "Comma-separated URL/path glob patterns to ignore", default: "")
+        ignore: str,
         @cli.Command(long: "json", help: "Emit check report as JSON")
         json: bool,
     },
@@ -61,9 +65,36 @@ pub enum Cli {
         host: str,
         @cli.Command(short: "p", long: "port", help: "Listen port", default: "3000")
         port: u16,
+        @cli.Command(long: "drafts", help: "Include draft pages (default)")
+        drafts: bool,
+        @cli.Command(long: "no-drafts", help: "Exclude draft pages in dev mode")
+        no_drafts: bool,
+        @cli.Command(long: "no-live-reload", help: "Disable SSE live-reload script injection")
+        no_live_reload: bool,
+        @cli.Command(long: "open", help: "Open the dev server URL in the default browser")
+        open: bool,
+    },
+    /// Build in production mode and serve output locally (no drafts, no live reload).
+    Preview {
+        @cli.Command(short: "r", long: "root", help: "Project root directory (auto-discovers marrow.toml if omitted)", default: "")
+        root: str,
+        @cli.Command(short: "o", long: "out", help: "Override output directory", default: "")
+        out: str,
+        @cli.Command(long: "host", help: "Bind address", default: "127.0.0.1")
+        host: str,
+        @cli.Command(short: "p", long: "port", help: "Listen port", default: "4173")
+        port: u16,
+        @cli.Command(long: "minify", help: "Minify CSS and JS outputs")
+        minify: bool,
+        @cli.Command(long: "compress", help: "Emit .gz and .zst pre-compressed sibling files")
+        compress: bool,
         @cli.Command(long: "drafts", help: "Include draft pages")
         drafts: bool,
-        @cli.Command(long: "open", help: "Open the dev server URL in the default browser")
+        @cli.Command(long: "clean", help: "Clean output directory before building")
+        clean: bool,
+        @cli.Command(long: "no-build", help: "Serve existing output directory without rebuilding")
+        no_build: bool,
+        @cli.Command(long: "open", help: "Open the preview server URL in the default browser")
         open: bool,
     },
     /// Publish or unpublish a content file by flipping its frontmatter draft flag.
@@ -406,9 +437,18 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std
             println_out(marrow.util.style_dim("${rep.routes.len()} route(s)", color_out))
             0u8
         }
-        .Check { root, out, drafts, strict, external, json } => {
+        .Check { root, out, drafts, strict, external, no_build, ignore, json } => {
             let _ = strict
             let eff_root = marrow.util.find_project_root(root)
+            let extra_ignores: Vec<str> = []
+            if !ignore.trim().is_empty() {
+                for part in ignore.split(",") {
+                    let pt = part.trim()
+                    if !pt.is_empty() {
+                        extra_ignores.push(move pt)
+                    }
+                }
+            }
             let opts = marrow.builder.BuildOptions {
                 root: eff_root,
                 out_dir_override: out.clone(),
@@ -416,7 +456,8 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std
                 dev_mode: false,
             }
             let report = try {
-                marrow.builder.check_site_with_external(opts, external)?
+                let chk_opts = marrow.builder.CheckOptions { check_external: external, no_build: no_build }
+                marrow.builder.check_site_opts(opts, chk_opts, extra_ignores.view_of())?
             } catch {
                 e => {
                     if json {
@@ -452,17 +493,43 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std
             }
             0u8
         }
-        .Dev { root, host, port, drafts, open } => {
+        .Dev { root, host, port, drafts, no_drafts, no_live_reload, open } => {
             let eff_root = marrow.util.find_project_root(root)
+            let eff_drafts = if no_drafts { false } else { drafts || true }
             let dopts = marrow.server.DevOptions {
                 root: eff_root,
                 host: host.clone(),
                 port: port,
-                drafts: drafts || true,
+                drafts: eff_drafts,
+                live_reload: !no_live_reload,
                 open: open,
             }
             try {
                 marrow.server.serve(dopts)?
+            } catch {
+                e => {
+                    let prefix = marrow.util.style_red("error:", color_err)
+                    std.sys.Stdio.eprintln("$prefix ${e.format()}")
+                    1u8
+                }
+            }
+        }
+        .Preview { root, out, host, port, minify, compress, drafts, clean, no_build, open } => {
+            let eff_root = marrow.util.find_project_root(root)
+            let popts = marrow.server.PreviewOptions {
+                root: eff_root,
+                out_dir_override: out.clone(),
+                host: host.clone(),
+                port: port,
+                minify: minify,
+                compress: compress,
+                drafts: drafts,
+                clean: clean,
+                no_build: no_build,
+                open: open,
+            }
+            try {
+                marrow.server.serve_preview(popts)?
             } catch {
                 e => {
                     let prefix = marrow.util.style_red("error:", color_err)

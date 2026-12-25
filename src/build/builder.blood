@@ -42,6 +42,7 @@ pub struct BuildOptions {
     pub compress_override: Option<bool> = .None
     pub clean: bool = false
     pub dev_mode: bool = false
+    pub live_reload: bool = true
     pub strict: bool = false
     pub collect_stats: bool = false
     pub today_override: str = ""
@@ -520,6 +521,7 @@ priv fn run_build_core(
         cache_dir: reg.cache_dir.clone(),
         minify: cfg.minify,
         dev_mode: opts.dev_mode,
+        live_reload: opts.live_reload,
         search_enabled: cfg.search_enabled,
         prev_records_by_url: move prev_records_by_url,
     }
@@ -1029,7 +1031,16 @@ priv fn check_site(opts: BuildOptions) -> marrow.checker.CheckReport needs { std
 }
 
 
-pub fn check_site_with_external(opts: BuildOptions, check_external: bool) -> marrow.checker.CheckReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client } fails { BuildError } {
+pub struct CheckOptions {
+    pub check_external: bool = false
+    pub no_build: bool = false
+}
+
+pub fn check_site_opts(
+    opts: BuildOptions,
+    chk: CheckOptions,
+    extra_ignores: [str],
+) -> marrow.checker.CheckReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client } fails { BuildError } {
     let cfg = try {
         marrow.config.load(opts.root)?
     } catch {
@@ -1037,20 +1048,39 @@ pub fn check_site_with_external(opts: BuildOptions, check_external: bool) -> mar
     }
     let out_dir_name = if !opts.out_dir_override.is_empty() { opts.out_dir_override.clone() } else { cfg.out_dir.clone() }
     let out_dir = std.path.join(opts.root, out_dir_name)
-    let build_opts = opts.clone()
-    build_opts.strict = false
-    let rep = build_site(build_opts)?
-    let report = marrow.checker.check_built_site(out_dir, rep.manifest.outputs.view_of(), cfg.base_path)
-    if check_external {
+
+    let outputs: Vec<str> = if chk.no_build {
+        marrow.checker.collect_output_files(out_dir)
+    } else {
+        let build_opts = opts.clone()
+        build_opts.strict = false
+        let rep = build_site(build_opts)?
+        rep.manifest.outputs
+    }
+
+    let ignores: Vec<str> = []
+    for ig in cfg.check_ignore {
+        ignores.push(ig.clone())
+    }
+    for ig in extra_ignores {
+        let t = ig.trim()
+        if !t.is_empty() {
+            ignores.push(move t)
+        }
+    }
+
+    let report = marrow.checker.check_built_site_with_ignore(out_dir, outputs.view_of(), cfg.base_path, ignores.view_of())
+    if chk.check_external {
         let cache_dir = std.path.join(opts.root, ".marrow/cache")
         let wall = std.sys.Clock.wall()
         let now_secs = if wall.ns > 0 { (wall.ns / 1_000_000_000).to_u64() } else { 0u64 }
-        let (ext_checked, ext_hits, ext_broken) = marrow.checker.check_external_links(
+        let (ext_checked, ext_hits, ext_broken) = marrow.checker.check_external_links_with_ignore(
             out_dir,
             cache_dir,
-            rep.manifest.outputs.view_of(),
+            outputs.view_of(),
             now_secs,
             marrow.checker.EXTERNAL_CACHE_TTL_SECS,
+            ignores.view_of(),
         )
         report.external_links_checked = ext_checked
         report.external_cache_hits = ext_hits

@@ -122,6 +122,7 @@ pub struct Config {
     pub robots_allow: Vec<str> = ["/"]
     pub robots_disallow: Vec<str> = []
     pub robots_sitemap: bool = true
+    pub check_ignore: Vec<str> = []
     pub warnings: Vec<str> = []
 }
 
@@ -799,6 +800,24 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
                     }
                 }
                 cfg.robots_disallow = move list
+            }
+        }
+    }
+
+    if root.get("check") is .Some(chk_val) {
+        warn_unknown_keys(chk_val, "check", ["ignore"], path, mut cfg.warnings)
+        if chk_val.get("ignore") is .Some(iv) {
+            if iv is .List { items } {
+                let list: Vec<str> = []
+                for it in items {
+                    if it.as_str() is .Some(s) {
+                        let t = s.trim()
+                        if !t.is_empty() {
+                            list.push(move t)
+                        }
+                    }
+                }
+                cfg.check_ignore = move list
             }
         }
     }

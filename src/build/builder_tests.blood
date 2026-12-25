@@ -1059,7 +1059,7 @@ title: Links
 <a href="https://dead.example.test/404">Broken</a>
 """)?
 
-        let rep1 = check_site_with_external(BuildOptions { root: "/p6ext", today_override: "2026-12-25" }, true)?
+        let rep1 = check_site_opts(BuildOptions { root: "/p6ext", today_override: "2026-12-25" }, CheckOptions { check_external: true }, [])?
         assert rep1.external_links_checked == 3u64
         assert rep1.external_cache_hits == 0u64
         assert rep1.broken.len() == 1u64
@@ -1073,7 +1073,7 @@ title: Links
         assert reqs_after_1 == 4u64 // 3 HEADs + 1 GET fallback for 405
 
         // Second run hits TTL cache (0 new HTTP requests!)
-        let rep2 = check_site_with_external(BuildOptions { root: "/p6ext", today_override: "2026-12-25" }, true)?
+        let rep2 = check_site_opts(BuildOptions { root: "/p6ext", today_override: "2026-12-25" }, CheckOptions { check_external: true }, [])?
         assert rep2.external_links_checked == 3u64
         assert rep2.external_cache_hits == 3u64
         assert rep2.broken.len() == 1u64
@@ -1397,5 +1397,26 @@ test "qol phase 3: inspect_routes filters sections/drafts and build collect_stat
         for i in 1u64..rep.largest_outputs.len() {
             assert rep.largest_outputs[i - 1u64].bytes >= rep.largest_outputs[i].bytes
         }
+    }
+}
+
+test "qol phase 4: dev live_reload=false omits script and check_site_opts supports no_build and ignore" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/p4q/content")?
+        std.sys.Fs.make_dir_all("/p4q/layouts")?
+        std.sys.write_text("/p4q/marrow.toml", "[site]\ntitle = \"Q4\"\nurl = \"https://q4.test/\"\n\n[check]\nignore = [\"/skip-cfg/*\"]\n")?
+        std.sys.write_text("/p4q/layouts/html.hbs", "<!doctype html><html><body>{{{ $$page.content }}}</body></html>")?
+        std.sys.write_text("/p4q/content/index.hbs", "---\ntitle: Home\n---\n<a href=\"/skip-cfg/a/\">A</a><a href=\"/skip-cli/b/\">B</a>")?
+
+        let rep = build_site(BuildOptions { root: "/p4q", dev_mode: true, live_reload: false, today_override: "2026-12-25" })?
+        assert rep.pages_rendered == 1u64
+        let html = std.sys.Fs.read_text("/p4q/public/index.html")?
+        assert !html.contains("/__marrow/events")
+
+        // Delete content source to prove no_build checks existing public/ without rebuilding
+        std.sys.Fs.remove("/p4q/content/index.hbs")?
+        let chk = check_site_opts(BuildOptions { root: "/p4q" }, CheckOptions { no_build: true }, ["/skip-cli/*"])?
+        assert chk.pages_checked == 1u64
+        assert chk.broken.is_empty()
     }
 }
