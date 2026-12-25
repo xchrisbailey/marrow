@@ -7,6 +7,7 @@ pub struct BuildOptions {
     pub drafts_override: Option<bool> = .None
     pub clean: bool = false
     pub dev_mode: bool = false
+    pub strict: bool = false
     pub today_override: str = ""
 }
 
@@ -21,6 +22,7 @@ pub struct BuildReport {
     pub image_cache_misses: u64
     pub elapsed_ms: u64
     pub css_only: bool
+    pub css_urls: Vec<str> = []
     pub manifest: marrow.graph.BuildManifest
 }
 
@@ -33,7 +35,7 @@ pub fn BuildError.format(e: BuildError) -> str {
     "[${e.stage}] ${e.message}"
 }
 
-pub const DEV_RELOAD_SCRIPT: str = "<script>(()=>{const es=new EventSource('/__marrow/events');let ov=null;const showErr=m=>{if(!ov){ov=document.createElement('div');ov.id='__marrow-err';ov.style.cssText='position:fixed;inset:0;z-index:999999;background:rgba(20,22,30,.94);color:#f7768e;font:14px/1.6 ui-monospace,monospace;padding:24px;overflow:auto;white-space:pre-wrap';document.body.appendChild(ov)}ov.textContent='Marrow build error:\\n\\n'+m};es.addEventListener('reload',()=>{if(ov){ov.remove();ov=null}location.reload()});es.addEventListener('error',e=>{if(e.data){try{showErr(JSON.parse(e.data).message)}catch{showErr(e.data)}}});})();</script>"
+pub const DEV_RELOAD_SCRIPT: str = "<script>(()=>{const es=new EventSource('/__marrow/events');let ov=null;const showErr=m=>{if(!ov){ov=document.createElement('div');ov.id='__marrow-err';ov.style.cssText='position:fixed;inset:0;z-index:999999;background:rgba(20,22,30,.94);color:#f7768e;font:14px/1.6 ui-monospace,monospace;padding:24px;overflow:auto;white-space:pre-wrap';document.body.appendChild(ov)}ov.textContent='Marrow build error:\\n\\n'+m};const stem=u=>{const p=u.split('?')[0];return p.replace(/\\.[0-9a-f]{8}\\.css$/i,'.css')};const swapCss=urls=>{const links=[...document.querySelectorAll('link[rel=\"stylesheet\"]')];let swapped=0;for(const u of urls){const s=stem(u);for(const old of links){const href=old.getAttribute('href')||'';if(stem(href)===s){const next=old.cloneNode(true);next.setAttribute('href',u+(u.includes('?')?'&':'?')+'t='+Date.now());next.onload=()=>old.remove();old.parentNode.insertBefore(next,old.nextSibling);swapped++;break}}}return swapped>0};es.addEventListener('reload',e=>{if(ov){ov.remove();ov=null}try{const d=JSON.parse(e.data||'{}');if(d.kind==='css'&&Array.isArray(d.urls)&&d.urls.length>0&&swapCss(d.urls))return}catch{}location.reload()});es.addEventListener('error',e=>{if(e.data){try{showErr(JSON.parse(e.data).message)}catch{showErr(e.data)}}});})();</script>"
 
 pub fn inject_dev_reload(html: str) -> str {
     let idx_opt: Option<u64> = try {
@@ -937,6 +939,34 @@ priv fn run_build_core(
     }
     out_list.sort_by { a, b => marrow.value.cmp_str(a, b) }
 
+    // Optional strict link & fragment validation
+    if opts.strict {
+        let check_rep = check_built_site(out_dir, out_list.view_of(), cfg.base_path)
+        if !check_rep.broken.is_empty() {
+            let mb = std.bytes.Bytes.new()
+            mb.push_str("strict check failed with ")
+            mb.push_u64(check_rep.broken.len())
+            mb.push_str(" broken internal link(s):\n")
+            for b in check_rep.broken {
+                mb.push_str("  - ")
+                mb.push_str(b.format())
+                mb.push_byte('\n')
+            }
+            fail BuildError { stage: "strict", message: mb.to_str() ?? "broken internal links detected" }
+        }
+    }
+
+    // Collect emitted CSS URLs for true CSS hot-swap SSE events
+    let css_urls: Vec<str> = []
+    for k in reg.emitted.keys_view() {
+        if k.starts_with("css:") {
+            if reg.emitted.get_view(k) is .Some(em) {
+                css_urls.push(em.url.clone())
+            }
+        }
+    }
+    css_urls.sort_by { a, b => marrow.value.cmp_str(a, b) }
+
     let manifest = marrow.graph.BuildManifest {
         version: 1u64,
         config_hash: move cfg_hash,
@@ -957,6 +987,7 @@ priv fn run_build_core(
         image_cache_misses: reg.cache_misses,
         elapsed_ms: elapsed_ms,
         css_only: css_only,
+        css_urls: move css_urls,
         manifest: move manifest,
     }
 }

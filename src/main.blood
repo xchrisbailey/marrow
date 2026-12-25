@@ -15,6 +15,19 @@ pub enum Cli {
         drafts: bool,
         @cli.Command(long: "clean", help: "Clean output directory before building")
         clean: bool,
+        @cli.Command(long: "strict", help: "Fail build on broken internal links or fragments")
+        strict: bool,
+    },
+    /// Build and validate internal links, images, and heading fragments.
+    Check {
+        @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
+        root: str,
+        @cli.Command(short: "o", long: "out", help: "Override output directory", default: "")
+        out: str,
+        @cli.Command(long: "drafts", help: "Include draft pages")
+        drafts: bool,
+        @cli.Command(long: "strict", help: "Strict mode (exit non-zero on any broken link or fragment)")
+        strict: bool,
     },
     /// Serve the site locally with file watching and live reload.
     Dev {
@@ -51,7 +64,7 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
 
 pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
     match cmd {
-        .Build { root, out, minify, drafts, clean } => {
+        .Build { root, out, minify, drafts, clean, strict } => {
             let opts = marrow.builder.BuildOptions {
                 root: root.clone(),
                 out_dir_override: out.clone(),
@@ -59,6 +72,7 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
                 drafts_override: if drafts { .Some(true) } else { .None },
                 clean: clean,
                 dev_mode: false,
+                strict: strict,
             }
             let report = try {
                 marrow.builder.build_site(opts)?
@@ -69,6 +83,32 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
                 }
             }
             println_out("marrow built ${report.pages_rendered} pages, ${report.feeds_written} feeds, ${report.assets_emitted} assets in ${report.elapsed_ms}ms")
+            0u8
+        }
+        .Check { root, out, drafts, strict } => {
+            let _ = strict
+            let opts = marrow.builder.BuildOptions {
+                root: root.clone(),
+                out_dir_override: out.clone(),
+                drafts_override: if drafts { .Some(true) } else { .None },
+                dev_mode: false,
+            }
+            let report = try {
+                marrow.builder.check_site(opts)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    return 1u8
+                }
+            }
+            if !report.broken.is_empty() {
+                for b in report.broken {
+                    std.sys.Stdio.eprintln(b.format())
+                }
+                std.sys.Stdio.eprintln("marrow check failed: ${report.broken.len()} broken link(s) across ${report.pages_checked} pages")
+                return 1u8
+            }
+            println_out("marrow check ok: ${report.pages_checked} pages, ${report.links_checked} internal links verified")
             0u8
         }
         .Dev { root, host, port, drafts } => {

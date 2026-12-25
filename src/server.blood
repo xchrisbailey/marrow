@@ -266,6 +266,21 @@ impl http.StreamHandler for DevHandler {
     }
 }
 
+pub fn format_reload_sse_payload(css_only: bool, pages_rendered: u64, css_urls: [str]) -> str {
+    let obj = marrow.value.empty_obj()
+    let is_css = css_only && !css_urls.is_empty()
+    obj.set("kind", marrow.value.from_str(if is_css { "css" } else { "full" }))
+    obj.set("rendered", marrow.value.from_int(pages_rendered.to_i64()))
+    if is_css {
+        let uvals: Vec<marrow.value.Value> = Vec.with_capacity(css_urls.len())
+        for u in css_urls {
+            uvals.push(marrow.value.from_str(u.clone()))
+        }
+        obj.set("urls", marrow.value.from_list(move uvals))
+    }
+    marrow.value.to_json(obj)
+}
+
 pub fn broadcast_sse(
     mut reactor: http.Reactor,
     transport: http.SocketTransport,
@@ -428,8 +443,7 @@ pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Pr
                         last_manifest = move rep.manifest
                         handler.files = load_output_snapshot(out_dir)
                         handler.last_error = .None
-                        let kind = if rep.css_only { "css" } else { "full" }
-                        let payload = "{\"kind\":\"$kind\",\"rendered\":${rep.pages_rendered}}"
+                        let payload = format_reload_sse_payload(rep.css_only, rep.pages_rendered, rep.css_urls.view_of())
                         let pushed = broadcast_sse(mut reactor, transport, mut handler, "reload", eid, payload, make_now().ms)
                         println_out("marrow rebuilt ${rep.pages_rendered} pages (skipped ${rep.pages_skipped}) in ${rep.elapsed_ms}ms -> notified $pushed client(s)")
                     }

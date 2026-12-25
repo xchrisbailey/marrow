@@ -584,3 +584,91 @@ section = "posts"
         assert rep2.image_cache_hits >= 3u64
     }
 }
+
+test "phase F: marrow check and --strict detect broken internal hrefs, missing imgs, and bad #fragments" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/pf/content/posts")?
+        std.sys.Fs.make_dir_all("/pf/layouts")?
+        std.sys.Fs.make_dir_all("/pf/assets/styles")?
+        std.sys.write_text("/pf/marrow.toml", "[site]\ntitle = \"CheckSite\"\nurl = \"https://check.test/\"\n")?
+        std.sys.write_text("/pf/layouts/html.hbs", "<!doctype html><html><head><marrow:style src=\"styles/app.css\" /></head><body>{{{ $$page.content }}}</body></html>")?
+        std.sys.write_text("/pf/assets/styles/app.css", "body { margin: 0; }\n")?
+        std.sys.write_text("/pf/content/posts/good.md", "---\ntitle: Good\n---\n\n## Intro\n\nValid content.\n")?
+        std.sys.write_text("/pf/content/index.hbs", """
+---
+title: Home
+---
+<h1 id="top">Home</h1>
+<a href="/posts/good/">Good Post</a>
+<a href="/posts/good/#intro">Good Fragment</a>
+<a href="#top">Same-page Fragment</a>
+<a href="https://example.com/external">External</a>
+<pre><code><a href="/ignored-in-code/">Code Example</a></code></pre>
+""")?
+
+        // Clean site passes check_site and strict build
+        let ok_rep = check_site(BuildOptions { root: "/pf", today_override: "2026-12-24" })?
+        assert ok_rep.pages_checked == 2u64
+        assert ok_rep.links_checked == 3u64
+        assert ok_rep.broken.is_empty()
+
+        let strict_ok = build_site(BuildOptions { root: "/pf", strict: true, today_override: "2026-12-24" })?
+        assert strict_ok.pages_rendered == 2u64
+        assert strict_ok.css_urls.len() == 1u64
+        assert strict_ok.css_urls[0].starts_with("/app.")
+
+        // Introduce 3 broken references: missing route, missing img, and nonexistent #fragment
+        std.sys.write_text("/pf/content/index.hbs", """
+---
+title: Home
+---
+<h1 id="top">Home</h1>
+<a href="/does-not-exist/">Broken Route</a>
+<a href="/posts/good/#missing-heading">Broken Cross Fragment</a>
+<a href="#nope">Broken Local Fragment</a>
+<img src="/missing-pic.png" alt="Missing" />
+""")?
+        let bad_rep = check_site(BuildOptions { root: "/pf", today_override: "2026-12-24" })?
+        assert bad_rep.broken.len() == 4u64
+        let saw_route = false
+        let saw_img = false
+        let saw_frag = false
+        for b in bad_rep.broken {
+            assert b.source_page == "/"
+            if b.kind == "href" && b.target == "/does-not-exist/" { saw_route = true }
+            if b.kind == "img" && b.target == "/missing-pic.png" { saw_img = true }
+            if b.kind == "fragment" && b.target == "/posts/good/#missing-heading" { saw_frag = true }
+        }
+        assert saw_route && saw_img && saw_frag
+
+        // --strict fails build cleanly with [strict] stage
+        let strict_failed = try {
+            let _ = build_site(BuildOptions { root: "/pf", strict: true, today_override: "2026-12-24" })?
+            false
+        } catch {
+            BuildError { stage, message } => stage == "strict" && message.contains("/does-not-exist/")
+        }
+        assert strict_failed
+    }
+}
+
+test "phase F: incremental css-only rebuild returns updated css_urls for hot-swap" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        setup_mem_site()?
+        let opts = BuildOptions { root: "/ws", dev_mode: true, today_override: "2026-12-24" }
+        let r1 = build_site(opts)?
+        assert r1.css_urls.len() == 1u64
+        let old_css = r1.css_urls[0].clone()
+
+        std.sys.write_text("/ws/assets/styles/tokens.css", ":root { --bg: #333; }\n")?
+        let ch: Vec<str> = ["/ws/assets/styles/tokens.css"]
+        let r2 = build_incremental(opts, r1.manifest, ch.view_of())?
+        assert r2.css_only
+        assert r2.css_urls.len() == 1u64
+        assert r2.css_urls[0] != old_css
+        assert r2.css_urls[0].starts_with("/app.")
+        assert r2.css_urls[0].ends_with(".css")
+        assert DEV_RELOAD_SCRIPT.contains("d.kind==='css'")
+        assert DEV_RELOAD_SCRIPT.contains("swapCss(d.urls)")
+    }
+}

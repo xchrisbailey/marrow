@@ -123,3 +123,20 @@ test "loopback http serving and live sse broadcast over real reactor" {
         assert ev_str.contains("{\"kind\":\"full\"}")
     }
 }
+
+test "format_reload_sse_payload emits css hot-swap urls or full reload json" {
+    let urls: Vec<str> = ["/app.deadbeef.css", "/guide.12345678.css"]
+    let css_json = format_reload_sse_payload(true, 3u64, urls.view_of())
+    let parsed = marrow.value.parse_json(css_json)?
+    assert parsed.get("kind") == .Some(marrow.value.from_str("css"))
+    assert parsed.get("rendered") == .Some(marrow.value.from_int(3))
+    let p_urls = parsed.get("urls") ?? marrow.value.null()
+    assert p_urls.len() == 2u64
+    assert p_urls.index_at(0) == .Some(marrow.value.from_str("/app.deadbeef.css"))
+
+    let empty: Vec<str> = []
+    let full_json = format_reload_sse_payload(false, 1u64, empty.view_of())
+    let parsed_full = marrow.value.parse_json(full_json)?
+    assert parsed_full.get("kind") == .Some(marrow.value.from_str("full"))
+    assert parsed_full.get("urls") is .None
+}
