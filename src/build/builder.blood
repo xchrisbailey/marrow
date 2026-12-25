@@ -113,6 +113,64 @@ priv fn push_unique(mut list: Vec<str>, mut seen: Set<str>, item: str) {
     }
 }
 
+priv fn remove_stale_output(out_dir: str, rel: str) -> bool needs { std.sys.Fs } {
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("..") {
+        return false
+    }
+    let old_full = std.path.join(out_dir, rel)
+    let removed = try {
+        if std.sys.Fs.exists(old_full)? {
+            std.sys.Fs.remove(old_full)?
+            true
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let cur_dir_rel = marrow.util.dirname_of(rel)
+    while !cur_dir_rel.is_empty() && cur_dir_rel != "." && !cur_dir_rel.starts_with("/") && !cur_dir_rel.contains("..") {
+        let dir_full = std.path.join(out_dir, cur_dir_rel)
+        let is_empty = try {
+            let ents = std.sys.Fs.list(dir_full)?
+            ents.is_empty()
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !is_empty {
+            break
+        }
+        let dir_removed = try {
+            std.sys.Fs.remove(dir_full)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !dir_removed {
+            break
+        }
+        cur_dir_rel = marrow.util.dirname_of(cur_dir_rel)
+    }
+    removed
+}
+
+priv fn prune_output_and_compressed(
+    out_dir: str,
+    rel: str,
+    reg_outputs: Set<str>,
+    mut pruned: Set<str>,
+    mut stale_removed: u64,
+) needs { std.sys.Fs } {
+    for cand in [rel.clone(), "$rel.gz", "$rel.zst"] {
+        if !reg_outputs.contains(cand) && !pruned.contains(cand) {
+            pruned.insert(cand.clone())
+            if remove_stale_output(out_dir, cand) {
+                stale_removed += 1u64
+            }
+        }
+    }
+}
+
 
 priv fn copy_static_rec(src_dir: str, out_dir: str, rel_prefix: str, mut outputs: Set<str>, mut count: u64) needs { std.sys.Fs } fails { BuildError } {
     let entries = try {
@@ -421,6 +479,7 @@ priv fn run_build_core(
     let rebuild_feeds = true
     let css_only = false
     let prev_records_by_url: Map<str, marrow.graph.PageRecord> = Map.new()
+    let prev_page_records: Vec<marrow.graph.PageRecord> = []
     let prev_outputs: Vec<str> = []
 
     if !opts.clean {
@@ -436,6 +495,7 @@ priv fn run_build_core(
                     dirty_urls = move plan.dirty_urls
                     rebuild_feeds = plan.rebuild_feeds
                     css_only = plan.css_only
+                    prev_page_records = move pm.pages
                 }
             } else {
                 prev_outputs = move pm.outputs
@@ -812,24 +872,41 @@ priv fn run_build_core(
     }
     }
 
-    // 8. Prune stale outputs on full rebuilds
+    // 8. Prune stale outputs
     let stale_removed = 0u64
+    let pruned: Set<str> = Set.new()
     if !use_incremental {
         for old_rel in prev_outputs {
             if !reg.outputs.contains(old_rel) {
-                let old_full = std.path.join(out_dir, old_rel)
-                let ok = try {
-                    if std.sys.Fs.exists(old_full)? {
-                        std.sys.Fs.remove(old_full)?
-                        true
-                    } else {
-                        false
-                    }
-                } catch {
-                    std.sys.IoError { .. } => false
-                }
-                if ok {
+                if remove_stale_output(out_dir, old_rel) {
                     stale_removed += 1u64
+                }
+            }
+        }
+    } else {
+        let prev_outputs_set: Set<str> = Set.new()
+        for old_rel in prev_outputs {
+            prev_outputs_set.insert(old_rel.clone())
+        }
+        for prev_rec in prev_page_records {
+            if !reg.outputs.contains(prev_rec.out_rel) {
+                prune_output_and_compressed(out_dir, prev_rec.out_rel, reg.outputs, mut pruned, mut stale_removed)
+                if !prev_rec.source_path.is_empty() && !prev_rec.source_path.starts_with("<") && !prev_rec.asset_deps.is_empty() {
+                    let src_dir = marrow.util.dirname_of(prev_rec.source_path)
+                    let page_out_dir = marrow.util.dirname_of(prev_rec.out_rel)
+                    if !src_dir.is_empty() {
+                        let src_prefix = "$src_dir/"
+                        for dep in prev_rec.asset_deps {
+                            if dep.starts_with(src_prefix) {
+                                let rel_v: view str = dep[src_prefix.len()..dep.len()]
+                                let rel_name = rel_v.to_owned()
+                                let copy_rel = if page_out_dir.is_empty() { move rel_name } else { "$page_out_dir/$rel_name" }
+                                if !reg.outputs.contains(copy_rel) && prev_outputs_set.contains(copy_rel) {
+                                    prune_output_and_compressed(out_dir, copy_rel, reg.outputs, mut pruned, mut stale_removed)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -842,7 +919,9 @@ priv fn run_build_core(
     // Preserve previous outputs during incremental builds so untouched assets stay tracked
     if use_incremental {
         for old_rel in prev_outputs {
-            reg.outputs.insert(old_rel.clone())
+            if !pruned.contains(old_rel) {
+                reg.outputs.insert(old_rel.clone())
+            }
         }
     }
     for o in reg.outputs.items_view() {
