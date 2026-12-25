@@ -157,7 +157,11 @@ priv fn finalize_and_write_page(
         }
     }
 
-    let fm_hash = marrow.util.hash_str_hex8(page.raw_frontmatter)
+    let fm_hash = if !page.frontmatter_hash.is_empty() {
+        page.frontmatter_hash.clone()
+    } else {
+        marrow.util.hash_str_hex8(page.raw_frontmatter)
+    }
     let rec = marrow.graph.PageRecord {
         source_path: page.source_path.clone(),
         out_rel: page.out_rel.clone(),

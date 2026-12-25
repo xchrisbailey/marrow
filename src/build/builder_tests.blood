@@ -1135,3 +1135,40 @@ test "phase 1: parallel output writes with and without directives are determinis
         assert o_pool[i] == o_det[i]
     }
 }
+
+test "phase 2: gated markdown disk cache skips plain posts and caches expensive docs" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/mc/content/posts")?
+        std.sys.Fs.make_dir_all("/mc/layouts/posts")?
+        std.sys.write_text("/mc/marrow.toml", "[site]\ntitle = \"CacheGate\"\nurl = \"https://mc.test/\"\n")?
+        std.sys.write_text("/mc/layouts/html.hbs", "<!doctype html><html><body>{{{ $$page.content }}}</body></html>")?
+        std.sys.write_text("/mc/layouts/posts/single.hbs", "<article data-wc=\"{{ $$page.word_count }}\" data-rt=\"{{ $$page.reading_time }}\" data-sum=\"{{ $$page.summary }}\">{{#each $$page.toc as h}}<a href=\"#{{ h.id }}\">{{ h.text }}</a>{{/each}}{{{ $$page.content }}}</article>")?
+
+        // Ordinary post with code highlight and currency ($5 / $10) -> must NOT disk cache
+        let d = "$"
+        std.sys.write_text("/mc/content/posts/plain.md", "---\ntitle: Plain\ndate: 2026-12-01\n---\n\n## Alpha\n\nCosts ${d}5 or ${d}10 today.\n\n```rust\nlet x = 1;\n```\n")?
+
+        let opts = BuildOptions { root: "/mc", today_override: "2026-12-25" }
+        let r1 = build_site(opts)?
+        assert r1.pages_rendered == 1u64
+        let has_md_dir = std.sys.Fs.exists("/mc/.marrow/cache/markdown")?
+        if has_md_dir {
+            let entries = std.sys.Fs.list("/mc/.marrow/cache/markdown")?
+            assert entries.is_empty()
+        }
+        // Metadata and body_hash still populated identically
+        assert !r1.manifest.pages[0].body_hash.is_empty()
+        let plain_html = std.sys.Fs.read_text("/mc/public/posts/plain/index.html")?
+        assert plain_html.contains("href=\"#alpha\">Alpha</a>")
+        assert plain_html.contains("data-rt=\"1\"")
+        assert plain_html.contains("tok-keyword")
+        assert plain_html.contains("data-sum=\"Costs ${d}5 or ${d}10 today.\"")
+
+        // Adding a display math post triggers disk cache for that expensive doc only
+        std.sys.write_text("/mc/content/posts/math.md", "---\ntitle: Math\ndate: 2026-12-02\n---\n\n## Formula\n\n${d}${d}\\frac{a}{b}${d}${d}\n")?
+        let r2 = build_site(opts)?
+        assert r2.pages_rendered == 2u64
+        let entries2 = std.sys.Fs.list("/mc/.marrow/cache/markdown")?
+        assert entries2.len() == 1u64
+    }
+}

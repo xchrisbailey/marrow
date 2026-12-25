@@ -50,6 +50,8 @@ pub struct PageEntry {
     pub body: str
     pub raw_frontmatter: str
     pub body_start_line: u64
+    pub body_hash: str = ""
+    pub frontmatter_hash: str = ""
     pub toc: Vec<marrow.markdown.TocEntry> = []
     pub word_count: u64 = 0u64
     pub reading_time: u64 = 0u64

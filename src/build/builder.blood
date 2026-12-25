@@ -194,7 +194,7 @@ priv fn run_build_core(
 
     let pre_md_by_url: Map<str, marrow.markdown.MarkdownResult> = Map.new()
     let md_miss_indices: Vec<u64> = []
-    let md_miss_hashes: Vec<str> = []
+    let md_miss_should_cache: Vec<bool> = []
 
     for i in 0u64..routes.pages.len() {
         if routes.pages[i].kind != .Markdown {
@@ -206,23 +206,28 @@ priv fn run_build_core(
             routes.pages[i].reading_time = marrow.markdown.reading_time_minutes(wc)
             continue
         }
-        let bhash = marrow.util.hash_str_hex8(routes.pages[i].body)
-        match marrow.markdown.load_md_cache(reg.cache_dir, bhash, md_opts) {
-            .Some(cached) => {
-                routes.pages[i].toc = cached.toc.clone()
-                routes.pages[i].word_count = cached.word_count
-                routes.pages[i].reading_time = cached.reading_time
-                routes.pages[i].excerpt = cached.excerpt.clone()
-                if routes.pages[i].summary.is_empty() {
-                    routes.pages[i].summary = cached.excerpt.clone()
+        if routes.pages[i].body_hash.is_empty() {
+            routes.pages[i].body_hash = marrow.util.hash_str_hex8(routes.pages[i].body)
+        }
+        let cacheable = marrow.markdown.should_disk_cache(routes.pages[i].body, md_opts)
+        if cacheable {
+            match marrow.markdown.load_md_cache(reg.cache_dir, routes.pages[i].body_hash, md_opts) {
+                .Some(cached) => {
+                    routes.pages[i].toc = cached.toc.clone()
+                    routes.pages[i].word_count = cached.word_count
+                    routes.pages[i].reading_time = cached.reading_time
+                    routes.pages[i].excerpt = cached.excerpt.clone()
+                    if routes.pages[i].summary.is_empty() {
+                        routes.pages[i].summary = cached.excerpt.clone()
+                    }
+                    pre_md_by_url.insert(routes.pages[i].url_path.clone(), move cached)
+                    continue
                 }
-                pre_md_by_url.insert(routes.pages[i].url_path.clone(), move cached)
-            }
-            .None => {
-                md_miss_indices.push(i)
-                md_miss_hashes.push(move bhash)
+                .None => {}
             }
         }
+        md_miss_indices.push(i)
+        md_miss_should_cache.push(cacheable)
     }
 
     if !md_miss_indices.is_empty() {
@@ -237,10 +242,13 @@ priv fn run_build_core(
             }
             move seq
         }
-        for mi in 0u64..md_miss_indices.len() {
+        let mi = 0u64
+        for res in move md_outs {
             let p_idx = md_miss_indices[mi]
-            let res = md_outs[mi].clone()
-            marrow.markdown.save_md_cache(reg.cache_dir, md_miss_hashes[mi], md_opts, res)
+            if md_miss_should_cache[mi] {
+                marrow.markdown.save_md_cache(reg.cache_dir, routes.pages[p_idx].body_hash, md_opts, res)
+            }
+            mi += 1u64
             routes.pages[p_idx].toc = res.toc.clone()
             routes.pages[p_idx].word_count = res.word_count
             routes.pages[p_idx].reading_time = res.reading_time
@@ -327,7 +335,11 @@ priv fn run_build_core(
                 }
             }
         }
-        let body_hash = marrow.util.hash_str_hex8(page.body)
+        let body_hash = if !page.body_hash.is_empty() {
+            page.body_hash.clone()
+        } else {
+            marrow.util.hash_str_hex8(page.body)
+        }
         let cached_md: Option<marrow.markdown.MarkdownResult> = pre_md_by_url.remove(page.url_path)
         work_slots.push(ordered_slots.len())
         ordered_slots.push(.None)
@@ -337,6 +349,7 @@ priv fn run_build_core(
             cached_md: move cached_md,
         })
     }
+    let _ = move pre_md_by_url
 
     // Pre-create unique parent directories once so parallel workers only touch leaf dirs
     precreate_parent_dirs(out_dir, routes.pages.view_of(), work_items.view_of())?
@@ -369,7 +382,9 @@ priv fn run_build_core(
             fail be.clone()
         }
         if ro.md_to_cache is .Some(md_res) {
-            marrow.markdown.save_md_cache(reg.cache_dir, ro.body_hash, md_opts, md_res)
+            if marrow.markdown.should_disk_cache(routes.pages[ro.page_idx].body, md_opts) {
+                marrow.markdown.save_md_cache(reg.cache_dir, ro.body_hash, md_opts, md_res)
+            }
         }
     }
 
