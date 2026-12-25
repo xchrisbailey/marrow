@@ -277,6 +277,16 @@ priv fn preprocess_math(src: str) -> (str, Vec<MathSlot>) {
                     } else if c0 == fence_char {
                         in_fence = false
                         fence_char = 0u8
+                        while i < n {
+                            let ch = src.byte(i)
+                            out.push_byte(ch)
+                            i += 1u64
+                            if ch == '\n' {
+                                break
+                            }
+                        }
+                        at_line_start = true
+                        continue
                     }
                 }
             }

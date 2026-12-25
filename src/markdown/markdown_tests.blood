@@ -200,3 +200,13 @@ fn main() {
     let k3 = options_hash(MarkdownOptions { math: true, anchor_links: .Right })
     assert k1 != k2 && k1 != k3 && k2 != k3
 }
+
+test "regression: math and footnotes render after a fenced code block" {
+    let d = "$"
+    let src = "```rust\nlet x = 1;\n```\n\nInline ${d}E = mc^2${d} here.\n\n${d}${d}a + b${d}${d}\n\nNote[^after].\n\n[^after]: Works after fence.\n"
+    let html = render(src, MarkdownOptions {})
+    assert html.contains("class=\"math math-inline\"")
+    assert html.contains("class=\"math math-display\"")
+    assert html.contains("class=\"footnote-ref\"")
+    assert html.contains("Works after fence.")
+}
