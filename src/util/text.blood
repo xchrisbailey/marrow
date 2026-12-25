@@ -1,10 +1,15 @@
 namespace marrow.util
 
-pub fn html_escape_into(s: str, mut out: std.bytes.Bytes) {
+pub fn html_escape_range_into(s: str, start_idx: u64, end_idx: u64, mut out: std.bytes.Bytes) {
     let n = s.len()
-    let start = 0u64
-    let i = 0u64
-    while i < n {
+    let lo = if start_idx < n { start_idx } else { n }
+    let hi = if end_idx < n { end_idx } else { n }
+    if lo >= hi {
+        return
+    }
+    let start = lo
+    let i = lo
+    while i < hi {
         let b = s.byte(i)
         let rep = if b == '&' {
             "&amp;"
@@ -29,10 +34,14 @@ pub fn html_escape_into(s: str, mut out: std.bytes.Bytes) {
         }
         i += 1u64
     }
-    if start < n {
-        let seg: view str = s[start..n]
+    if start < hi {
+        let seg: view str = s[start..hi]
         out.push_str(seg)
     }
+}
+
+pub fn html_escape_into(s: str, mut out: std.bytes.Bytes) {
+    html_escape_range_into(s, 0u64, s.len(), mut out)
 }
 
 pub fn html_escape(s: str) -> str {

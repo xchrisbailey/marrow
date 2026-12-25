@@ -187,7 +187,7 @@ priv fn analyze_site_template_refs(
 
 priv fn run_build_core(
     opts: BuildOptions,
-    prev_manifest: Option<marrow.graph.BuildManifest>,
+    move prev_manifest: Option<marrow.graph.BuildManifest>,
     changed_paths: [str],
 ) -> BuildReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BuildError } {
     let timer = std.time.Timer.start()
@@ -270,8 +270,18 @@ priv fn run_build_core(
         marrow.router.compute_section_neighbors(mut routes.pages)
     }
 
-    // 3. Pre-render non-shortcode Markdown pages (with disk cache + parallel misses)
-    // so TOC, word_count, reading_time, and auto-excerpt/summary populate $page, taxonomies, and pagination!
+    // 3. Analyze template references & taxonomies early so single-pass builds can fuse MD + template + write
+    let tpl_refs = analyze_site_template_refs(tpl_store, routes.pages.view_of())
+    let active_tax_cfgs = effective_taxonomies(cfg, tpl_store)
+    let needs_pre_md = tpl_refs.uses_pages
+        || tpl_refs.uses_sections
+        || tpl_refs.uses_tags
+        || tpl_refs.uses_taxonomies
+        || !active_tax_cfgs.is_empty()
+        || !cfg.feeds.is_empty()
+        || cfg.search_enabled
+        || has_paginated_pages(routes.pages.view_of(), cfg)
+
     let md_opts = marrow.markdown.MarkdownOptions {
         heading_ids: cfg.heading_ids,
         unsafe_html: cfg.unsafe_html,
@@ -283,76 +293,76 @@ priv fn run_build_core(
     let reg = marrow.assets.new_registry(opts.root, cfg)
 
     let pre_md_by_url: Map<str, marrow.markdown.MarkdownResult> = Map.new()
-    let md_miss_indices: Vec<u64> = []
-    let md_miss_should_cache: Vec<bool> = []
+    if needs_pre_md {
+        let md_miss_indices: Vec<u64> = []
+        let md_miss_should_cache: Vec<bool> = []
 
-    for i in 0u64..routes.pages.len() {
-        if routes.pages[i].kind != .Markdown {
-            continue
-        }
-        if routes.pages[i].body.contains("{{<") {
-            let wc = marrow.markdown.count_words_plain(routes.pages[i].body)
-            routes.pages[i].word_count = wc
-            routes.pages[i].reading_time = marrow.markdown.reading_time_minutes(wc)
-            continue
-        }
-        if routes.pages[i].body_hash.is_empty() {
-            routes.pages[i].body_hash = marrow.util.hash_str_hex8(routes.pages[i].body)
-        }
-        let cacheable = marrow.markdown.should_disk_cache(routes.pages[i].body, md_opts)
-        if cacheable {
-            match marrow.markdown.load_md_cache(reg.cache_dir, routes.pages[i].body_hash, md_opts) {
-                .Some(cached) => {
-                    routes.pages[i].toc = cached.toc.clone()
-                    routes.pages[i].word_count = cached.word_count
-                    routes.pages[i].reading_time = cached.reading_time
-                    routes.pages[i].excerpt = cached.excerpt.clone()
-                    if routes.pages[i].summary.is_empty() {
-                        routes.pages[i].summary = cached.excerpt.clone()
+        for i in 0u64..routes.pages.len() {
+            if routes.pages[i].kind != .Markdown {
+                continue
+            }
+            if routes.pages[i].body.contains("{{<") {
+                let wc = marrow.markdown.count_words_plain(routes.pages[i].body)
+                routes.pages[i].word_count = wc
+                routes.pages[i].reading_time = marrow.markdown.reading_time_minutes(wc)
+                continue
+            }
+            if routes.pages[i].body_hash.is_empty() {
+                routes.pages[i].body_hash = marrow.util.hash_str_hex8(routes.pages[i].body)
+            }
+            let cacheable = marrow.markdown.should_disk_cache(routes.pages[i].body, md_opts)
+            if cacheable {
+                match marrow.markdown.load_md_cache(reg.cache_dir, routes.pages[i].body_hash, md_opts) {
+                    .Some(cached) => {
+                        routes.pages[i].toc = cached.toc.clone()
+                        routes.pages[i].word_count = cached.word_count
+                        routes.pages[i].reading_time = cached.reading_time
+                        routes.pages[i].excerpt = cached.excerpt.clone()
+                        if routes.pages[i].summary.is_empty() {
+                            routes.pages[i].summary = cached.excerpt.clone()
+                        }
+                        pre_md_by_url.insert(routes.pages[i].url_path.clone(), move cached)
+                        continue
                     }
-                    pre_md_by_url.insert(routes.pages[i].url_path.clone(), move cached)
-                    continue
+                    .None => {}
                 }
-                .None => {}
+            }
+            md_miss_indices.push(i)
+            md_miss_should_cache.push(cacheable)
+        }
+
+        if !md_miss_indices.is_empty() {
+            let md_outs: Vec<marrow.markdown.MarkdownResult> = if md_miss_indices.len() >= 4u64 {
+                std.tasks.par_map(md_miss_indices.view_of()) { p_idx =>
+                    marrow.markdown.render_full(routes.pages[p_idx].body, md_opts)
+                }
+            } else {
+                let seq: Vec<marrow.markdown.MarkdownResult> = Vec.with_capacity(md_miss_indices.len())
+                for p_idx in md_miss_indices {
+                    seq.push(marrow.markdown.render_full(routes.pages[p_idx].body, md_opts))
+                }
+                move seq
+            }
+            let mi = 0u64
+            for res in move md_outs {
+                let p_idx = md_miss_indices[mi]
+                if md_miss_should_cache[mi] {
+                    marrow.markdown.save_md_cache(reg.cache_dir, routes.pages[p_idx].body_hash, md_opts, res)
+                }
+                mi += 1u64
+                routes.pages[p_idx].toc = res.toc.clone()
+                routes.pages[p_idx].word_count = res.word_count
+                routes.pages[p_idx].reading_time = res.reading_time
+                routes.pages[p_idx].excerpt = res.excerpt.clone()
+                if routes.pages[p_idx].summary.is_empty() {
+                    routes.pages[p_idx].summary = res.excerpt.clone()
+                }
+                pre_md_by_url.insert(routes.pages[p_idx].url_path.clone(), move res)
             }
         }
-        md_miss_indices.push(i)
-        md_miss_should_cache.push(cacheable)
     }
 
-    if !md_miss_indices.is_empty() {
-        let md_outs: Vec<marrow.markdown.MarkdownResult> = if md_miss_indices.len() >= 4u64 {
-            std.tasks.par_map(md_miss_indices.view_of()) { p_idx =>
-                marrow.markdown.render_full(routes.pages[p_idx].body, md_opts)
-            }
-        } else {
-            let seq: Vec<marrow.markdown.MarkdownResult> = Vec.with_capacity(md_miss_indices.len())
-            for p_idx in md_miss_indices {
-                seq.push(marrow.markdown.render_full(routes.pages[p_idx].body, md_opts))
-            }
-            move seq
-        }
-        let mi = 0u64
-        for res in move md_outs {
-            let p_idx = md_miss_indices[mi]
-            if md_miss_should_cache[mi] {
-                marrow.markdown.save_md_cache(reg.cache_dir, routes.pages[p_idx].body_hash, md_opts, res)
-            }
-            mi += 1u64
-            routes.pages[p_idx].toc = res.toc.clone()
-            routes.pages[p_idx].word_count = res.word_count
-            routes.pages[p_idx].reading_time = res.reading_time
-            routes.pages[p_idx].excerpt = res.excerpt.clone()
-            if routes.pages[p_idx].summary.is_empty() {
-                routes.pages[p_idx].summary = res.excerpt.clone()
-            }
-            pre_md_by_url.insert(routes.pages[p_idx].url_path.clone(), move res)
-        }
-    }
-
-    // 3b. Analyze template references, compute series & (demand-driven) related content,
-    // auto-generate index-based taxonomy pages, and pagination
-    let tpl_refs = analyze_site_template_refs(tpl_store, routes.pages.view_of())
+    // 3b. Compute series & (demand-driven) related content, index-based taxonomy pages, and pagination
     marrow.router.compute_series_and_related_opts(mut routes.pages, cfg, tpl_refs.uses_related)
     append_taxonomy_pages_with_refs(mut routes.pages, cfg, tpl_store, tpl_refs)
     routes.pages = expand_paginated_pages(move routes.pages, cfg)
@@ -366,12 +376,12 @@ priv fn run_build_core(
     let prev_outputs: Vec<str> = []
 
     if !opts.clean {
-        if prev_manifest is .Some(pm) {
-            prev_outputs = pm.outputs.clone()
-            for r in pm.pages {
-                prev_records_by_url.insert(r.url_path.clone(), r.clone())
-            }
+        if move prev_manifest is .Some(pm) {
             if !changed_paths.is_empty() {
+                prev_outputs = pm.outputs.clone()
+                for r in pm.pages {
+                    prev_records_by_url.insert(r.url_path.clone(), r.clone())
+                }
                 let plan = marrow.graph.plan_incremental(pm, changed_paths, routes.pages.view_of(), opts.root, cfg_hash)
                 if !plan.full_rebuild {
                     use_incremental = true
@@ -379,12 +389,16 @@ priv fn run_build_core(
                     rebuild_feeds = plan.rebuild_feeds
                     css_only = plan.css_only
                 }
+            } else {
+                prev_outputs = move pm.outputs
+                for r in move pm.pages {
+                    prev_records_by_url.insert(r.url_path.clone(), move r)
+                }
             }
         }
     }
 
     // 4. Build shared template globals ONCE (demand-driven so unreferenced collections cost 0 allocations)
-    let active_tax_cfgs = effective_taxonomies(cfg, tpl_store)
     let col_demand = marrow.router.CollectionDemand {
         pages: tpl_refs.uses_pages,
         sections: tpl_refs.uses_sections,
@@ -454,6 +468,7 @@ priv fn run_build_core(
 
     let write_ctx = PageWriteCtx {
         out_dir: out_dir.clone(),
+        cache_dir: reg.cache_dir.clone(),
         minify: cfg.minify,
         dev_mode: opts.dev_mode,
         search_enabled: cfg.search_enabled,

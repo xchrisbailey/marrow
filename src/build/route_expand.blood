@@ -478,20 +478,22 @@ priv fn effective_paginate_by(p: marrow.router.PageEntry, cfg: marrow.config.Con
     }
 }
 
+pub fn has_paginated_pages(pages: [marrow.router.PageEntry], cfg: marrow.config.Config) -> bool {
+    for p in pages {
+        if effective_paginate_by(p, cfg) > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
 /// Splits paginated pages (via frontmatter `paginate_by` or config `[pagination]`) into
 /// `/<section>/`, `/<section>/page/2/`, ... exposing `$$paginator.{items, page, total_pages, total_items, prev_url, next_url}`.
 pub fn expand_paginated_pages(
     move pages: Vec<marrow.router.PageEntry>,
     cfg: marrow.config.Config,
 ) -> Vec<marrow.router.PageEntry> {
-    let any_paginated = for p in pages {
-        if effective_paginate_by(p, cfg) > 0u64 {
-            break true
-        }
-    } else {
-        false
-    }
-    if !any_paginated {
+    if !has_paginated_pages(pages.view_of(), cfg) {
         return pages
     }
 

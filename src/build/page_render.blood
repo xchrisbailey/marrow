@@ -38,6 +38,7 @@ struct PageRenderWork {
 
 struct PageWriteCtx {
     out_dir: str
+    cache_dir: str
     minify: bool
     dev_mode: bool
     search_enabled: bool
@@ -375,9 +376,29 @@ priv fn render_page_pure(
                         .Err(be) => .Err(move be)
                     }
                 } else {
-                    let md_res = marrow.markdown.render_full(page.body, md_opts)
+                    let cacheable = marrow.markdown.should_disk_cache(page.body, md_opts)
+                    let cached_opt: Option<marrow.markdown.MarkdownResult> = if cacheable && !write_ctx.cache_dir.is_empty() {
+                        marrow.markdown.load_md_cache(write_ctx.cache_dir, work.body_hash, md_opts)
+                    } else {
+                        .None
+                    }
+                    let from_cache = cached_opt.is_some()
+                    let md_res = match move cached_opt {
+                        .Some(c) => move c
+                        .None => marrow.markdown.render_full(page.body, md_opts)
+                    }
+                    locals.page.set("toc", marrow.markdown.toc_to_value(md_res.toc.view_of()))
+                    locals.page.set("word_count", marrow.value.from_int(md_res.word_count.to_i64()))
+                    locals.page.set("reading_time", marrow.value.from_int(md_res.reading_time.to_i64()))
+                    locals.page.set("excerpt", marrow.value.from_str(md_res.excerpt.clone()))
+                    if page.summary.is_empty() {
+                        locals.page.set("summary", marrow.value.from_str(md_res.excerpt.clone()))
+                        locals.page.set("description", marrow.value.from_str(md_res.excerpt.clone()))
+                    }
                     let html_str = md_res.html.clone()
-                    md_to_cache = .Some(move md_res)
+                    if cacheable && !from_cache {
+                        md_to_cache = .Some(move md_res)
+                    }
                     .Ok(move html_str)
                 }
             }
