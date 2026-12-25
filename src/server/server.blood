@@ -541,3 +541,72 @@ pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Pr
 
     0u8
 }
+
+/// Watches project files and triggers incremental rebuilds without starting an HTTP server.
+pub fn watch_build(opts: marrow.builder.BuildOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ServerError } {
+    let cfg = try {
+        marrow.config.load(opts.root)?
+    } catch {
+        e => fail ServerError { message: e.format() }
+    }
+    let initial = try {
+        marrow.builder.build_site(opts)?
+    } catch {
+        e => fail ServerError { message: "initial build failed: ${e.format()}" }
+    }
+    let last_manifest = initial.manifest
+    println_out("marrow built ${initial.pages_rendered} pages, ${initial.feeds_written} feeds, ${initial.assets_emitted} assets in ${initial.elapsed_ms}ms")
+    println_out("marrow watching ${opts.root} for changes (Ctrl-C to stop)")
+
+    let wcfg = watch.Config {
+        ignore: [cfg.out_dir.clone(), ".marrow", ".git", "node_modules"],
+        coalesce_ms: 50u64,
+        gitignore: true,
+    }
+    let watcher = try {
+        watch.Watch.open(move wcfg)?
+    } catch {
+        std.sys.IoError { .. } => fail ServerError { message: "failed to open file watcher" }
+    }
+    defer {
+        watcher.close()
+    }
+    let _ = watcher.attach(opts.root)
+
+    let events: Vec<watch.Event> = []
+    while true {
+        events.clear()
+        let count = try {
+            watcher.next_batch(mut events, 100u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if count > 0u64 {
+            let changed: Vec<str> = []
+            let seen: Set<str> = Set.new()
+            for ev in events {
+                if !seen.contains(ev.path) {
+                    seen.insert(ev.path.clone())
+                    changed.push(ev.path.clone())
+                }
+            }
+            if !changed.is_empty() {
+                let rebuild_res: Result<marrow.builder.BuildReport, marrow.builder.BuildError> = try {
+                    .Ok(marrow.builder.build_incremental(opts, last_manifest, changed.view_of())?)
+                } catch {
+                    be => .Err(be)
+                }
+                match move rebuild_res {
+                    .Ok(rep) => {
+                        last_manifest = move rep.manifest
+                        println_out("marrow rebuilt ${rep.pages_rendered} pages (skipped ${rep.pages_skipped}) in ${rep.elapsed_ms}ms")
+                    }
+                    .Err(be) => {
+                        std.sys.Stdio.eprintln("rebuild error: ${be.format()}")
+                    }
+                }
+            }
+        }
+    }
+    0u8
+}

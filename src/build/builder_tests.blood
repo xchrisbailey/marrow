@@ -1362,3 +1362,40 @@ test "qol phase 1: init templates (blog, docs), non-empty guard, new flags, and 
         assert nd_text.contains("Keep body verbatim.\n")
     }
 }
+
+test "qol phase 3: inspect_routes filters sections/drafts and build collect_stats reports sizes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let _ = marrow.scaffold.init_site_with_opts(marrow.scaffold.InitOptions {
+            dir: "/s3",
+            template: .Blog,
+            today_override: "2026-12-25",
+        })?
+        let _ = marrow.scaffold.new_content_detailed(marrow.scaffold.NewOptions {
+            root: "/s3",
+            target: "posts/secret",
+            today_override: "2026-12-25",
+        })?
+
+        let pub_routes = inspect_routes("/s3", false, "")?
+        let posts_only = inspect_routes("/s3", false, "posts")?
+        let with_drafts = inspect_routes("/s3", true, "posts")?
+        assert pub_routes.routes.len() > posts_only.routes.len()
+        assert with_drafts.routes.len() == posts_only.routes.len() + 1u64
+        for r in posts_only.routes {
+            assert r.section == "posts"
+            assert !r.layout_chain.is_empty()
+        }
+
+        let rep = build_site(BuildOptions {
+            root: "/s3",
+            collect_stats: true,
+            today_override: "2026-12-25",
+        })?
+        assert rep.total_output_bytes > 0u64
+        assert !rep.largest_outputs.is_empty()
+        assert rep.largest_outputs.len() <= 5u64
+        for i in 1u64..rep.largest_outputs.len() {
+            assert rep.largest_outputs[i - 1u64].bytes >= rep.largest_outputs[i].bytes
+        }
+    }
+}

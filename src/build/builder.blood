@@ -1,5 +1,39 @@
 namespace marrow.builder
 
+@derive(Copy)
+pub struct StageTimings {
+    pub config_ms: u64 = 0u64
+    pub discover_ms: u64 = 0u64
+    pub markdown_ms: u64 = 0u64
+    pub collections_ms: u64 = 0u64
+    pub render_write_ms: u64 = 0u64
+    pub feeds_ms: u64 = 0u64
+    pub manifest_ms: u64 = 0u64
+}
+
+pub struct OutputSizeEntry {
+    pub rel_path: str
+    pub bytes: u64
+}
+
+pub struct RouteInfo {
+    pub url_path: str
+    pub out_rel: str
+    pub source_path: str
+    pub rel_path: str
+    pub section: str
+    pub title: str
+    pub date: str
+    pub draft: bool
+    pub layout_chain: Vec<str>
+    pub tags: Vec<str>
+}
+
+pub struct RoutesReport {
+    pub routes: Vec<RouteInfo>
+    pub warnings: Vec<str> = []
+}
+
 pub struct BuildOptions {
     pub root: str
     pub out_dir_override: str = ""
@@ -9,6 +43,7 @@ pub struct BuildOptions {
     pub clean: bool = false
     pub dev_mode: bool = false
     pub strict: bool = false
+    pub collect_stats: bool = false
     pub today_override: str = ""
 }
 
@@ -25,6 +60,9 @@ pub struct BuildReport {
     pub css_only: bool
     pub css_urls: Vec<str> = []
     pub warnings: Vec<str> = []
+    pub stages: StageTimings = StageTimings {}
+    pub total_output_bytes: u64 = 0u64
+    pub largest_outputs: Vec<OutputSizeEntry> = []
     pub manifest: marrow.graph.BuildManifest
 }
 
@@ -192,8 +230,10 @@ priv fn run_build_core(
     changed_paths: [str],
 ) -> BuildReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BuildError } {
     let timer = std.time.Timer.start()
+    let stages = StageTimings {}
 
     // 1. Load and apply CLI overrides to config
+    let t_cfg = std.time.Timer.start()
     let cfg = try {
         marrow.config.load(opts.root)?
     } catch {
@@ -233,8 +273,10 @@ priv fn run_build_core(
 
     let cfg_hash = compute_config_hash(opts.root, opts)
     let today = marrow.util.today_utc_iso(opts.today_override)
+    stages.config_ms = t_cfg.elapsed_ms()
 
     // 2. Load data, routes, layouts & partials
+    let t_disc = std.time.Timer.start()
     let data_res = try {
         marrow.data.load_dir(opts.root)?
     } catch {
@@ -272,6 +314,8 @@ priv fn run_build_core(
     }
 
     // 3. Analyze template references & taxonomies early so single-pass builds can fuse MD + template + write
+    stages.discover_ms = t_disc.elapsed_ms()
+    let t_md = std.time.Timer.start()
     let tpl_refs = analyze_site_template_refs(tpl_store, routes.pages.view_of())
     let active_tax_cfgs = effective_taxonomies(cfg, tpl_store)
     let needs_pre_md = tpl_refs.uses_pages
@@ -364,6 +408,8 @@ priv fn run_build_core(
     }
 
     // 3b. Compute series & (demand-driven) related content, index-based taxonomy pages, and pagination
+    stages.markdown_ms = t_md.elapsed_ms()
+    let t_col = std.time.Timer.start()
     marrow.router.compute_series_and_related_opts(mut routes.pages, cfg, tpl_refs.uses_related)
     append_taxonomy_pages_with_refs(mut routes.pages, cfg, tpl_store, tpl_refs)
     routes.pages = expand_paginated_pages(move routes.pages, cfg)
@@ -426,6 +472,8 @@ priv fn run_build_core(
     }
 
     // 5. Prepare page render work (skipping unchanged incremental pages)
+    stages.collections_ms = t_col.elapsed_ms()
+    let t_rw = std.time.Timer.start()
     let pages_rendered = 0u64
     let pages_skipped = 0u64
     let ordered_slots: Vec<Option<marrow.graph.PageRecord>> = []
@@ -722,6 +770,8 @@ priv fn run_build_core(
     }
 
     // 6. Generate RSS / Atom feeds
+    stages.render_write_ms = t_rw.elapsed_ms()
+    let t_feeds = std.time.Timer.start()
     let feeds_written = 0u64
     for feed in cfg.feeds {
         let rel = if feed.path.starts_with("/") {
@@ -784,6 +834,8 @@ priv fn run_build_core(
     }
 
     // 9. Persist manifest
+    stages.feeds_ms = t_feeds.elapsed_ms()
+    let t_man = std.time.Timer.start()
     let out_list: Vec<str> = []
     // Preserve previous outputs during incremental builds so untouched assets stay tracked
     if use_incremental {
@@ -831,6 +883,38 @@ priv fn run_build_core(
         outputs: move out_list,
     }
     marrow.graph.save_manifest(opts.root, manifest)
+    stages.manifest_ms = t_man.elapsed_ms()
+
+    let total_output_bytes = 0u64
+    let largest_outputs: Vec<OutputSizeEntry> = []
+    if opts.collect_stats {
+        let all_sizes: Vec<OutputSizeEntry> = Vec.with_capacity(manifest.outputs.len())
+        for rel in manifest.outputs {
+            let full = std.path.join(out_dir, rel)
+            let sz_opt: Option<u64> = try {
+                .Some(std.sys.Fs.stat(full)?.len)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if sz_opt is .Some(sz) {
+                total_output_bytes += sz
+                all_sizes.push(OutputSizeEntry { rel_path: rel.clone(), bytes: sz })
+            }
+        }
+        all_sizes.sort_by { a, b =>
+            if a.bytes > b.bytes {
+                .Less
+            } else if a.bytes < b.bytes {
+                .Greater
+            } else {
+                marrow.util.cmp_str(a.rel_path, b.rel_path)
+            }
+        }
+        let top_n = if all_sizes.len() < 5u64 { all_sizes.len() } else { 5u64 }
+        for i in 0u64..top_n {
+            largest_outputs.push(all_sizes[i].clone())
+        }
+    }
 
     let elapsed_ms = timer.elapsed_ms()
     BuildReport {
@@ -846,7 +930,77 @@ priv fn run_build_core(
         css_only: css_only,
         css_urls: move css_urls,
         warnings: cfg.warnings.clone(),
+        stages: stages,
+        total_output_bytes: total_output_bytes,
+        largest_outputs: move largest_outputs,
         manifest: move manifest,
+    }
+}
+
+/// Resolves all routes (including `from_data`, taxonomies, pagination, and layout chains) without writing output files.
+pub fn inspect_routes(
+    root: str,
+    include_drafts: bool,
+    section_filter: str,
+) -> RoutesReport needs { std.sys.Fs, std.tasks.Tasks } fails { BuildError } {
+    let cfg = try {
+        marrow.config.load(root)?
+    } catch {
+        e => fail BuildError { stage: "config", message: e.format() }
+    }
+    let data_res = try {
+        marrow.data.load_dir(root)?
+    } catch {
+        e => fail BuildError { stage: "data", message: e.format() }
+    }
+    let routes = try {
+        marrow.router.discover_with_i18n(root, cfg.site.url, include_drafts || cfg.drafts, cfg.i18n)?
+    } catch {
+        e => fail BuildError { stage: "router", message: e.format() }
+    }
+    let tpl_store = try {
+        marrow.layouts.load_store(root)?
+    } catch {
+        e => fail BuildError { stage: "layouts", message: e.format() }
+    }
+    let has_from_data = for p in routes.pages {
+        if !p.from_data.is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_from_data {
+        routes.pages = expand_data_routes(move routes.pages, data_res.root, cfg.site.url, tpl_store.parsed_partials)?
+    }
+    let tpl_refs = analyze_site_template_refs(tpl_store, routes.pages.view_of())
+    append_taxonomy_pages_with_refs(mut routes.pages, cfg, tpl_store, tpl_refs)
+    routes.pages = expand_paginated_pages(move routes.pages, cfg)
+
+    let sec_trim = section_filter.trim()
+    let infos: Vec<RouteInfo> = Vec.with_capacity(routes.pages.len())
+    for p in routes.pages {
+        if !sec_trim.is_empty() && p.section != sec_trim {
+            continue
+        }
+        let lchain = marrow.layouts.resolve_chain(p, tpl_store.layouts)
+        infos.push(RouteInfo {
+            url_path: p.url_path.clone(),
+            out_rel: p.out_rel.clone(),
+            source_path: p.source_path.clone(),
+            rel_path: p.rel_path.clone(),
+            section: p.section.clone(),
+            title: p.title.clone(),
+            date: p.date.clone(),
+            draft: p.draft,
+            layout_chain: move lchain.chain,
+            tags: p.tags.clone(),
+        })
+    }
+    infos.sort_by { a, b => marrow.util.cmp_str(a.url_path, b.url_path) }
+    RoutesReport {
+        routes: move infos,
+        warnings: cfg.warnings.clone(),
     }
 }
 
