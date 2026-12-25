@@ -96,6 +96,10 @@ jobs:
           fi
           echo "Verified version: $src_ver"
 
+      - name: Fetch Blood packages
+        shell: bash
+        run: blood pkg fetch
+
       - name: Run check, tests, and lint
         shell: bash
         run: |
