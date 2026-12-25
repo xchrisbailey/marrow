@@ -419,3 +419,7 @@ blood lint src/
 ```
 
 See [AGENTS.md](AGENTS.md) for repository workflow conventions.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
