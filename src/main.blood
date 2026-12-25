@@ -141,6 +141,17 @@ pub enum Cli {
         @cli.Command(positional: true, help: "Shell name: bash, zsh, or fish")
         shell: str,
     },
+    /// Check for and install Marrow updates from GitHub Releases.
+    Update {
+        @cli.Command(long: "check", help: "Check for updates without installing (exit 0=current, 1=available, 2=error)")
+        check: bool,
+        @cli.Command(long: "version", help: "Install a specific version tag (e.g. v0.3.0)", default: "")
+        version: str,
+        @cli.Command(long: "force", help: "Reinstall even if already on the latest version")
+        force: bool,
+        @cli.Command(long: "json", help: "Emit update status as JSON")
+        json: bool,
+    },
     /// Scaffold a starter Marrow project directory.
     Init {
         @cli.Command(positional: true, help: "Target directory", default: ".")
@@ -316,6 +327,23 @@ priv fn check_report_to_json(report: marrow.checker.CheckReport) -> str {
         broken_vals.push(move bo)
     }
     obj.set("broken", marrow.value.from_list(move broken_vals))
+    marrow.value.to_json(obj)
+}
+
+priv fn update_report_to_json(rep: marrow.update.UpdateReport) -> str {
+    let obj = marrow.value.empty_obj()
+    obj.set("current_version", marrow.value.from_str(rep.current_version.clone()))
+    obj.set("latest_version", marrow.value.from_str(rep.latest_version.clone()))
+    obj.set("update_available", marrow.value.from_bool(rep.update_available))
+    obj.set("updated", marrow.value.from_bool(rep.updated))
+    obj.set("target", marrow.value.from_str(rep.target.clone()))
+    obj.set("install_path", marrow.value.from_str(rep.install_path.clone()))
+    obj.set("release_url", marrow.value.from_str(rep.release_url.clone()))
+    let comp_vals: Vec<marrow.value.Value> = Vec.with_capacity(rep.completions_refreshed.len())
+    for c in rep.completions_refreshed {
+        comp_vals.push(marrow.value.from_str(c.clone()))
+    }
+    obj.set("completions_refreshed", marrow.value.from_list(move comp_vals))
     marrow.value.to_json(obj)
 }
 
@@ -621,6 +649,58 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std
                     1u8
                 }
             }
+        }
+        .Update { check, version, force, json } => {
+            let uopts = marrow.update.UpdateOptions {
+                current_version: MARROW_VERSION,
+                target_version: version.clone(),
+                check_only: check,
+                force: force,
+            }
+            let rep = try {
+                marrow.update.run_update(uopts)?
+            } catch {
+                e => {
+                    if json {
+                        let eo = marrow.value.empty_obj()
+                        eo.set("ok", marrow.value.from_bool(false))
+                        eo.set("error", marrow.value.from_str(e.format()))
+                        println_out(marrow.value.to_json(eo))
+                    } else {
+                        let prefix = marrow.util.style_red("error:", color_err)
+                        std.sys.Stdio.eprintln("$prefix ${e.format()}")
+                    }
+                    return if check { 2u8 } else { 1u8 }
+                }
+            }
+            if json {
+                println_out(update_report_to_json(rep))
+                return if check && rep.update_available { 1u8 } else { 0u8 }
+            }
+            if check {
+                if rep.update_available {
+                    let lbl = marrow.util.style_yellow("update available:", color_out)
+                    println_out("$lbl ${rep.current_version} -> ${rep.latest_version}")
+                    if !rep.release_url.is_empty() {
+                        println_out("  ${rep.release_url}")
+                    }
+                    return 1u8
+                }
+                let lbl = marrow.util.style_green("up to date:", color_out)
+                println_out("$lbl marrow ${rep.current_version}")
+                return 0u8
+            }
+            if !rep.updated {
+                let lbl = marrow.util.style_green("up to date:", color_out)
+                println_out("$lbl marrow ${rep.current_version}")
+                return 0u8
+            }
+            let lbl = marrow.util.style_green("marrow updated", color_out)
+            println_out("$lbl ${rep.current_version} -> ${rep.latest_version} (${rep.install_path})")
+            for c in rep.completions_refreshed {
+                println_out("  refreshed completions: $c")
+            }
+            0u8
         }
         .Init { dir, template, title, git, force } => {
             let tpl = try {

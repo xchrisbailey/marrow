@@ -1,0 +1,840 @@
+namespace marrow.update
+
+pub const DEFAULT_REPO: str = "xchrisbailey/marrow"
+pub const DEFAULT_API_BASE: str = "https://api.github.com"
+pub const MAX_ARCHIVE_BYTES: u64 = 134_217_728u64 // 128 MiB
+pub const MAX_META_BYTES: u64 = 2_097_152u64 // 2 MiB
+
+@derive(std.Eq)
+pub struct Semver {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: str,
+}
+
+pub struct ReleaseAsset {
+    pub name: str,
+    pub browser_download_url: str,
+    pub api_url: str,
+}
+
+pub struct ReleaseInfo {
+    pub tag_name: str,
+    pub version: str,
+    pub html_url: str,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+pub struct UpdateOptions {
+    pub current_version: str,
+    pub target_version: str = "",
+    pub check_only: bool = false,
+    pub force: bool = false,
+}
+
+pub struct UpdateReport {
+    pub current_version: str,
+    pub latest_version: str,
+    pub update_available: bool,
+    pub updated: bool,
+    pub target: str,
+    pub install_path: str,
+    pub completions_refreshed: Vec<str>,
+    pub release_url: str,
+}
+
+pub struct CompletionDirs {
+    pub home: str,
+    pub xdg_config_home: str,
+    pub marrow_home: str,
+}
+
+priv struct ReleaseQuery {
+    repo: str,
+    api_base: str,
+    current_version: str,
+    target_version: str,
+}
+
+pub struct UpdateError {
+    pub msg: str,
+}
+
+pub fn UpdateError.format(e: UpdateError) -> str {
+    e.msg.clone()
+}
+
+pub fn strip_v_prefix(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("v") || t.starts_with("V") {
+        let v: view str = t[1u64..t.len()]
+        v.to_owned()
+    } else {
+        t
+    }
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn find_str(haystack: str, needle: str) -> Option<u64> {
+    try {
+        .Some(haystack.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn decode_utf8(bytes: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn format_io_err(e: std.sys.IoError) -> str {
+    let kind_s = match e.kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        _ => "I/O error",
+    }
+    if e.path.is_empty() {
+        kind_s
+    } else {
+        "$kind_s: ${e.path}"
+    }
+}
+
+pub fn parse_semver(raw: str) -> Option<Semver> {
+    let s = strip_v_prefix(raw)
+    if s.is_empty() {
+        return .None
+    }
+    // Strip +build metadata
+    let core_and_pre = match find_str(s, "+") {
+        .Some(idx) => {
+            let v: view str = s[0u64..idx]
+            v.to_owned()
+        }
+        .None => s,
+    }
+    let (core, pre) = match find_str(core_and_pre, "-") {
+        .Some(idx) => {
+            let cv: view str = core_and_pre[0u64..idx]
+            let pv: view str = core_and_pre[(idx + 1u64)..core_and_pre.len()]
+            (cv.to_owned(), pv.to_owned())
+        }
+        .None => (core_and_pre, ""),
+    }
+    let parts = core.split(".")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let .Some(major) = parse_u64_strict(parts[0]) else { return .None }
+    let .Some(minor) = parse_u64_strict(parts[1]) else { return .None }
+    let .Some(patch) = parse_u64_strict(parts[2]) else { return .None }
+    .Some(Semver { major: major, minor: minor, patch: patch, pre: move pre })
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i8 {
+    if a < b { -1i8 } else if a > b { 1i8 } else { 0i8 }
+}
+
+priv fn cmp_pre(a: str, b: str) -> i8 {
+    if a == b {
+        return 0i8
+    }
+    if a.is_empty() {
+        return 1i8
+    }
+    if b.is_empty() {
+        return -1i8
+    }
+    let ap = a.split(".")
+    let bp = b.split(".")
+    let n = if ap.len() < bp.len() { ap.len() } else { bp.len() }
+    for i in 0u64..n {
+        let ai = ap[i]
+        let bi = bp[i]
+        if ai == bi {
+            continue
+        }
+        let an = parse_u64_strict(ai)
+        let bn = parse_u64_strict(bi)
+        match (an, bn) {
+            (.Some(av), .Some(bv)) => return cmp_u64(av, bv),
+            (.Some(_), .None) => return -1i8,
+            (.None, .Some(_)) => return 1i8,
+            (.None, .None) => {
+                let ord = marrow.util.cmp_str(ai, bi)
+                return match ord {
+                    .Less => -1i8,
+                    .Equal => 0i8,
+                    .Greater => 1i8,
+                }
+            }
+        }
+    }
+    cmp_u64(ap.len(), bp.len())
+}
+
+pub fn compare_semver(a: Semver, b: Semver) -> i8 {
+    let cm = cmp_u64(a.major, b.major)
+    if cm != 0i8 { return cm }
+    let cn = cmp_u64(a.minor, b.minor)
+    if cn != 0i8 { return cn }
+    let cp = cmp_u64(a.patch, b.patch)
+    if cp != 0i8 { return cp }
+    cmp_pre(a.pre, b.pre)
+}
+
+pub fn is_newer_version(current: str, candidate: str) -> Result<bool, str> {
+    let .Some(cur) = parse_semver(current) else {
+        return .Err("invalid current version '$current'")
+    }
+    let .Some(cand) = parse_semver(candidate) else {
+        return .Err("invalid release version '$candidate'")
+    }
+    .Ok(compare_semver(cand, cur) > 0i8)
+}
+
+pub fn asset_archive_name(version: str, target: str) -> str {
+    let v = strip_v_prefix(version)
+    "marrow-$v-$target.tar.gz"
+}
+
+pub fn map_arch(uname_m: str) -> Option<str> {
+    let m = marrow.util.ascii_lower(uname_m.trim())
+    if m == "arm64" || m == "aarch64" {
+        .Some("arm64")
+    } else if m == "x86_64" || m == "amd64" {
+        .Some("x86_64")
+    } else {
+        .None
+    }
+}
+
+pub fn detect_target() -> Result<str, str> needs { std.sys.Process } {
+    let os_part = match std.os.target() {
+        .MacOs => "darwin",
+        .Linux => "linux",
+        _ => return .Err("self-update is only supported on macOS and Linux"),
+    }
+    let cmd = std.sys.Command {
+        program: "uname",
+        args: ["-m"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => return .Err("failed to run 'uname -m': ${format_io_err(e)}")
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        return .Err("'uname -m' exited with non-zero status")
+    }
+    let .Some(arch_part) = map_arch(out.stdout) else {
+        return .Err("unsupported architecture '${out.stdout.trim()}' (supported: arm64, x86_64)")
+    }
+    .Ok("$os_part-$arch_part")
+}
+
+pub fn parse_release_json(body: str) -> Result<ReleaseInfo, str> {
+    let root = try {
+        marrow.value.parse_json(body)?
+    } catch {
+        marrow.value.ParseError { message, .. } => return .Err("invalid release JSON: $message")
+    }
+    let tag_name = match root.get_view("tag_name") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if tag_name.is_empty() {
+        return .Err("release JSON missing 'tag_name'")
+    }
+    let html_url = match root.get_view("html_url") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let assets: Vec<ReleaseAsset> = []
+    if root.get_view("assets") is .Some(av) {
+        if av is .List { items } {
+            for item in items {
+                let name = match item.get_view("name") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let browser_url = match item.get_view("browser_download_url") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let api_url = match item.get_view("url") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                if !name.is_empty() {
+                    assets.push(ReleaseAsset {
+                        name: move name,
+                        browser_download_url: move browser_url,
+                        api_url: move api_url,
+                    })
+                }
+            }
+        }
+    }
+    let version = strip_v_prefix(tag_name)
+    .Ok(ReleaseInfo {
+        tag_name: move tag_name,
+        version: move version,
+        html_url: move html_url,
+        assets: move assets,
+    })
+}
+
+pub fn find_asset(rel: ReleaseInfo, filename: str) -> Option<ReleaseAsset> {
+    for a in rel.assets {
+        if a.name == filename {
+            return .Some(ReleaseAsset {
+                name: a.name.clone(),
+                browser_download_url: a.browser_download_url.clone(),
+                api_url: a.api_url.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn parse_checksums(text: str, filename: str) -> Option<str> {
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        // Standard sha256sum / shasum -a 256 format: "<hex>  <name>" or "<hex> *<name>"
+        let space_idx = match find_str(t, " ") {
+            .Some(i) => i,
+            .None => match find_str(t, "\t") {
+                .Some(i) => i,
+                .None => continue,
+            }
+        }
+        let hash_v: view str = t[0u64..space_idx]
+        let rest_v: view str = t[space_idx..t.len()]
+        let rest = rest_v.to_owned().trim()
+        let entry_name = if rest.starts_with("*") {
+            let nv: view str = rest[1u64..rest.len()]
+            nv.to_owned()
+        } else {
+            move rest
+        }
+        if entry_name == filename {
+            return .Some(marrow.util.ascii_lower(hash_v.to_owned()))
+        }
+    }
+    .None
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let b = digest[i].to_u64()
+        out.push_byte(digits.byte((b >> 4u64) & 0xfu64))
+        out.push_byte(digits.byte(b & 0xfu64))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn verify_sha256(bytes: [u8], expected_hex: str) -> bool {
+    let exp = marrow.util.ascii_lower(expected_hex.trim())
+    if exp.len() != 64u64 {
+        return false
+    }
+    sha256_hex(bytes) == exp
+}
+
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn resolve_github_token() -> Option<str> needs { std.sys.Env } {
+    if env_non_empty("MARROW_GITHUB_TOKEN") is .Some(t) { return .Some(move t) }
+    if env_non_empty("GITHUB_TOKEN") is .Some(t) { return .Some(move t) }
+    env_non_empty("GH_TOKEN")
+}
+
+priv fn add_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest {
+    let req_bak = http.ClientRequest.get(req.url)
+    try {
+        http.ClientRequest.with_header(move req, name, value)?
+    } catch {
+        http.InvalidHeader.EmptyName => req_bak
+        http.InvalidHeader.BadNameByte { .. } => req_bak
+        http.InvalidHeader.BadValueByte { .. } => req_bak
+        http.InvalidHeader.EmptyBearerToken => req_bak
+    }
+}
+
+priv fn make_get_request(
+    url: str,
+    user_agent: str,
+    accept: str,
+    token: Option<str>,
+    max_bytes: u64,
+    total_ms: u64,
+) -> http.ClientRequest {
+    let timeout = http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: 15_000u64,
+        total_ms: total_ms,
+        idle_ms: 30_000u64,
+    }
+    let req = http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(max_bytes)
+    req = add_header(move req, "User-Agent", user_agent)
+    if !accept.is_empty() {
+        req = add_header(move req, "Accept", accept)
+    }
+    if token is .Some(tok) {
+        req = add_header(move req, "Authorization", "Bearer $tok")
+    }
+    move req
+}
+
+priv fn fetch_release_info(
+    query: ReleaseQuery,
+    token: Option<str>,
+) -> ReleaseInfo needs { http.Client } fails { UpdateError } {
+    let base = if query.api_base.ends_with("/") {
+        let bv: view str = query.api_base[0u64..(query.api_base.len() - 1u64)]
+        bv.to_owned()
+    } else {
+        query.api_base.clone()
+    }
+    let url = if query.target_version.trim().is_empty() {
+        "$base/repos/${query.repo}/releases/latest"
+    } else {
+        let v = strip_v_prefix(query.target_version)
+        "$base/repos/${query.repo}/releases/tags/v$v"
+    }
+    let req = make_get_request(
+        url,
+        "marrow/${query.current_version}",
+        "application/vnd.github+json",
+        token,
+        MAX_META_BYTES,
+        30_000u64,
+    )
+    let redir = http.RedirectConfig {
+        max_redirects: 5u32,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+    let resp = try {
+        http.execute_with_redirects(req, redir)?
+    } catch {
+        err => fail UpdateError { msg: "failed to query releases at $url: ${err.describe()}" }
+    }
+    if resp.status == 404u16 {
+        let hint = if query.target_version.trim().is_empty() {
+            "no release found for ${query.repo} (if the repository is private, set GITHUB_TOKEN or GH_TOKEN)"
+        } else {
+            "release 'v${strip_v_prefix(query.target_version)}' not found in ${query.repo}"
+        }
+        fail UpdateError { msg: hint }
+    }
+    if resp.status == 403u16 {
+        fail UpdateError { msg: "GitHub API returned HTTP 403 (rate limit or insufficient token scope)" }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let st_s = ""
+        std.text.push_u64(mut st_s, resp.status.to_u64())
+        fail UpdateError { msg: "GitHub API returned HTTP $st_s for $url" }
+    }
+    let body = match decode_utf8(resp.body.view_of()) {
+        .Some(s) => move s,
+        .None => fail UpdateError { msg: "GitHub API response was not valid UTF-8" },
+    }
+    match parse_release_json(body) {
+        .Ok(info) => move info,
+        .Err(m) => fail UpdateError { msg: move m },
+    }
+}
+
+priv fn download_asset(
+    asset: ReleaseAsset,
+    current_version: str,
+    token: Option<str>,
+    max_bytes: u64,
+) -> Vec<u8> needs { http.Client } fails { UpdateError } {
+    let use_api = token.is_some() && !asset.api_url.is_empty()
+    let url = if use_api { asset.api_url.clone() } else { asset.browser_download_url.clone() }
+    if url.is_empty() {
+        fail UpdateError { msg: "release asset '${asset.name}' has no download URL" }
+    }
+    let accept = if use_api { "application/octet-stream" } else { "" }
+    let req_tok: Option<str> = if use_api { token } else { .None }
+    let req = make_get_request(
+        url,
+        "marrow/$current_version",
+        accept,
+        req_tok,
+        max_bytes,
+        120_000u64,
+    )
+    let redir = http.RedirectConfig {
+        max_redirects: 10u32,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+    let resp = try {
+        http.execute_with_redirects(req, redir)?
+    } catch {
+        err => fail UpdateError { msg: "failed to download '${asset.name}': ${err.describe()}" }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let st_s = ""
+        std.text.push_u64(mut st_s, resp.status.to_u64())
+        fail UpdateError { msg: "failed to download '${asset.name}': HTTP $st_s" }
+    }
+    move resp.body
+}
+
+pub fn replace_binary_atomic(new_binary_bytes: [u8], target_path: str) needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let parent = try {
+        std.path.parent(target_path)?
+    } catch {
+        std.NotFound { .. } => "."
+    }
+    let pid_s = ""
+    std.text.push_u64(mut pid_s, std.sys.Process.pid().to_u64())
+    let tmp_path = std.path.join(parent, ".marrow-update-$pid_s.tmp")
+
+    // Remove any stale temp file from a previous crashed update
+    let _ = try {
+        if std.sys.Fs.exists(tmp_path)? {
+            std.sys.Fs.remove(tmp_path)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let created = try {
+        let os_tmp = std.path.OsPath.from_str(tmp_path)
+        let fd = std.sys.Fs.open_mode_os(os_tmp, .CreateNew, 493u32)? // 0o755
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, new_binary_bytes)?
+        std.sys.Fs.sync(fd, .Ordered)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try {
+                std.sys.Fs.remove(tmp_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if kind == .Denied {
+                fail UpdateError { msg: "permission denied writing to $parent (consider installing marrow in ~/.marrow/bin)" }
+            }
+            fail UpdateError { msg: "failed to write updated binary to $tmp_path" }
+        }
+    }
+    let _ = created
+
+    // Ensure executable bits remain set even under a restrictive umask
+    let need_chmod = try {
+        let st = std.sys.Fs.stat(tmp_path)?
+        st.mode != 0u16 && (st.mode & 73u16) != 73u16 // 0o111
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if need_chmod {
+        let cmd = std.sys.Command {
+            program: "chmod",
+            args: ["755", tmp_path.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        }
+        let _ = try {
+            let _ = std.sys.Process.run_status(cmd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    try {
+        std.sys.Fs.rename(tmp_path, target_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try {
+                std.sys.Fs.remove(tmp_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if kind == .Denied {
+                fail UpdateError { msg: "permission denied replacing $target_path (consider installing marrow in ~/.marrow/bin)" }
+            }
+            fail UpdateError { msg: "failed to atomically replace $target_path" }
+        }
+    }
+}
+
+pub fn extract_binary_from_tar_gz(tar_gz_bytes: [u8], staging_dir: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    try {
+        std.sys.Fs.make_dir_all(staging_dir)?
+    } catch {
+        e => fail UpdateError { msg: "failed to create staging directory $staging_dir: ${format_io_err(e)}" }
+    }
+    let archive_path = std.path.join(staging_dir, "release.tar.gz")
+    let bin_path = std.path.join(staging_dir, "marrow")
+    try {
+        marrow.util.write_fast_bytes(archive_path, tar_gz_bytes)?
+    } catch {
+        e => fail UpdateError { msg: "failed to write downloaded archive: ${format_io_err(e)}" }
+    }
+    let cmd = std.sys.Command {
+        program: "tar",
+        args: ["-xzf", archive_path, "-C", staging_dir.clone(), "marrow"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000u64,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail UpdateError { msg: "failed to run tar to extract archive: ${format_io_err(e)}" }
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        let msg = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+        fail UpdateError { msg: "tar extraction failed: $msg" }
+    }
+    let bytes = try {
+        std.sys.Fs.read(bin_path)?
+    } catch {
+        e => fail UpdateError { msg: "extracted archive missing 'marrow' binary: ${format_io_err(e)}" }
+    }
+    if bytes.is_empty() {
+        fail UpdateError { msg: "extracted 'marrow' binary is empty" }
+    }
+    move bytes
+}
+
+priv fn refresh_one_completion(new_bin_path: str, shell_name: str, comp_path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let exists = try {
+        std.sys.Fs.exists(comp_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return false
+    }
+    let cmd = std.sys.Command {
+        program: new_bin_path.clone(),
+        args: ["completions", shell_name.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 10_000_000_000u64,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(out.status is .Code { code: 0u8 }) || out.stdout.trim().is_empty() {
+        return false
+    }
+    try {
+        marrow.util.write_fast_str(comp_path, out.stdout)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn refresh_installed_completions(
+    new_bin_path: str,
+    dirs: CompletionDirs,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let refreshed: Vec<str> = []
+    let eff_marrow_home = if !dirs.marrow_home.is_empty() {
+        dirs.marrow_home.clone()
+    } else if !dirs.home.is_empty() {
+        std.path.join(dirs.home, ".marrow")
+    } else {
+        ""
+    }
+    if !eff_marrow_home.is_empty() {
+        let zsh_path = std.path.join(eff_marrow_home, "completions/_marrow")
+        if refresh_one_completion(new_bin_path, "zsh", zsh_path) {
+            refreshed.push(move zsh_path)
+        }
+        let bash_path = std.path.join(eff_marrow_home, "completions/marrow.bash")
+        if refresh_one_completion(new_bin_path, "bash", bash_path) {
+            refreshed.push(move bash_path)
+        }
+    }
+    let eff_xdg = if !dirs.xdg_config_home.is_empty() {
+        dirs.xdg_config_home.clone()
+    } else if !dirs.home.is_empty() {
+        std.path.join(dirs.home, ".config")
+    } else {
+        ""
+    }
+    if !eff_xdg.is_empty() {
+        let fish_path = std.path.join(eff_xdg, "fish/completions/marrow.fish")
+        if refresh_one_completion(new_bin_path, "fish", fish_path) {
+            refreshed.push(move fish_path)
+        }
+    }
+    move refreshed
+}
+
+pub fn run_update(opts: UpdateOptions) -> UpdateReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } fails { UpdateError } {
+    let repo = env_non_empty("MARROW_REPO") ?? DEFAULT_REPO
+    let api_base = env_non_empty("MARROW_API_URL") ?? DEFAULT_API_BASE
+    let token = resolve_github_token()
+
+    let target = match detect_target() {
+        .Ok(t) => move t,
+        .Err(m) => fail UpdateError { msg: move m },
+    }
+
+    let query = ReleaseQuery {
+        repo: repo,
+        api_base: api_base,
+        current_version: opts.current_version.clone(),
+        target_version: opts.target_version.clone(),
+    }
+    let rel = fetch_release_info(query, token)?
+
+    let should_update = if opts.force {
+        true
+    } else if !opts.target_version.trim().is_empty() {
+        strip_v_prefix(opts.target_version) != strip_v_prefix(opts.current_version)
+    } else {
+        match is_newer_version(opts.current_version, rel.version) {
+            .Ok(newer) => newer,
+            .Err(m) => fail UpdateError { msg: move m },
+        }
+    }
+
+    let self_raw = try {
+        std.sys.Process.self_path()?
+    } catch {
+        e => fail UpdateError { msg: "failed to determine current executable path: ${format_io_err(e)}" }
+    }
+    let install_path = try {
+        std.sys.Fs.resolve(self_raw)?
+    } catch {
+        std.sys.IoError { .. } => move self_raw
+    }
+
+    if !should_update || opts.check_only {
+        return UpdateReport {
+            current_version: opts.current_version.clone(),
+            latest_version: rel.version.clone(),
+            update_available: should_update,
+            updated: false,
+            target: move target,
+            install_path: move install_path,
+            completions_refreshed: [],
+            release_url: rel.html_url.clone(),
+        }
+    }
+
+    let archive_name = asset_archive_name(rel.version, target)
+    let .Some(archive_asset) = find_asset(rel, archive_name) else {
+        fail UpdateError { msg: "release ${rel.tag_name} does not contain asset '$archive_name' for target '$target'" }
+    }
+    let .Some(checksums_asset) = find_asset(rel, "checksums.txt") else {
+        fail UpdateError { msg: "release ${rel.tag_name} does not contain 'checksums.txt'" }
+    }
+
+    let checksums_bytes = download_asset(checksums_asset, opts.current_version, token, MAX_META_BYTES)?
+    let checksums_text = match decode_utf8(checksums_bytes.view_of()) {
+        .Some(s) => move s,
+        .None => fail UpdateError { msg: "checksums.txt was not valid UTF-8" },
+    }
+    let .Some(expected_sha) = parse_checksums(checksums_text, archive_name) else {
+        fail UpdateError { msg: "checksum entry for '$archive_name' not found in checksums.txt" }
+    }
+
+    let archive_bytes = download_asset(archive_asset, opts.current_version, token, MAX_ARCHIVE_BYTES)?
+    if !verify_sha256(archive_bytes.view_of(), expected_sha) {
+        let actual_sha = sha256_hex(archive_bytes.view_of())
+        fail UpdateError { msg: "SHA-256 verification failed for $archive_name (expected $expected_sha, got $actual_sha)" }
+    }
+
+    let parent_dir = try {
+        std.path.parent(install_path)?
+    } catch {
+        std.NotFound { .. } => "."
+    }
+    let pid_s = ""
+    std.text.push_u64(mut pid_s, std.sys.Process.pid().to_u64())
+    let staging_dir = std.path.join(parent_dir, ".marrow-stage-$pid_s")
+    defer {
+        let _ = try {
+            std.sys.Fs.remove_tree(staging_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    let new_bin_bytes = extract_binary_from_tar_gz(archive_bytes.view_of(), staging_dir)?
+    replace_binary_atomic(new_bin_bytes.view_of(), install_path)?
+
+    let comp_dirs = CompletionDirs {
+        home: env_non_empty("HOME") ?? "",
+        xdg_config_home: env_non_empty("XDG_CONFIG_HOME") ?? "",
+        marrow_home: env_non_empty("MARROW_HOME") ?? "",
+    }
+    let refreshed = refresh_installed_completions(install_path, comp_dirs)
+
+    UpdateReport {
+        current_version: opts.current_version.clone(),
+        latest_version: rel.version.clone(),
+        update_available: true,
+        updated: true,
+        target: move target,
+        install_path: move install_path,
+        completions_refreshed: move refreshed,
+        release_url: rel.html_url.clone(),
+    }
+}
