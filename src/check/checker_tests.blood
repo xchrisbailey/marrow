@@ -40,3 +40,20 @@ test "check_built_site flags broken links and missing fragments" {
         assert rep.broken.len() == 2u64
     }
 }
+
+test "qol phase 4: check_built_site_with_ignore and collect_output_files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/chk/posts")?
+        std.sys.write_text("/chk/index.html", "<html><body><a href=\"/legacy/old/\">Old</a><a href=\"/missing/\">Missing</a><a href=\"#skipme\">Skip</a></body></html>")?
+        std.sys.write_text("/chk/posts/index.html", "<html><body><p>ok</p></body></html>")?
+
+        let files = collect_output_files("/chk")
+        assert files.len() == 2u64
+        assert files[0] == "index.html"
+        assert files[1] == "posts/index.html"
+
+        let rep = check_built_site_with_ignore("/chk", files.view_of(), "", ["/legacy/*", "#skipme"])
+        assert rep.broken.len() == 1u64
+        assert rep.broken[0].target == "/missing/"
+    }
+}
