@@ -5,6 +5,7 @@ pub struct BuildOptions {
     pub out_dir_override: str = ""
     pub minify_override: Option<bool> = .None
     pub drafts_override: Option<bool> = .None
+    pub compress_override: Option<bool> = .None
     pub clean: bool = false
     pub dev_mode: bool = false
     pub strict: bool = false
@@ -74,8 +75,12 @@ priv fn compute_config_hash(root: str, opts: BuildOptions) -> str needs { std.sy
         .Some(b) => if b { "1" } else { "0" }
         .None => "-"
     }
+    let cp_s = match opts.compress_override {
+        .Some(b) => if b { "1" } else { "0" }
+        .None => "-"
+    }
     let dev_s = if opts.dev_mode { "dev" } else { "prod" }
-    marrow.assets.hash_str_hex8("$raw|$min_s|$dr_s|$dev_s|${opts.out_dir_override}")
+    marrow.assets.hash_str_hex8("$raw|$min_s|$dr_s|$cp_s|$dev_s|${opts.out_dir_override}")
 }
 
 priv fn today_utc_iso(override_str: str) -> str needs { std.sys.Clock } {
@@ -91,6 +96,86 @@ priv fn push_unique(mut list: Vec<str>, mut seen: Set<str>, item: str) {
     if !seen.contains(item) {
         seen.insert(item.clone())
         list.push(item.clone())
+    }
+}
+
+priv fn is_compressible_rel(rel: str) -> bool {
+    let (_, ext) = marrow.assets.split_ext(rel)
+    let lc = marrow.template.ascii_lower(ext)
+    lc == "html" || lc == "css" || lc == "js" || lc == "svg" || lc == "xml" || lc == "json" || lc == "txt"
+}
+
+struct CompressItem {
+    rel: str
+    raw: Vec<u8>
+}
+
+struct CompressOut {
+    rel: str
+    gz: Vec<u8>
+    zst: Vec<u8>
+}
+
+priv fn emit_precompressed_outputs(out_dir: str, mut reg: marrow.assets.AssetRegistry) needs { std.sys.Fs, std.tasks.Tasks } fails { BuildError } {
+    let candidates: Vec<str> = []
+    for rel in reg.outputs.items_view() {
+        if is_compressible_rel(rel) {
+            candidates.push(rel.clone())
+        }
+    }
+    if candidates.is_empty() {
+        return
+    }
+    candidates.sort_by { a, b => marrow.value.cmp_str(a, b) }
+
+    let items: Vec<CompressItem> = []
+    for rel in candidates {
+        let full = std.path.join(out_dir, rel)
+        let bytes = try {
+            std.sys.Fs.read(full)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        if bytes.len() < 256u64 {
+            continue
+        }
+        items.push(CompressItem { rel: rel.clone(), raw: move bytes })
+    }
+    if items.is_empty() {
+        return
+    }
+
+    let compressed: Vec<CompressOut> = if items.len() >= 4u64 {
+        std.tasks.par_map(items.view_of()) { it =>
+            CompressOut {
+                rel: it.rel.clone(),
+                gz: std.compress.gzip.compress(it.raw.view_of()),
+                zst: std.compress.zstd.compress(it.raw.view_of()),
+            }
+        }
+    } else {
+        let seq: Vec<CompressOut> = Vec.with_capacity(items.len())
+        for it in items {
+            seq.push(CompressOut {
+                rel: it.rel.clone(),
+                gz: std.compress.gzip.compress(it.raw.view_of()),
+                zst: std.compress.zstd.compress(it.raw.view_of()),
+            })
+        }
+        move seq
+    }
+
+    for co in move compressed {
+        let gz_rel = "${co.rel}.gz"
+        let zst_rel = "${co.rel}.zst"
+        try {
+            marrow.assets.write_output_bytes(out_dir, gz_rel, co.gz.view_of())?
+            marrow.assets.write_output_bytes(out_dir, zst_rel, co.zst.view_of())?
+        } catch {
+            ae => fail BuildError { stage: "compress", message: ae.format() }
+        }
+        reg.outputs.insert(move gz_rel)
+        reg.outputs.insert(move zst_rel)
     }
 }
 
@@ -155,6 +240,141 @@ struct RenderedPageOut {
 }
 
 const PAR_PAGE_THRESHOLD: u64 = 16u64
+
+priv fn normalize_bundle_rel(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || t.starts_with("/") || t.starts_with("#") || t.starts_with("http://") || t.starts_with("https://") || t.starts_with("//") || t.starts_with("data:") || t.starts_with("mailto:") {
+        return .None
+    }
+    let clean = if t.starts_with("./") {
+        let v: view str = t[2..t.len()]
+        v.to_owned()
+    } else {
+        t.clone()
+    }
+    if clean.is_empty() || clean.starts_with("..") {
+        return .None
+    }
+    .Some(move clean)
+}
+
+priv fn extract_html_attr(tag: str, name: str) -> Option<str> {
+    let needle_dq = " $name=\""
+    let found_dq: Option<u64> = try { .Some(tag.find(needle_dq)?) } catch { std.NotFound { .. } => .None }
+    if found_dq is .Some(at) {
+        let vs = at + needle_dq.len()
+        let end_opt: Option<u64> = try { .Some(tag.find_from("\"", vs)?) } catch { std.NotFound { .. } => .None }
+        if end_opt is .Some(ve) {
+            let v: view str = tag[vs..ve]
+            return .Some(v.to_owned())
+        }
+    }
+    .None
+}
+
+/// Rewrites relative `<img src="./diagram.png" ... />` and `href="./file.pdf"` / `src="./icon.svg"`
+/// inside a leaf page bundle into `<marrow:image>` / `<marrow:asset>` directives targeting `@content/<bundle_dir>/<rel>`.
+priv fn rewrite_bundle_html(html: str, page: marrow.router.PageEntry) -> str {
+    if page.bundle_assets.is_empty() || page.bundle_dir.is_empty() {
+        return html.clone()
+    }
+    let img_set: Set<str> = Set.new()
+    let other_set: Set<str> = Set.new()
+    for ba in page.bundle_assets {
+        if ba.is_image {
+            img_set.insert(ba.rel_name.clone())
+        } else {
+            other_set.insert(ba.rel_name.clone())
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(html.len() + 64u64)
+    let n = html.len()
+    let pos = 0u64
+
+    while pos < n {
+        let lt_opt: Option<u64> = try { .Some(html.find_from("<", pos)?) } catch { std.NotFound { .. } => .None }
+        let .Some(lt) = lt_opt else {
+            let tail: view str = html[pos..n]
+            out.push_str(tail)
+            break
+        }
+        if lt > pos {
+            let seg: view str = html[pos..lt]
+            out.push_str(seg)
+        }
+        let gt_opt: Option<u64> = try { .Some(html.find_from(">", lt + 1u64)?) } catch { std.NotFound { .. } => .None }
+        let .Some(gt) = gt_opt else {
+            let tail: view str = html[lt..n]
+            out.push_str(tail)
+            break
+        }
+        let tag_v: view str = html[lt..(gt + 1u64)]
+        let tag_s = tag_v.to_owned()
+
+        if tag_s.starts_with("<img ") {
+            let replaced = false
+            if extract_html_attr(tag_s, "src") is .Some(raw_src) {
+                if normalize_bundle_rel(raw_src) is .Some(rel) {
+                    if img_set.contains(rel) {
+                        let alt = extract_html_attr(tag_s, "alt") ?? ""
+                        let title = extract_html_attr(tag_s, "title") ?? ""
+                        let cls = extract_html_attr(tag_s, "class") ?? ""
+                        out.push_str("<marrow:image src=\"@content/")
+                        out.push_str(page.bundle_dir)
+                        out.push_byte('/')
+                        out.push_str(rel)
+                        out.push_str("\" alt=\"")
+                        out.push_str(alt)
+                        out.push_str("\"")
+                        if !title.is_empty() {
+                            out.push_str(" title=\"")
+                            out.push_str(title)
+                            out.push_str("\"")
+                        }
+                        if !cls.is_empty() {
+                            out.push_str(" class=\"")
+                            out.push_str(cls)
+                            out.push_str("\"")
+                        }
+                        out.push_str(" />")
+                        replaced = true
+                    } else if other_set.contains(rel) {
+                        let target_attr = "src=\"$raw_src\""
+                        let repl_attr = "src=\"<marrow:asset src=&quot;@content/${page.bundle_dir}/$rel&quot; />\""
+                        let _ = repl_attr
+                        let direct = tag_s.replace(target_attr, "src=\"<marrow:asset src=\"@content/${page.bundle_dir}/$rel\" />\"")
+                        out.push_str(direct)
+                        replaced = true
+                    }
+                }
+            }
+            if !replaced {
+                out.push_str(tag_s)
+            }
+        } else if tag_s.starts_with("<a ") {
+            let replaced = false
+            if extract_html_attr(tag_s, "href") is .Some(raw_href) {
+                if normalize_bundle_rel(raw_href) is .Some(rel) {
+                    if other_set.contains(rel) {
+                        let target_attr = "href=\"$raw_href\""
+                        let direct = tag_s.replace(target_attr, "href=\"<marrow:asset src=\"@content/${page.bundle_dir}/$rel\" />\"")
+                        out.push_str(direct)
+                        replaced = true
+                    }
+                }
+            }
+            if !replaced {
+                out.push_str(tag_s)
+            }
+        } else {
+            out.push_str(tag_s)
+        }
+        pos = gt + 1u64
+    }
+
+    out.to_str() ?? ""
+}
 
 priv fn render_page_pure(
     page: marrow.router.PageEntry,
@@ -284,7 +504,7 @@ priv fn render_page_pure(
     }
 
     let rendered_body = match move body_res {
-        .Ok(h) => move h
+        .Ok(h) => if page.bundle_assets.is_empty() { move h } else { rewrite_bundle_html(h, page) }
         .Err(be) => return RenderedPageOut {
             page_idx: work.page_idx,
             body_hash: work.body_hash.clone(),
@@ -396,10 +616,15 @@ priv fn precollect_page_directives(
                             .Some(fs) => parse_formats_attr(fs)
                             .None => []
                         }
+                        let needs_ph = match d.get_attr("placeholder") {
+                            .Some(ph) => !ph.trim().is_empty() && ph.trim() != "none"
+                            .None => false
+                        }
                         img_reqs.push(marrow.assets.ImageRequest {
                             src_rel: move src,
                             widths_override: move widths,
                             formats_override: move formats,
+                            needs_placeholder: needs_ph,
                         })
                     }
                 }
@@ -435,20 +660,45 @@ priv fn resolve_page_directives(
                     push_unique(mut asset_deps, mut asset_deps_seen, dep.clone())
                 }
                 emitted.url
+            } else if d.kind == "inline" {
+                let src = d.get_attr("src") ?? ""
+                if src.is_empty() {
+                    fail marrow.directives.DirectiveError { tag: "inline", message: "missing 'src' attribute" }
+                }
+                let (content, abs_dep) = try {
+                    marrow.assets.read_inline_asset(reg, src)?
+                } catch {
+                    ae => fail marrow.directives.DirectiveError { tag: "inline", message: ae.format() }
+                }
+                push_unique(mut asset_deps, mut asset_deps_seen, abs_dep)
+                move content
             } else if d.kind == "style" {
                 let src = d.get_attr("src") ?? ""
                 if src.is_empty() {
                     fail marrow.directives.DirectiveError { tag: "style", message: "missing 'src' attribute" }
                 }
-                let emitted = try {
-                    marrow.assets.bundle_css(mut reg, src)?
-                } catch {
-                    ae => fail marrow.directives.DirectiveError { tag: "style", message: ae.format() }
+                let is_inline = (d.get_attr("inline") ?? "") == "true"
+                if is_inline {
+                    let (css_text, deps) = try {
+                        marrow.assets.bundle_css_inline(mut reg, src)?
+                    } catch {
+                        ae => fail marrow.directives.DirectiveError { tag: "style", message: ae.format() }
+                    }
+                    for dep in deps {
+                        push_unique(mut asset_deps, mut asset_deps_seen, dep.clone())
+                    }
+                    "<style>$css_text</style>"
+                } else {
+                    let emitted = try {
+                        marrow.assets.bundle_css(mut reg, src)?
+                    } catch {
+                        ae => fail marrow.directives.DirectiveError { tag: "style", message: ae.format() }
+                    }
+                    for dep in emitted.deps {
+                        push_unique(mut asset_deps, mut asset_deps_seen, dep.clone())
+                    }
+                    "<link rel=\"stylesheet\" href=\"${emitted.url}\" />"
                 }
-                for dep in emitted.deps {
-                    push_unique(mut asset_deps, mut asset_deps_seen, dep.clone())
-                }
-                "<link rel=\"stylesheet\" href=\"${emitted.url}\" />"
             } else if d.kind == "script" {
                 let src = d.get_attr("src") ?? ""
                 if src.is_empty() {
@@ -481,8 +731,12 @@ priv fn resolve_page_directives(
                     .Some(fs) => parse_formats_attr(fs)
                     .None => []
                 }
+                let needs_ph = match d.get_attr("placeholder") {
+                    .Some(ph) => !ph.trim().is_empty() && ph.trim() != "none"
+                    .None => false
+                }
                 let proc = try {
-                    marrow.assets.process_image(mut reg, src, widths, formats)?
+                    marrow.assets.process_image_with_opts(mut reg, src, widths, formats, needs_ph)?
                 } catch {
                     ae => fail marrow.directives.DirectiveError { tag: "image", message: ae.format() }
                 }
@@ -570,6 +824,9 @@ priv fn run_build_core(
     }
     if opts.drafts_override is .Some(d) {
         cfg.drafts = d
+    }
+    if opts.compress_override is .Some(c) {
+        cfg.compress = c
     }
     let include_drafts = cfg.drafts || opts.dev_mode
 
@@ -813,6 +1070,32 @@ priv fn run_build_core(
         let asset_deps: Vec<str> = []
         let asset_deps_seen: Set<str> = Set.new()
 
+        // Emit co-located non-image bundle assets alongside the page and track bundle deps
+        if !page.bundle_assets.is_empty() {
+            let page_out_dir = marrow.assets.dirname_of(page.out_rel)
+            for ba in page.bundle_assets {
+                push_unique(mut asset_deps, mut asset_deps_seen, ba.abs_path.clone())
+                if !ba.is_image {
+                    let bytes = try {
+                        std.sys.Fs.read(ba.abs_path)?
+                    } catch {
+                        std.sys.IoError { .. } => fail BuildError { stage: "bundle", message: "failed to read bundle asset '${ba.abs_path}'" }
+                    }
+                    let copy_rel = if page_out_dir.is_empty() {
+                        ba.rel_name.clone()
+                    } else {
+                        "$page_out_dir/${ba.rel_name}"
+                    }
+                    try {
+                        marrow.assets.write_output_bytes(out_dir, copy_rel, bytes.view_of())?
+                    } catch {
+                        ae => fail BuildError { stage: "bundle", message: ae.format() }
+                    }
+                    reg.outputs.insert(move copy_rel)
+                }
+            }
+        }
+
         let final_html = resolve_page_directives(
             ro.html,
             cfg,
@@ -908,6 +1191,11 @@ priv fn run_build_core(
     let has_static = try { std.sys.Fs.exists(static_dir)? } catch { std.sys.IoError { .. } => false }
     if has_static && !use_incremental {
         copy_static_rec(static_dir, out_dir, "", mut reg.outputs, mut static_copied)?
+    }
+
+    // 7b. Optional pre-compression (.gz and .zst siblings for compressible outputs >= 256 bytes)
+    if cfg.compress {
+        emit_precompressed_outputs(out_dir, mut reg)?
     }
 
     // 8. Prune stale outputs on full rebuilds

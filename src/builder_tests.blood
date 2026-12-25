@@ -738,3 +738,96 @@ test "v3 phase 2: full site build with math, callouts, footnotes, anchor links, 
         assert !h2.contains("heading-anchor")
     }
 }
+
+priv fn make_tiny_png(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = Vec.with_capacity((w * h * 4u32).to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            pixels.push((x * 8u32 % 256u32).to_u8())
+            pixels.push((y * 8u32 % 256u32).to_u8())
+            pixels.push(160u8)
+            pixels.push(255u8)
+        }
+    }
+    let img = image.Image { w: w, h: h, pixels: move pixels }
+    image.png_encode(img)?
+}
+
+test "v3 phase 3: page bundles, inline SVG/CSS, LQIP blur, and .gz/.zst pre-compression" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/p3/content/posts/deep-dive")?
+        std.sys.Fs.make_dir_all("/p3/layouts/posts")?
+        std.sys.Fs.make_dir_all("/p3/assets/icons")?
+        std.sys.Fs.make_dir_all("/p3/assets/styles")?
+        std.sys.Fs.make_dir_all("/p3/assets/img")?
+
+        std.sys.write_text("/p3/marrow.toml", """
+[site]
+title = "P3"
+url = "https://p3.test/"
+
+[build]
+minify = true
+compress = true
+
+[images]
+widths = [32]
+formats = ["webp", "original"]
+""")?
+        std.sys.write_text("/p3/assets/icons/logo.svg", "<svg viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\" /></svg>")?
+        std.sys.write_text("/p3/assets/styles/critical.css", "/* crit */ body { margin: 0; color: #111; }\n")?
+        std.sys.write_text("/p3/assets/styles/tiny.txt", "hi")?
+        let png = make_tiny_png(32u32, 24u32)?
+        std.sys.Fs.write("/p3/assets/img/hero.png", png)?
+        std.sys.Fs.write("/p3/content/posts/deep-dive/diagram.png", png)?
+        std.sys.write_text("/p3/content/posts/deep-dive/notes.txt", "Co-located bundle attachment file for deep-dive post.\n")?
+
+        std.sys.write_text("/p3/layouts/html.hbs", "<!doctype html><html><head><title>{{ $$page.title }}</title><marrow:style src=\"styles/critical.css\" inline /></head><body><header><marrow:inline src=\"icons/logo.svg\" /></header><main>{{{ $$page.content }}}</main></body></html>")?
+        std.sys.write_text("/p3/layouts/posts/single.hbs", "<article data-slug=\"{{ $$page.slug }}\">{{{ $$page.content }}}</article>")?
+        std.sys.write_text("/p3/content/index.hbs", "---\ntitle: Home\n---\n<marrow:image src=\"img/hero.png\" alt=\"Hero\" placeholder=\"blur\" /><p>Padding text so the rendered HTML output easily exceeds 256 bytes for gzip and zstd pre-compression verification in Marrow v3 phase 3 tests.</p>")?
+        std.sys.write_text("/p3/content/posts/deep-dive/index.md", "---\ntitle: Deep Dive\ndate: 2026-12-25\n---\n\nSee the architecture diagram below:\n\n![Architecture Diagram](./diagram.png)\n\nDownload [notes](./notes.txt).\n")?
+
+        let rep = build_site(BuildOptions { root: "/p3", today_override: "2026-12-25" })?
+        assert rep.pages_rendered == 2u64
+
+        // Inline SVG and inline minified CSS
+        let idx_html = std.sys.Fs.read_text("/p3/public/index.html")?
+        assert idx_html.contains("<style>body{margin:0;color:#111;}</style>")
+        assert idx_html.contains("<svg viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\" /></svg>")
+        assert idx_html.contains("data:image/svg+xml,")
+        assert idx_html.contains("<picture>")
+
+        // Leaf bundle routed relative image through <picture> WebP+PNG pipeline and hashed/copied attachment
+        let post_html = std.sys.Fs.read_text("/p3/public/posts/deep-dive/index.html")?
+        assert post_html.contains("data-slug=\"deep-dive\"")
+        assert post_html.contains("<picture><source type=\"image/webp\"")
+        assert post_html.contains("alt=\"Architecture Diagram\"")
+        assert post_html.contains("href=\"/notes.")
+        assert std.sys.Fs.exists("/p3/public/posts/deep-dive/notes.txt")?
+
+        // Pre-compressed .gz and .zst siblings exist, decompress back identically, and are tracked in manifest.outputs
+        assert std.sys.Fs.exists("/p3/public/index.html.gz")?
+        assert std.sys.Fs.exists("/p3/public/index.html.zst")?
+        let gz_bytes = std.sys.Fs.read("/p3/public/index.html.gz")?
+        let zst_bytes = std.sys.Fs.read("/p3/public/index.html.zst")?
+        let raw_idx = std.sys.Fs.read("/p3/public/index.html")?
+        let decomp_gz = std.compress.gzip.decompress(gz_bytes.view_of(), 1_048_576u64)?
+        let decomp_zst = std.compress.zstd.decompress(zst_bytes.view_of(), 1_048_576u64)?
+        assert decomp_gz == raw_idx
+        assert decomp_zst == raw_idx
+        // Tiny notes.txt (< 256 bytes) was skipped for pre-compression
+        assert !std.sys.Fs.exists("/p3/public/posts/deep-dive/notes.txt.gz")?
+
+        let tracked_gz = for o in rep.manifest.outputs {
+            if o == "index.html.gz" { break true }
+        } else { false }
+        let tracked_zst = for o in rep.manifest.outputs {
+            if o == "index.html.zst" { break true }
+        } else { false }
+        assert tracked_gz && tracked_zst
+
+        // marrow check passes cleanly on the built bundle site
+        let chk = check_site(BuildOptions { root: "/p3", today_override: "2026-12-25" })?
+        assert chk.broken.is_empty()
+    }
+}

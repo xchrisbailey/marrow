@@ -17,6 +17,8 @@ pub enum Cli {
         clean: bool,
         @cli.Command(long: "strict", help: "Fail build on broken internal links or fragments")
         strict: bool,
+        @cli.Command(long: "compress", help: "Emit .gz and .zst pre-compressed sibling files")
+        compress: bool,
     },
     /// Build and validate internal links, images, and heading fragments.
     Check {
@@ -64,12 +66,13 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
 
 pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
     match cmd {
-        .Build { root, out, minify, drafts, clean, strict } => {
+        .Build { root, out, minify, drafts, clean, strict, compress } => {
             let opts = marrow.builder.BuildOptions {
                 root: root.clone(),
                 out_dir_override: out.clone(),
                 minify_override: if minify { .Some(true) } else { .None },
                 drafts_override: if drafts { .Some(true) } else { .None },
+                compress_override: if compress { .Some(true) } else { .None },
                 clean: clean,
                 dev_mode: false,
                 strict: strict,

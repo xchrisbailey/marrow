@@ -190,3 +190,43 @@ test "lossy webp encoder falls back seamlessly to native pkg/image when cwebp un
         assert has_webp
     }
 }
+
+test "v3 phase 3: LQIP blur and color placeholders cached in .meta" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/lqip/assets/img")?
+        let png_bytes = make_test_png(32u32, 24u32)?
+        std.sys.Fs.write("/lqip/assets/img/photo.png", png_bytes)?
+
+        let cfg = marrow.config.default_config()
+        cfg.image_widths = [32u32]
+        cfg.image_formats = ["original"]
+        let reg = new_registry("/lqip", cfg)
+
+        let proc = process_image_with_opts(mut reg, "img/photo.png", [], [], true)?
+        assert proc.dom_color.starts_with("#")
+        assert proc.dom_color.len() == 7u64
+        assert proc.lqip_grid.split(",").len() == 16u64
+
+        let blur_attrs: Vec<marrow.directives.Attr> = [
+            marrow.directives.Attr { name: "alt", value: "Photo" },
+            marrow.directives.Attr { name: "placeholder", value: "blur" },
+        ]
+        let blur_html = render_picture_html(proc, blur_attrs.view_of())
+        assert blur_html.contains("style=\"background:url(&quot;data:image/svg+xml,")
+        assert blur_html.contains("background-color:${proc.dom_color}\"")
+
+        let color_attrs: Vec<marrow.directives.Attr> = [
+            marrow.directives.Attr { name: "alt", value: "Photo" },
+            marrow.directives.Attr { name: "placeholder", value: "color" },
+        ]
+        let color_html = render_picture_html(proc, color_attrs.view_of())
+        assert color_html.contains("style=\"background:${proc.dom_color}\"")
+
+        // Second run reloads dom_color and lqip_grid from .meta with 0 cache misses
+        let reg2 = new_registry("/lqip", cfg)
+        let proc2 = process_image_with_opts(mut reg2, "img/photo.png", [], [], true)?
+        assert reg2.cache_misses == 0u64
+        assert proc2.dom_color == proc.dom_color
+        assert proc2.lqip_grid == proc.lqip_grid
+    }
+}

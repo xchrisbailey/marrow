@@ -15,6 +15,12 @@ pub struct PageLink {
     pub slug: str
 }
 
+pub struct BundleAsset {
+    pub rel_name: str
+    pub abs_path: str
+    pub is_image: bool
+}
+
 pub struct PageEntry {
     pub source_path: str
     pub rel_path: str
@@ -49,6 +55,8 @@ pub struct PageEntry {
     pub raw_permalink: str = ""
     pub extra_globals: marrow.value.Value = marrow.value.empty_obj()
     pub extra_data_keys: Vec<str> = []
+    pub bundle_dir: str = ""
+    pub bundle_assets: Vec<BundleAsset> = []
 }
 
 pub struct RouteCollection {
@@ -172,6 +180,24 @@ priv fn first_segment(dir: str) -> str {
     v.to_owned()
 }
 
+priv fn last_segment(dir: str) -> str {
+    let n = dir.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if dir.byte(i) == '/' {
+            let v: view str = dir[(i + 1u64)..n]
+            return v.to_owned()
+        }
+    }
+    dir.clone()
+}
+
+priv fn is_raster_image_ext(ext: str) -> bool {
+    let lc = marrow.template.ascii_lower(ext)
+    lc == "png" || lc == "jpg" || lc == "jpeg" || lc == "webp" || lc == "gif" || lc == "bmp" || lc == "qoi" || lc == "ppm"
+}
+
 pub fn discover(root: str, site_url: str, include_drafts: bool) -> RouteCollection needs { std.sys.Fs } fails { RouteError } {
     let content_dir = std.path.join(root, "content")
     let exists = try {
@@ -189,6 +215,7 @@ pub fn discover(root: str, site_url: str, include_drafts: bool) -> RouteCollecti
     let pages: Vec<PageEntry> = []
     let all_files: Vec<str> = []
     let seen_outputs: Map<str, str> = Map.new()
+    let non_content_files: Vec<(str, str, str, bool)> = []
 
     for pair in raw_files {
         let full = pair.0.clone()
@@ -205,7 +232,12 @@ pub fn discover(root: str, site_url: str, include_drafts: bool) -> RouteCollecti
         } else {
             .None
         }
-        let .Some(kind) = kind_opt else { continue }
+        let .Some(kind) = kind_opt else {
+            if !dir.is_empty() {
+                non_content_files.push((move full, move dir, move filename, is_raster_image_ext(ext)))
+            }
+            continue
+        }
 
         all_files.push(full.clone())
 
@@ -326,8 +358,16 @@ pub fn discover(root: str, site_url: str, include_drafts: bool) -> RouteCollecti
         let is_double_ext_non_html = kind == .Template && has_dot(stem) && !stem.ends_with(".html") && !stem.ends_with(".htm")
         let is_html = !is_double_ext_non_html
         let section = first_segment(dir)
-        let eff_slug = if !custom_slug.is_empty() { custom_slug.clone() } else { stem.clone() }
-        let is_section_index = is_html && !dir.is_empty() && stem == "index"
+        let is_leaf_bundle = is_html && !dir.is_empty() && stem == "index" && dir.contains("/")
+        let eff_slug = if !custom_slug.is_empty() {
+            custom_slug.clone()
+        } else if is_leaf_bundle {
+            last_segment(dir)
+        } else {
+            stem.clone()
+        }
+        let is_section_index = is_html && !dir.is_empty() && stem == "index" && !dir.contains("/")
+        let bundle_dir = if is_html && !dir.is_empty() && stem == "index" { dir.clone() } else { "" }
 
         let out_rel: str = ""
         let url_path: str = ""
@@ -407,7 +447,53 @@ pub fn discover(root: str, site_url: str, include_drafts: bool) -> RouteCollecti
             paginate_section: move paginate_section,
             from_data: move from_data,
             raw_permalink: move custom_permalink,
+            bundle_dir: move bundle_dir,
         })
+    }
+
+    // Attach co-located non-content assets to matching index.* bundle pages
+    if !non_content_files.is_empty() {
+        let bundle_dir_to_idx: Map<str, u64> = Map.new()
+        for pi in 0u64..pages.len() {
+            if !pages[pi].bundle_dir.is_empty() {
+                bundle_dir_to_idx.insert(pages[pi].bundle_dir.clone(), pi)
+            }
+        }
+        for ncf in non_content_files {
+            let full_p = ncf.0.clone()
+            let fdir = ncf.1.clone()
+            let fname = ncf.2.clone()
+            let is_img = ncf.3
+            // Direct sibling match first, then nearest ancestor leaf bundle dir
+            let matched_idx: Option<(u64, str)> = match bundle_dir_to_idx.lookup(fdir) {
+                .Some(pi) => .Some((pi, fname.clone()))
+                .None => {
+                    let cur_d = fdir.clone()
+                    let rel_sub = fname.clone()
+                    let found: Option<(u64, str)> = .None
+                    while cur_d.contains("/") {
+                        let (parent, seg) = split_dir_and_name(cur_d)
+                        rel_sub = "$seg/$rel_sub"
+                        cur_d = move parent
+                        if bundle_dir_to_idx.lookup(cur_d) is .Some(pi) {
+                            found = .Some((pi, rel_sub.clone()))
+                            break
+                        }
+                    }
+                    found
+                }
+            }
+            if matched_idx is .Some((pi, rel_name)) {
+                all_files.push(full_p.clone())
+                let bassets = std.mem.replace(mut pages[pi].bundle_assets, [])
+                bassets.push(BundleAsset {
+                    rel_name: move rel_name,
+                    abs_path: move full_p,
+                    is_image: is_img,
+                })
+                pages[pi].bundle_assets = move bassets
+            }
+        }
     }
 
     pages.sort_by { a, b => marrow.value.cmp_str(a.url_path, b.url_path) }

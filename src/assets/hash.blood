@@ -186,12 +186,31 @@ pub fn write_hashed_output_if_missing(out_dir: str, out_rel: str, bytes: [u8]) n
     write_output_bytes(out_dir, out_rel, bytes)?
 }
 
+pub fn resolve_asset_abs(root: str, src_rel: str) -> str {
+    if src_rel.starts_with("@content/") {
+        let sub_v: view str = src_rel[9..src_rel.len()]
+        return std.path.join(std.path.join(root, "content"), sub_v.to_owned())
+    }
+    std.path.join(std.path.join(root, "assets"), src_rel)
+}
+
+pub fn read_inline_asset(reg: AssetRegistry, src_rel: str) -> (str, str) needs { std.sys.Fs } fails { AssetError } {
+    let abs = resolve_asset_abs(reg.root, src_rel)
+    let text = try {
+        std.sys.Fs.read_text(abs)?
+    } catch {
+        std.sys.IoError { .. } => fail AssetError { asset: src_rel.clone(), message: "inline asset not found at '$abs'" }
+        std.Malformed { .. } => fail AssetError { asset: src_rel.clone(), message: "inline asset '$src_rel' is not valid UTF-8" }
+    }
+    (move text, move abs)
+}
+
 pub fn emit_static_asset(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { std.sys.Fs } fails { AssetError } {
     let key = "static:$src_rel"
     if reg.emitted.lookup(key) is .Some(existing) {
         return existing
     }
-    let abs = std.path.join(std.path.join(reg.root, "assets"), src_rel)
+    let abs = resolve_asset_abs(reg.root, src_rel)
     let bytes = try {
         std.sys.Fs.read(abs)?
     } catch {

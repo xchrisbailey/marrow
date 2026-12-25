@@ -15,6 +15,8 @@ pub struct ProcessedImage {
     pub orig_format: str
     pub variants: Vec<ImageVariant>
     pub deps: Vec<str>
+    pub dom_color: str = ""
+    pub lqip_grid: str = ""
 }
 
 priv fn format_to_ext(fmt: image.Format) -> str {
@@ -116,6 +118,7 @@ pub struct ImageRequest {
     pub src_rel: str
     pub widths_override: Vec<u32>
     pub formats_override: Vec<str>
+    pub needs_placeholder: bool = false
 }
 
 struct ImageMetaParsed {
@@ -123,8 +126,104 @@ struct ImageMetaParsed {
     orig_h: u32
     orig_ext: str
     variant_hashes: Map<str, str>
+    dom_color: str
+    lqip_grid: str
     loaded: bool
     dirty: bool
+}
+
+priv fn push_hex_u8(v: u8, mut out: std.bytes.Bytes) {
+    let digits = "0123456789abcdef"
+    out.push_byte(digits.byte(((v >> 4u8) & 0xFu8).to_u64()))
+    out.push_byte(digits.byte((v & 0xFu8).to_u64()))
+}
+
+priv fn compute_lqip_meta(w: u32, h: u32, pixels: [u8]) -> (str, str) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if wu == 0u64 || hu == 0u64 || pixels.len() < wu * hu * 4u64 {
+        return ("", "")
+    }
+    // 4x4 grid averages + overall dominant/average color
+    let tot_r = 0u64
+    let tot_g = 0u64
+    let tot_b = 0u64
+    let tot_n = 0u64
+    let grid_b = std.bytes.Bytes.with_capacity(112u64)
+
+    for gy in 0u64..4u64 {
+        let y0 = (gy * hu) / 4u64
+        let y1 = ((gy + 1u64) * hu) / 4u64
+        let ye = if y1 > y0 { y1 } else if y0 < hu { y0 + 1u64 } else { hu }
+        let ystep = if ye - y0 > 8u64 { (ye - y0) / 8u64 } else { 1u64 }
+        for gx in 0u64..4u64 {
+            let x0 = (gx * wu) / 4u64
+            let x1 = ((gx + 1u64) * wu) / 4u64
+            let xe = if x1 > x0 { x1 } else if x0 < wu { x0 + 1u64 } else { wu }
+            let xstep = if xe - x0 > 8u64 { (xe - x0) / 8u64 } else { 1u64 }
+            let cr = 0u64
+            let cg = 0u64
+            let cb = 0u64
+            let cn = 0u64
+            let y = y0
+            while y < ye {
+                let x = x0
+                while x < xe {
+                    let off = (y * wu + x) * 4u64
+                    let a = pixels[off + 3u64].to_u64()
+                    let wt = if a > 0u64 { a } else { 1u64 }
+                    cr += pixels[off].to_u64() * wt
+                    cg += pixels[off + 1u64].to_u64() * wt
+                    cb += pixels[off + 2u64].to_u64() * wt
+                    cn += wt
+                    x += xstep
+                }
+                y += ystep
+            }
+            let rr = if cn > 0u64 { (cr / cn).to_u8() } else { 128u8 }
+            let gg = if cn > 0u64 { (cg / cn).to_u8() } else { 128u8 }
+            let bb = if cn > 0u64 { (cb / cn).to_u8() } else { 128u8 }
+            tot_r += rr.to_u64()
+            tot_g += gg.to_u64()
+            tot_b += bb.to_u64()
+            tot_n += 1u64
+            if grid_b.len() > 0u64 {
+                grid_b.push_byte(',')
+            }
+            push_hex_u8(rr, mut grid_b)
+            push_hex_u8(gg, mut grid_b)
+            push_hex_u8(bb, mut grid_b)
+        }
+    }
+
+    let dom_b = std.bytes.Bytes.with_capacity(7u64)
+    dom_b.push_byte('#')
+    push_hex_u8(if tot_n > 0u64 { (tot_r / tot_n).to_u8() } else { 128u8 }, mut dom_b)
+    push_hex_u8(if tot_n > 0u64 { (tot_g / tot_n).to_u8() } else { 128u8 }, mut dom_b)
+    push_hex_u8(if tot_n > 0u64 { (tot_b / tot_n).to_u8() } else { 128u8 }, mut dom_b)
+    (dom_b.to_str() ?? "", grid_b.to_str() ?? "")
+}
+
+priv fn build_blur_svg_data_uri(lqip_grid: str) -> str {
+    let cells = lqip_grid.split(",")
+    if cells.len() != 16u64 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 4' preserveAspectRatio='none'%3E%3Cfilter id='b'%3E%3CfeGaussianBlur stdDeviation='0.7'/%3E%3C/filter%3E%3Cg filter='url(%23b)'%3E")
+    for idx in 0u64..16u64 {
+        let gx = idx % 4u64
+        let gy = idx / 4u64
+        b.push_str("%3Crect x='")
+        b.push_u64(gx)
+        b.push_str("' y='")
+        b.push_u64(gy)
+        b.push_str("' width='1' height='1' fill='%23")
+        b.push_str(cells[idx])
+        b.push_str("'/%3E")
+    }
+    b.push_str("%3C/g%3E%3C/svg%3E")
+    b.to_str() ?? ""
 }
 
 priv fn make_image_memo_key(src_rel: str, widths_override: [u32], formats_override: [str]) -> str {
@@ -164,6 +263,8 @@ priv fn load_image_meta(meta_path: str) -> ImageMetaParsed needs { std.sys.Fs } 
                 let w_opt: Option<u64> = try { .Some(std.num.parse_u64(hdr_parts[off])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
                 let h_opt: Option<u64> = try { .Some(std.num.parse_u64(hdr_parts[off + 1u64])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
                 if w_opt is .Some(wv) && h_opt is .Some(hv) && wv > 0u64 && hv > 0u64 {
+                    let dom_color: str = ""
+                    let lqip_grid: str = ""
                     for li in 1u64..lines.len() {
                         let ln = lines[li].trim()
                         if ln.starts_with("v|") {
@@ -172,6 +273,12 @@ priv fn load_image_meta(meta_path: str) -> ImageMetaParsed needs { std.sys.Fs } 
                                 let vk = "${vp[1]}|${vp[2]}|${vp[3]}"
                                 variant_hashes.insert(move vk, vp[4].clone())
                             }
+                        } else if ln.starts_with("dom|") && ln.len() > 4u64 {
+                            let dv: view str = ln[4..ln.len()]
+                            dom_color = dv.to_owned()
+                        } else if ln.starts_with("lqip|") && ln.len() > 5u64 {
+                            let lv: view str = ln[5..ln.len()]
+                            lqip_grid = lv.to_owned()
                         }
                     }
                     return ImageMetaParsed {
@@ -179,6 +286,8 @@ priv fn load_image_meta(meta_path: str) -> ImageMetaParsed needs { std.sys.Fs } 
                         orig_h: hv.to_u32(),
                         orig_ext: hdr_parts[off + 2u64].clone(),
                         variant_hashes: move variant_hashes,
+                        dom_color: move dom_color,
+                        lqip_grid: move lqip_grid,
                         loaded: true,
                         dirty: off == 0u64,
                     }
@@ -191,12 +300,23 @@ priv fn load_image_meta(meta_path: str) -> ImageMetaParsed needs { std.sys.Fs } 
         orig_h: 0u32,
         orig_ext: "",
         variant_hashes: move variant_hashes,
+        dom_color: "",
+        lqip_grid: "",
         loaded: false,
         dirty: true,
     }
 }
 
-priv fn save_image_meta(img_cache_dir: str, meta_path: str, orig_w: u32, orig_h: u32, orig_ext: str, variant_hashes: Map<str, str>) needs { std.sys.Fs } {
+priv fn save_image_meta(
+    img_cache_dir: str,
+    meta_path: str,
+    orig_w: u32,
+    orig_h: u32,
+    orig_ext: str,
+    variant_hashes: Map<str, str>,
+    dom_color: str,
+    lqip_grid: str,
+) needs { std.sys.Fs } {
     let mb = std.bytes.Bytes.new()
     mb.push_str("v2|")
     mb.push_u64(orig_w.to_u64())
@@ -205,6 +325,16 @@ priv fn save_image_meta(img_cache_dir: str, meta_path: str, orig_w: u32, orig_h:
     mb.push_byte('|')
     mb.push_str(orig_ext)
     mb.push_byte('\n')
+    if !dom_color.is_empty() {
+        mb.push_str("dom|")
+        mb.push_str(dom_color)
+        mb.push_byte('\n')
+    }
+    if !lqip_grid.is_empty() {
+        mb.push_str("lqip|")
+        mb.push_str(lqip_grid)
+        mb.push_byte('\n')
+    }
     for vk in variant_hashes.keys_view() {
         if variant_hashes.get_view(vk) is .Some(vh) {
             mb.push_str("v|")
@@ -283,6 +413,9 @@ struct PreparedImage {
     orig_w: u32
     orig_h: u32
     orig_ext: str
+    dom_color: str
+    lqip_grid: str
+    needs_placeholder: bool
     variant_hashes: Map<str, str>
     meta_dirty: bool
     needs_decode: bool
@@ -296,6 +429,8 @@ struct DecodeOut {
     w: u32
     h: u32
     ext: str
+    dom_color: str
+    lqip_grid: str
     pixels: Vec<u8>
     err: Option<AssetError>
 }
@@ -401,7 +536,7 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
         }
         seen_keys.insert(memo_key.clone())
 
-        let abs = std.path.join(std.path.join(reg.root, "assets"), req.src_rel)
+        let abs = resolve_asset_abs(reg.root, req.src_rel)
         let raw_bytes = try {
             std.sys.Fs.read(abs)?
         } catch {
@@ -414,7 +549,7 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
         let (stem, _) = split_ext(base)
 
         let p_idx = prepared.len()
-        let needs_decode = !meta.loaded
+        let needs_decode = !meta.loaded || (req.needs_placeholder && meta.dom_color.is_empty())
         let decode_idx = -1i64
         if needs_decode {
             decode_idx = decode_indices.len().to_i64()
@@ -432,8 +567,11 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
             orig_w: meta.orig_w,
             orig_h: meta.orig_h,
             orig_ext: move meta.orig_ext,
+            dom_color: move meta.dom_color,
+            lqip_grid: move meta.lqip_grid,
+            needs_placeholder: req.needs_placeholder,
             variant_hashes: move meta.variant_hashes,
-            meta_dirty: meta.dirty,
+            meta_dirty: meta.dirty || needs_decode,
             needs_decode: needs_decode,
             decode_idx: decode_idx,
             widths_override: req.widths_override.clone(),
@@ -460,17 +598,24 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
                 })
             }
             match move res {
-                .Ok(hdr) => DecodeOut {
-                    w: hdr.w,
-                    h: hdr.h,
-                    ext: format_to_ext(hdr.format),
-                    pixels: move pixels,
-                    err: .None,
+                .Ok(hdr) => {
+                    let (dom, grid) = compute_lqip_meta(hdr.w, hdr.h, pixels.view_of())
+                    DecodeOut {
+                        w: hdr.w,
+                        h: hdr.h,
+                        ext: format_to_ext(hdr.format),
+                        dom_color: move dom,
+                        lqip_grid: move grid,
+                        pixels: move pixels,
+                        err: .None,
+                    }
                 }
                 .Err(ae) => DecodeOut {
                     w: 0u32,
                     h: 0u32,
                     ext: "",
+                    dom_color: "",
+                    lqip_grid: "",
                     pixels: [],
                     err: .Some(move ae),
                 }
@@ -484,6 +629,8 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
             prepared[p_idx].orig_w = dec_outs[di].w
             prepared[p_idx].orig_h = dec_outs[di].h
             prepared[p_idx].orig_ext = dec_outs[di].ext.clone()
+            prepared[p_idx].dom_color = dec_outs[di].dom_color.clone()
+            prepared[p_idx].lqip_grid = dec_outs[di].lqip_grid.clone()
             decoded_sources.push(image.Image {
                 w: dec_outs[di].w,
                 h: dec_outs[di].h,
@@ -608,17 +755,24 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
                 })
             }
             match move res {
-                .Ok(hdr) => DecodeOut {
-                    w: hdr.w,
-                    h: hdr.h,
-                    ext: format_to_ext(hdr.format),
-                    pixels: move pixels,
-                    err: .None,
+                .Ok(hdr) => {
+                    let (dom, grid) = compute_lqip_meta(hdr.w, hdr.h, pixels.view_of())
+                    DecodeOut {
+                        w: hdr.w,
+                        h: hdr.h,
+                        ext: format_to_ext(hdr.format),
+                        dom_color: move dom,
+                        lqip_grid: move grid,
+                        pixels: move pixels,
+                        err: .None,
+                    }
                 }
                 .Err(ae) => DecodeOut {
                     w: 0u32,
                     h: 0u32,
                     ext: "",
+                    dom_color: "",
+                    lqip_grid: "",
                     pixels: [],
                     err: .Some(move ae),
                 }
@@ -627,6 +781,12 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
         for li in 0u64..late_decode_indices.len() {
             if late_outs[li].err is .Some(ae) {
                 fail ae.clone()
+            }
+            let p_idx = late_decode_indices[li]
+            if prepared[p_idx].dom_color.is_empty() && !late_outs[li].dom_color.is_empty() {
+                prepared[p_idx].dom_color = late_outs[li].dom_color.clone()
+                prepared[p_idx].lqip_grid = late_outs[li].lqip_grid.clone()
+                prepared[p_idx].meta_dirty = true
             }
             decoded_sources.push(image.Image {
                 w: late_outs[li].w,
@@ -853,6 +1013,8 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
                 prepared[p_idx].orig_h,
                 prepared[p_idx].orig_ext,
                 prepared[p_idx].variant_hashes,
+                prepared[p_idx].dom_color,
+                prepared[p_idx].lqip_grid,
             )
         }
 
@@ -862,26 +1024,42 @@ pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) ne
             orig_format: prepared[p_idx].orig_ext.clone(),
             variants: move variants,
             deps: [prepared[p_idx].abs.clone()],
+            dom_color: prepared[p_idx].dom_color.clone(),
+            lqip_grid: prepared[p_idx].lqip_grid.clone(),
         }
         reg.processed_images.insert(prepared[p_idx].memo_key.clone(), move result)
     }
 }
 
-pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<u32>, formats_override: Vec<str>) -> ProcessedImage needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { AssetError } {
+pub fn process_image_with_opts(
+    mut reg: AssetRegistry,
+    src_rel: str,
+    widths_override: Vec<u32>,
+    formats_override: Vec<str>,
+    needs_placeholder: bool,
+) -> ProcessedImage needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { AssetError } {
     let memo_key = make_image_memo_key(src_rel, widths_override.view_of(), formats_override.view_of())
     if reg.processed_images.lookup(memo_key) is .Some(existing) {
-        return existing
+        if !needs_placeholder || !existing.dom_color.is_empty() {
+            return existing
+        }
+        let _ = reg.processed_images.remove(memo_key)
     }
     let reqs: Vec<ImageRequest> = [ImageRequest {
         src_rel: src_rel.clone(),
         widths_override: widths_override.clone(),
         formats_override: formats_override.clone(),
+        needs_placeholder: needs_placeholder,
     }]
     process_images_batch(mut reg, reqs.view_of())?
     match reg.processed_images.lookup(memo_key) {
         .Some(res) => res
         .None => fail AssetError { asset: src_rel.clone(), message: "image processing produced no output" }
     }
+}
+
+priv fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<u32>, formats_override: Vec<str>) -> ProcessedImage needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { AssetError } {
+    process_image_with_opts(mut reg, src_rel, widths_override, formats_override, false)?
 }
 
 priv fn build_srcset(variants: [ImageVariant], fmt: str) -> str {
@@ -918,6 +1096,34 @@ pub fn render_picture_html(proc: ProcessedImage, attrs: [marrow.directives.Attr]
     let decoding = find_attr(attrs, "decoding") ?? "async"
     let fetchpriority = find_attr(attrs, "fetchpriority") ?? ""
     let cls = find_attr(attrs, "class") ?? ""
+    let placeholder = marrow.template.ascii_lower((find_attr(attrs, "placeholder") ?? "").trim())
+    let extra_style = find_attr(attrs, "style") ?? ""
+
+    let ph_style = if placeholder == "blur" && !proc.lqip_grid.is_empty() {
+        let uri = build_blur_svg_data_uri(proc.lqip_grid)
+        if !uri.is_empty() {
+            if !proc.dom_color.is_empty() {
+                "background:url(\"$uri\") center/cover no-repeat;background-color:${proc.dom_color}"
+            } else {
+                "background:url(\"$uri\") center/cover no-repeat"
+            }
+        } else if !proc.dom_color.is_empty() {
+            "background:${proc.dom_color}"
+        } else {
+            ""
+        }
+    } else if (placeholder == "color" || placeholder == "blur") && !proc.dom_color.is_empty() {
+        "background:${proc.dom_color}"
+    } else {
+        ""
+    }
+    let combined_style = if !ph_style.is_empty() && !extra_style.is_empty() {
+        "$ph_style;$extra_style"
+    } else if !ph_style.is_empty() {
+        move ph_style
+    } else {
+        move extra_style
+    }
 
     // Collect distinct formats in order; last non-webp format (or original) is the <img> fallback
     let fmts: Vec<str> = []
@@ -997,6 +1203,11 @@ pub fn render_picture_html(proc: ProcessedImage, attrs: [marrow.directives.Attr]
     if !cls.is_empty() {
         out.push_str(" class=\"")
         marrow.highlight.html_escape_into(cls, mut out)
+        out.push_str("\"")
+    }
+    if !combined_style.is_empty() {
+        out.push_str(" style=\"")
+        marrow.highlight.html_escape_into(combined_style, mut out)
         out.push_str("\"")
     }
     if !fetchpriority.is_empty() {

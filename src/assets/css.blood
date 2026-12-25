@@ -273,6 +273,16 @@ pub fn minify_css(css: str) -> str {
     out.to_str() ?? ""
 }
 
+pub fn bundle_css_inline(mut reg: AssetRegistry, src_rel: str) -> (str, Vec<str>) needs { std.sys.Fs } fails { AssetError } {
+    let stack: Vec<str> = []
+    let deps: Vec<str> = []
+    let raw = std.bytes.Bytes.new()
+    inline_css_rec(mut reg, src_rel, mut stack, mut deps, mut raw)?
+    let bundled = raw.to_str() ?? ""
+    let final_css = if reg.minify { minify_css(bundled) } else { bundled }
+    (move final_css, move deps)
+}
+
 pub fn bundle_css(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { std.sys.Fs } fails { AssetError } {
     let key = "css:$src_rel"
     if reg.emitted.lookup(key) is .Some(existing) {

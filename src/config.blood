@@ -54,6 +54,7 @@ pub struct Config {
     pub base_path: str = ""
     pub minify: bool = false
     pub drafts: bool = false
+    pub compress: bool = false
     pub heading_ids: bool = true
     pub unsafe_html: bool = true
     pub highlight: bool = true
@@ -203,6 +204,11 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
         if build_val.get("drafts") is .Some(v) {
             if v.as_bool() is .Some(b) {
                 cfg.drafts = b
+            }
+        }
+        if build_val.get("compress") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.compress = b
             }
         }
     }
