@@ -21,6 +21,13 @@ pub enum ImageEncoder {
     Cwebp
 }
 
+@derive(Copy, Eq)
+pub enum AnchorLinks {
+    None
+    Left
+    Right
+}
+
 pub struct SiteConfig {
     pub title: str = ""
     pub url: str = ""
@@ -51,6 +58,8 @@ pub struct Config {
     pub unsafe_html: bool = true
     pub highlight: bool = true
     pub mermaid: bool = true
+    pub math: bool = true
+    pub anchor_links: AnchorLinks = .None
     pub image_widths: Vec<u32> = [400u32, 800u32, 1200u32]
     pub image_formats: Vec<str> = ["webp", "original"]
     pub jpeg_quality: u32 = 82u32
@@ -223,6 +232,27 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
         if md_val.get("mermaid") is .Some(v) {
             if v.as_bool() is .Some(b) {
                 cfg.mermaid = b
+            }
+        }
+        if md_val.get("math") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.math = b
+            }
+        }
+        if md_val.get("anchor_links") is .Some(v) {
+            match v.as_str() {
+                .Some(s) => {
+                    if s == "none" || s == "false" || s.is_empty() {
+                        cfg.anchor_links = .None
+                    } else if s == "left" {
+                        cfg.anchor_links = .Left
+                    } else if s == "right" {
+                        cfg.anchor_links = .Right
+                    } else {
+                        fail .InvalidValue { field: "markdown.anchor_links", message: "unknown anchor_links '$s' (expected none, left, or right)" }
+                    }
+                }
+                .None => fail .InvalidValue { field: "markdown.anchor_links", message: "expected string (none, left, or right)" }
             }
         }
     }

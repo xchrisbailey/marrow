@@ -6,6 +6,9 @@ pub struct MarkdownOptions {
     pub unsafe_html: bool = true
     pub highlight: bool = true
     pub mermaid: bool = true
+    pub math: bool = true
+    pub anchor_links: marrow.config.AnchorLinks = .None
+    pub footnotes: bool = true
 }
 
 pub struct TocEntry {
@@ -27,7 +30,14 @@ pub fn options_hash(opts: MarkdownOptions) -> str {
     let u = if opts.unsafe_html { "1" } else { "0" }
     let hl = if opts.highlight { "1" } else { "0" }
     let m = if opts.mermaid { "1" } else { "0" }
-    "v2-$h$u$hl$m"
+    let ma = if opts.math { "1" } else { "0" }
+    let an = match opts.anchor_links {
+        .None => "n"
+        .Left => "l"
+        .Right => "r"
+    }
+    let fn_s = if opts.footnotes { "1" } else { "0" }
+    "v3-$h$u$hl$m$ma$an$fn_s"
 }
 
 pub fn toc_to_value(toc: [TocEntry]) -> marrow.value.Value {
@@ -272,18 +282,679 @@ pub fn render_mermaid_block(code: str) -> Option<str> {
     .Some("<figure class=\"mermaid\">$scoped</figure>\n")
 }
 
-priv fn extract_lang(info: str) -> str {
-    let t = info.trim()
-    let i = 0u64
-    while i < t.len() {
-        let ch = t.byte(i)
-        if ch == ' ' || ch == '\t' {
-            break
+priv fn push_f32_2dp(v: f32, mut out: std.bytes.Bytes) {
+    let scaled_f = v.to_f64() * 100.0
+    let neg = scaled_f < 0.0
+    let abs_f = if neg { -scaled_f } else { scaled_f }
+    let rounded = (abs_f + 0.5).to_i64()
+    if rounded == 0 {
+        out.push_byte('0')
+        return
+    }
+    if neg {
+        out.push_byte('-')
+    }
+    let whole = (rounded / 100).to_u64()
+    let frac = (rounded % 100).to_u64()
+    out.push_u64(whole)
+    if frac > 0u64 {
+        out.push_byte('.')
+        if frac < 10u64 {
+            out.push_byte('0')
+            out.push_u64(frac)
+        } else if frac % 10u64 == 0u64 {
+            out.push_u64(frac / 10u64)
+        } else {
+            out.push_u64(frac)
         }
+    }
+}
+
+priv fn push_codepoint_xml_escaped(cp: u32, mut out: std.bytes.Bytes) {
+    if cp == 0x26u32 {
+        out.push_str("&amp;")
+    } else if cp == 0x3Cu32 {
+        out.push_str("&lt;")
+    } else if cp == 0x3Eu32 {
+        out.push_str("&gt;")
+    } else if cp == 0x22u32 {
+        out.push_str("&quot;")
+    } else if cp == 0x27u32 {
+        out.push_str("&#39;")
+    } else if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn render_math_svg(tex: str, display: bool) -> str {
+    let trimmed = tex.trim()
+    let lopts = if display {
+        math.tex.LayoutOptions.display(20.0f32)
+    } else {
+        math.tex.LayoutOptions.inline(16.0f32)
+    }
+    let mbox_opt: Option<math.tex.MathBox> = try {
+        .Some(math.tex.typeset(trimmed, lopts)?)
+    } catch {
+        math.tex.Error.Parse { .. } => .None
+        math.tex.Error.Layout { .. } => .None
+    }
+    let .Some(mbox) = mbox_opt else {
+        let esc = marrow.highlight.html_escape(trimmed)
+        if display {
+            return "<div class=\"math math-display math-error\"><code>$esc</code></div>\n"
+        }
+        return "<span class=\"math math-inline math-error\"><code>$esc</code></span>"
+    }
+
+    let pad = 2.0f32
+    let w = mbox.width + pad * 2.0f32
+    let total_h = mbox.height + mbox.depth + pad * 2.0f32
+    let baseline_y = mbox.height + pad
+    let out = std.bytes.Bytes.with_capacity(256u64 + mbox.items.len() * 64u64)
+
+    if display {
+        out.push_str("<div class=\"math math-display\" role=\"math\" aria-label=\"")
+    } else {
+        out.push_str("<span class=\"math math-inline\" role=\"math\" aria-label=\"")
+    }
+    marrow.highlight.html_escape_into(trimmed, mut out)
+    out.push_str("\"><svg class=\"math-svg\" xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    push_f32_2dp(w, mut out)
+    out.push_str("\" height=\"")
+    push_f32_2dp(total_h, mut out)
+    out.push_str("\" viewBox=\"0 0 ")
+    push_f32_2dp(w, mut out)
+    out.push_byte(' ')
+    push_f32_2dp(total_h, mut out)
+    out.push_str("\"")
+    if !display && mbox.depth > 0.0f32 {
+        out.push_str(" style=\"vertical-align:-")
+        push_f32_2dp(mbox.depth + pad, mut out)
+        out.push_str("px\"")
+    }
+    out.push_str(" fill=\"currentColor\" font-family=\"STIX Two Math, Cambria Math, Latin Modern Math, serif\">")
+
+    for item in mbox.items {
+        match item {
+            .Glyph { x, y, size, codepoint, .. } => {
+                let gx = x + pad
+                let gy = baseline_y - y
+                out.push_str("<text x=\"")
+                push_f32_2dp(gx, mut out)
+                out.push_str("\" y=\"")
+                push_f32_2dp(gy, mut out)
+                out.push_str("\" font-size=\"")
+                push_f32_2dp(size, mut out)
+                out.push_str("\">")
+                push_codepoint_xml_escaped(codepoint, mut out)
+                out.push_str("</text>")
+            }
+            .Rule { x, y, width: rw, height: rh } => {
+                let rx = x + pad
+                let ry = baseline_y - y - rh
+                out.push_str("<rect x=\"")
+                push_f32_2dp(rx, mut out)
+                out.push_str("\" y=\"")
+                push_f32_2dp(ry, mut out)
+                out.push_str("\" width=\"")
+                push_f32_2dp(rw, mut out)
+                out.push_str("\" height=\"")
+                push_f32_2dp(rh, mut out)
+                out.push_str("\" />")
+            }
+            .Text { x, y, size, byte_off, byte_len } => {
+                if mbox.text_at(byte_off, byte_len) is .Some(tstr) {
+                    let tx = x + pad
+                    let ty = baseline_y - y
+                    out.push_str("<text x=\"")
+                    push_f32_2dp(tx, mut out)
+                    out.push_str("\" y=\"")
+                    push_f32_2dp(ty, mut out)
+                    out.push_str("\" font-size=\"")
+                    push_f32_2dp(size, mut out)
+                    out.push_str("\">")
+                    marrow.highlight.html_escape_into(tstr, mut out)
+                    out.push_str("</text>")
+                }
+            }
+        }
+    }
+
+    if display {
+        out.push_str("</svg></div>\n")
+    } else {
+        out.push_str("</svg></span>")
+    }
+    out.to_str() ?? ""
+}
+
+struct MathSlot {
+    html: str
+    display: bool
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn preprocess_math(src: str) -> (str, Vec<MathSlot>) {
+    if !src.contains("$") {
+        return (src.clone(), [])
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let slots: Vec<MathSlot> = []
+    let n = src.len()
+    let i = 0u64
+    let at_line_start = true
+    let in_fence = false
+    let fence_char: u8 = 0u8
+    let inline_ticks = 0u64
+
+    while i < n {
+        if at_line_start && inline_ticks == 0u64 {
+            let j = i
+            while j < n && src.byte(j) == ' ' && j - i < 3u64 {
+                j += 1u64
+            }
+            if j + 2u64 < n {
+                let c0 = src.byte(j)
+                if (c0 == '`' || c0 == '~') && src.byte(j + 1u64) == c0 && src.byte(j + 2u64) == c0 {
+                    if !in_fence {
+                        in_fence = true
+                        fence_char = c0
+                    } else if c0 == fence_char {
+                        in_fence = false
+                        fence_char = 0u8
+                    }
+                }
+            }
+        }
+
+        if in_fence {
+            let ch = src.byte(i)
+            out.push_byte(ch)
+            at_line_start = ch == '\n'
+            i += 1u64
+            continue
+        }
+
+        if src.byte(i) == '`' {
+            let tstart = i
+            while i < n && src.byte(i) == '`' {
+                out.push_byte('`')
+                i += 1u64
+            }
+            let cnt = i - tstart
+            if inline_ticks == 0u64 {
+                inline_ticks = cnt
+            } else if inline_ticks == cnt {
+                inline_ticks = 0u64
+            }
+            at_line_start = false
+            continue
+        }
+
+        if inline_ticks == 0u64 && src.byte(i) == '$' {
+            let escaped = i > 0u64 && src.byte(i - 1u64) == '\\'
+            if !escaped {
+                // Display math $$...$$
+                if i + 1u64 < n && src.byte(i + 1u64) == '$' {
+                    let close_opt: Option<u64> = try {
+                        .Some(src.find_from("$$", i + 2u64)?)
+                    } catch {
+                        std.NotFound { .. } => .None
+                    }
+                    if close_opt is .Some(close_at) {
+                        let tex_v: view str = src[(i + 2u64)..close_at]
+                        let tex_s = tex_v.to_owned().trim()
+                        if !tex_s.is_empty() {
+                            let idx = slots.len()
+                            slots.push(MathSlot { html: render_math_svg(tex_s, true), display: true })
+                            out.push_str("@@MARROW_MATH_")
+                            out.push_u64(idx)
+                            out.push_str("@@")
+                            i = close_at + 2u64
+                            at_line_start = false
+                            continue
+                        }
+                    }
+                } else if i + 1u64 < n && !is_ws_byte(src.byte(i + 1u64)) {
+                    // Inline math $...$ (must stay within same paragraph, non-ws inside edges, not followed by digit)
+                    let j = i + 1u64
+                    let found_close: Option<u64> = .None
+                    while j < n {
+                        let cj = src.byte(j)
+                        if cj == '\\' && j + 1u64 < n {
+                            j += 2u64
+                            continue
+                        }
+                        if cj == '\n' && j + 1u64 < n && src.byte(j + 1u64) == '\n' {
+                            break
+                        }
+                        if cj == '$' {
+                            let prev_ok = j > i + 1u64 && !is_ws_byte(src.byte(j - 1u64))
+                            let next_ok = (j + 1u64 >= n) || !is_digit_byte(src.byte(j + 1u64))
+                            if prev_ok && next_ok {
+                                found_close = .Some(j)
+                                break
+                            }
+                            break
+                        }
+                        j += 1u64
+                    }
+                    if found_close is .Some(close_at) {
+                        let tex_v: view str = src[(i + 1u64)..close_at]
+                        let tex_s = tex_v.to_owned()
+                        let idx = slots.len()
+                        slots.push(MathSlot { html: render_math_svg(tex_s, false), display: false })
+                        out.push_str("@@MARROW_MATH_")
+                        out.push_u64(idx)
+                        out.push_str("@@")
+                        i = close_at + 1u64
+                        at_line_start = false
+                        continue
+                    }
+                }
+            }
+        }
+
+        let ch = src.byte(i)
+        out.push_byte(ch)
+        at_line_start = ch == '\n'
         i += 1u64
     }
-    let v: view str = t[0..i]
-    v.to_owned()
+
+    (out.to_str() ?? "", move slots)
+}
+
+priv fn restore_math_slots(move html: str, slots: [MathSlot]) -> str {
+    if slots.is_empty() {
+        return html
+    }
+    let cur = move html
+    for i in 0u64..slots.len() {
+        let num_s: str = ""
+        std.text.push_u64(mut num_s, i)
+        let token = "@@MARROW_MATH_$num_s@@"
+        if slots[i].display {
+            cur = cur.replace("<p>$token</p>\n", slots[i].html)
+            cur = cur.replace("<p>$token</p>", slots[i].html)
+        }
+        cur = cur.replace(token, slots[i].html)
+    }
+    cur
+}
+
+struct FootnoteEntry {
+    id: str
+    slug: str
+    body: str
+    ref_ids: Vec<str>
+}
+
+struct FootnotePreprocess {
+    markdown: str
+    ref_slots: Vec<str>
+    ordered: Vec<FootnoteEntry>
+}
+
+priv fn is_valid_fn_id(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_ws_byte(b) || b == ']' || b == '[' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_fn_def_header(line: str) -> Option<(str, str)> {
+    if !line.starts_with("[^") {
+        return .None
+    }
+    let close_opt: Option<u64> = try {
+        .Some(line.find("]:")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(close_at) = close_opt else { return .None }
+    let id_v: view str = line[2..close_at]
+    let id = id_v.to_owned()
+    if !is_valid_fn_id(id) {
+        return .None
+    }
+    let rest_v: view str = line[(close_at + 2u64)..line.len()]
+    .Some((move id, rest_v.to_owned().trim()))
+}
+
+priv fn preprocess_footnotes(src: str) -> FootnotePreprocess {
+    if !src.contains("[^") {
+        return FootnotePreprocess { markdown: src.clone(), ref_slots: [], ordered: [] }
+    }
+
+    // Pass 1: extract [^id]: definitions while skipping fenced code blocks
+    let defs: Map<str, str> = Map.new()
+    let kept = std.bytes.Bytes.with_capacity(src.len())
+    let lines_vec: Vec<str> = []
+    for ln in src.lines() {
+        lines_vec.push(ln.clone())
+    }
+    let li = 0u64
+    let in_fence = false
+    let fence_char: u8 = 0u8
+    while li < lines_vec.len() {
+        let line = lines_vec[li]
+        let trimmed_lead = line.trim_start()
+        if trimmed_lead.len() >= 3u64 {
+            let c0 = trimmed_lead.byte(0u64)
+            if (c0 == '`' || c0 == '~') && trimmed_lead.byte(1u64) == c0 && trimmed_lead.byte(2u64) == c0 {
+                if !in_fence {
+                    in_fence = true
+                    fence_char = c0
+                } else if c0 == fence_char {
+                    in_fence = false
+                    fence_char = 0u8
+                }
+            }
+        }
+        if !in_fence {
+            if parse_fn_def_header(line) is .Some((id, first_text)) {
+                let body = std.bytes.Bytes.new()
+                if !first_text.is_empty() {
+                    body.push_str(first_text)
+                }
+                li += 1u64
+                while li < lines_vec.len() {
+                    let cont = lines_vec[li]
+                    if cont.starts_with("    ") {
+                        let cv: view str = cont[4..cont.len()]
+                        if body.len() > 0u64 { body.push_byte('\n') }
+                        body.push_str(cv)
+                        li += 1u64
+                    } else if cont.starts_with("\t") {
+                        let cv: view str = cont[1..cont.len()]
+                        if body.len() > 0u64 { body.push_byte('\n') }
+                        body.push_str(cv)
+                        li += 1u64
+                    } else if cont.trim().is_empty() {
+                        // Look ahead to see if next non-empty line is indented continuation
+                        if li + 1u64 < lines_vec.len() && (lines_vec[li + 1u64].starts_with("    ") || lines_vec[li + 1u64].starts_with("\t")) {
+                            body.push_byte('\n')
+                            li += 1u64
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                defs.insert(move id, body.to_str() ?? "")
+                continue
+            }
+        }
+        kept.push_str(line)
+        kept.push_byte('\n')
+        li += 1u64
+    }
+
+    if defs.is_empty() {
+        return FootnotePreprocess { markdown: src.clone(), ref_slots: [], ordered: [] }
+    }
+
+    // Pass 2: replace [^id] references (outside code fences & inline code) with slots
+    let body_src = kept.to_str() ?? ""
+    let out = std.bytes.Bytes.with_capacity(body_src.len())
+    let ref_slots: Vec<str> = []
+    let ordered: Vec<FootnoteEntry> = []
+    let id_to_idx: Map<str, u64> = Map.new()
+
+    let n = body_src.len()
+    let i = 0u64
+    let at_line_start = true
+    let in_f = false
+    let fch: u8 = 0u8
+    let ticks = 0u64
+
+    while i < n {
+        if at_line_start && ticks == 0u64 {
+            let j = i
+            while j < n && body_src.byte(j) == ' ' && j - i < 3u64 {
+                j += 1u64
+            }
+            if j + 2u64 < n {
+                let c0 = body_src.byte(j)
+                if (c0 == '`' || c0 == '~') && body_src.byte(j + 1u64) == c0 && body_src.byte(j + 2u64) == c0 {
+                    if !in_f {
+                        in_f = true
+                        fch = c0
+                    } else if c0 == fch {
+                        in_f = false
+                        fch = 0u8
+                    }
+                }
+            }
+        }
+        if in_f {
+            let ch = body_src.byte(i)
+            out.push_byte(ch)
+            at_line_start = ch == '\n'
+            i += 1u64
+            continue
+        }
+        if body_src.byte(i) == '`' {
+            let ts = i
+            while i < n && body_src.byte(i) == '`' {
+                out.push_byte('`')
+                i += 1u64
+            }
+            let cnt = i - ts
+            if ticks == 0u64 { ticks = cnt } else if ticks == cnt { ticks = 0u64 }
+            at_line_start = false
+            continue
+        }
+        if ticks == 0u64 && i + 2u64 < n && body_src.byte(i) == '[' && body_src.byte(i + 1u64) == '^' {
+            let close_opt: Option<u64> = try {
+                .Some(body_src.find_from("]", i + 2u64)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            if close_opt is .Some(close_at) {
+                let id_v: view str = body_src[(i + 2u64)..close_at]
+                let id = id_v.to_owned()
+                if is_valid_fn_id(id) {
+                    if defs.lookup(id) is .Some(def_body) {
+                        let ord_idx = match id_to_idx.lookup(id) {
+                            .Some(existing) => existing
+                            .None => {
+                                let new_idx = ordered.len()
+                                let slug = slugify_heading(id)
+                                let safe_slug = if slug.is_empty() {
+                                    let ns: str = ""
+                                    std.text.push_u64(mut ns, new_idx + 1u64)
+                                    move ns
+                                } else {
+                                    move slug
+                                }
+                                id_to_idx.insert(id.clone(), new_idx)
+                                ordered.push(FootnoteEntry {
+                                    id: id.clone(),
+                                    slug: move safe_slug,
+                                    body: move def_body,
+                                    ref_ids: [],
+                                })
+                                new_idx
+                            }
+                        }
+                        let num = ord_idx + 1u64
+                        let ref_n = ordered[ord_idx].ref_ids.len() + 1u64
+                        let fslug = ordered[ord_idx].slug.clone()
+                        let ref_id = if ref_n == 1u64 {
+                            "fnref-$fslug"
+                        } else {
+                            let rs: str = ""
+                            std.text.push_u64(mut rs, ref_n)
+                            "fnref-$fslug-$rs"
+                        }
+                        let cur_entry = std.mem.replace(mut ordered[ord_idx], FootnoteEntry { id: "", slug: "", body: "", ref_ids: [] })
+                        cur_entry.ref_ids.push(ref_id.clone())
+                        ordered[ord_idx] = move cur_entry
+
+                        let num_s: str = ""
+                        std.text.push_u64(mut num_s, num)
+                        let slot_html = "<sup class=\"footnote-ref\" id=\"$ref_id\"><a href=\"#fn-$fslug\">$num_s</a></sup>"
+                        let slot_idx = ref_slots.len()
+                        ref_slots.push(move slot_html)
+                        out.push_str("@@MARROW_FN_")
+                        out.push_u64(slot_idx)
+                        out.push_str("@@")
+                        i = close_at + 1u64
+                        at_line_start = false
+                        continue
+                    }
+                }
+            }
+        }
+        let ch = body_src.byte(i)
+        out.push_byte(ch)
+        at_line_start = ch == '\n'
+        i += 1u64
+    }
+
+    FootnotePreprocess {
+        markdown: out.to_str() ?? "",
+        ref_slots: move ref_slots,
+        ordered: move ordered,
+    }
+}
+
+priv fn restore_footnote_slots(move html: str, slots: [str]) -> str {
+    if slots.is_empty() {
+        return html
+    }
+    let cur = move html
+    for i in 0u64..slots.len() {
+        let num_s: str = ""
+        std.text.push_u64(mut num_s, i)
+        cur = cur.replace("@@MARROW_FN_$num_s@@", slots[i])
+    }
+    cur
+}
+
+priv fn render_footnotes_section(ordered: [FootnoteEntry], opts: MarkdownOptions) -> str {
+    if ordered.is_empty() {
+        return ""
+    }
+    let inner_opts = MarkdownOptions {
+        heading_ids: false,
+        unsafe_html: opts.unsafe_html,
+        highlight: opts.highlight,
+        mermaid: opts.mermaid,
+        math: opts.math,
+        anchor_links: .None,
+        footnotes: false,
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("<section class=\"footnotes\" role=\"doc-endnotes\">\n<hr />\n<ol>\n")
+    for entry in ordered {
+        out.push_str("<li id=\"fn-")
+        marrow.highlight.html_escape_into(entry.slug, mut out)
+        out.push_str("\">\n")
+        let rendered = render_full(entry.body, inner_opts).html
+        let backlinks = std.bytes.Bytes.new()
+        for rid in entry.ref_ids {
+            backlinks.push_str(" <a href=\"#")
+            marrow.highlight.html_escape_into(rid, mut backlinks)
+            backlinks.push_str("\" class=\"footnote-backref\" aria-label=\"Back to content\">&#8617;</a>")
+        }
+        let bl_str = backlinks.to_str() ?? ""
+        let trimmed_r = rendered.trim_end()
+        if trimmed_r.ends_with("</p>") {
+            let head_v: view str = trimmed_r[0..(trimmed_r.len() - 4u64)]
+            out.push_str(head_v)
+            out.push_str(bl_str)
+            out.push_str("</p>\n")
+        } else {
+            out.push_str(rendered)
+            out.push_str(bl_str)
+            out.push_byte('\n')
+        }
+        out.push_str("</li>\n")
+    }
+    out.push_str("</ol>\n</section>\n")
+    out.to_str() ?? ""
+}
+
+struct CalloutHeader {
+    kind: str
+    title: str
+    body_offset: u64
+}
+
+priv fn parse_callout_header(pbytes: [u8]) -> Option<CalloutHeader> {
+    let s = std.text.from_utf8_slice(pbytes) ?? ""
+    if !s.starts_with("[!") {
+        return .None
+    }
+    let nl_opt: Option<u64> = try {
+        .Some(s.find("\n")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let first_end = nl_opt ?? s.len()
+    let first_v: view str = s[0..first_end]
+    let first_line = first_v.to_owned()
+    let close_opt: Option<u64> = try {
+        .Some(first_line.find("]")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(close_at) = close_opt else { return .None }
+    if close_at <= 2u64 {
+        return .None
+    }
+    let raw_kind_v: view str = first_line[2..close_at]
+    let lc_kind = marrow.template.ascii_lower(raw_kind_v.to_owned().trim())
+    let default_title = if lc_kind == "note" {
+        "Note"
+    } else if lc_kind == "tip" {
+        "Tip"
+    } else if lc_kind == "important" {
+        "Important"
+    } else if lc_kind == "warning" {
+        "Warning"
+    } else if lc_kind == "caution" {
+        "Caution"
+    } else {
+        return .None
+    }
+    let after_v: view str = first_line[(close_at + 1u64)..first_line.len()]
+    let custom_title = after_v.to_owned().trim()
+    let title = if custom_title.is_empty() { default_title.clone() } else { move custom_title }
+    let body_offset = match nl_opt {
+        .Some(nl) => nl + 1u64
+        .None => s.len()
+    }
+    .Some(CalloutHeader { kind: move lc_kind, title: move title, body_offset: body_offset })
 }
 
 priv fn slice_str(bytes: [u8], sp: md.Span) -> str {
@@ -517,26 +1188,85 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
         .None => ""
     }
 
-    let out = std.bytes.Bytes.with_capacity(src.len() + 128u64)
+    let fn_pre = if opts.footnotes && src.contains("[^") {
+        preprocess_footnotes(src)
+    } else {
+        FootnotePreprocess { markdown: src.clone(), ref_slots: [], ordered: [] }
+    }
+    let empty_math: Vec<MathSlot> = []
+    let (work_src, math_slots) = if opts.math && fn_pre.markdown.contains("$") {
+        preprocess_math(fn_pre.markdown)
+    } else {
+        (fn_pre.markdown.clone(), move empty_math)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(work_src.len() + 128u64)
     let slug_counts: Map<str, u64> = Map.new()
     let toc: Vec<TocEntry> = []
     let word_count = 0u64
     let first_para_plain: str = ""
+    let quote_stack: Vec<bool> = []
+    let next_para_body_offset: Option<u64> = .None
 
-    md.parse_events(src, .Gfm) { batch, mut inl =>
+    md.parse_events(work_src, .Gfm) { batch, mut inl =>
         let events = batch.events
         let text = batch.text
         for idx in 0u64..events.len() {
             let ev = events[idx]
             match ev {
                 .Quote { count } => {
-                    for _ in 0u64..count {
-                        out.push_str("<blockquote>\n")
+                    let callout_opt: Option<CalloutHeader> = if count > 0u64 && idx + 1u64 < events.len() {
+                        match events[idx + 1u64] {
+                            .Para { text: pspan, .. } => {
+                                if pspan.end <= text.len() && pspan.start <= pspan.end {
+                                    parse_callout_header(text[pspan.start..pspan.end])
+                                } else {
+                                    .None
+                                }
+                            }
+                            _ => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    match move callout_opt {
+                        .Some(ch) => {
+                            let outer_n = count - 1u64
+                            for _ in 0u64..outer_n {
+                                out.push_str("<blockquote>\n")
+                                quote_stack.push(false)
+                            }
+                            out.push_str("<aside class=\"callout callout-")
+                            out.push_str(ch.kind)
+                            out.push_str("\">\n<p class=\"callout-title\">")
+                            marrow.highlight.html_escape_into(ch.title, mut out)
+                            out.push_str("</p>\n")
+                            quote_stack.push(true)
+                            next_para_body_offset = .Some(ch.body_offset)
+                        }
+                        .None => {
+                            for _ in 0u64..count {
+                                out.push_str("<blockquote>\n")
+                                quote_stack.push(false)
+                            }
+                        }
                     }
                 }
                 .EndQuote { count } => {
                     for _ in 0u64..count {
-                        out.push_str("</blockquote>\n")
+                        let is_callout = if !quote_stack.is_empty() {
+                            let last = quote_stack.len() - 1u64
+                            let v = quote_stack[last]
+                            quote_stack.truncate(last)
+                            v
+                        } else {
+                            false
+                        }
+                        if is_callout {
+                            out.push_str("</aside>\n")
+                        } else {
+                            out.push_str("</blockquote>\n")
+                        }
                     }
                 }
                 .Item { kind, position, task } => {
@@ -604,24 +1334,49 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
                             heading_id = move final_slug
                         }
                     }
-                    toc.push(TocEntry { level: lvl, id: move heading_id, text: move plain })
                     out.push_str(">")
+                    if opts.anchor_links == .Left && !heading_id.is_empty() {
+                        out.push_str("<a class=\"heading-anchor\" href=\"#")
+                        marrow.highlight.html_escape_into(heading_id, mut out)
+                        out.push_str("\" aria-hidden=\"true\">#</a>")
+                    }
                     render_inlines(mut inl, hbytes, opts.unsafe_html, mut out)
+                    if opts.anchor_links == .Right && !heading_id.is_empty() {
+                        out.push_str("<a class=\"heading-anchor\" href=\"#")
+                        marrow.highlight.html_escape_into(heading_id, mut out)
+                        out.push_str("\" aria-hidden=\"true\">#</a>")
+                    }
+                    toc.push(TocEntry { level: lvl, id: move heading_id, text: move plain })
                     out.push_str("</h")
                     out.push_u64(lvl)
                     out.push_str(">\n")
                 }
                 .Para { text: pspan, .. } => {
-                    let pbytes = if pspan.end <= text.len() && pspan.start <= pspan.end {
+                    let full_pbytes = if pspan.end <= text.len() && pspan.start <= pspan.end {
                         text[pspan.start..pspan.end]
                     } else {
                         text[0..0]
+                    }
+                    let skip_off = next_para_body_offset
+                    next_para_body_offset = .None
+                    let pbytes = match skip_off {
+                        .Some(off) => {
+                            if off >= full_pbytes.len() {
+                                full_pbytes[0..0]
+                            } else {
+                                full_pbytes[off..full_pbytes.len()]
+                            }
+                        }
+                        .None => full_pbytes
+                    }
+                    if skip_off is .Some(_) && pbytes.is_empty() {
+                        continue
                     }
                     let plain = collect_plain_text(mut inl, pbytes)
                     word_count += count_words_plain(plain)
                     if first_para_plain.is_empty() {
                         let trimmed = plain.trim()
-                        if !trimmed.is_empty() && !trimmed.starts_with("@@MARROW_SC_") {
+                        if !trimmed.is_empty() && !trimmed.starts_with("@@MARROW_SC_") && !trimmed.starts_with("@@MARROW_MATH_") {
                             first_para_plain = move trimmed
                         }
                     }
@@ -639,21 +1394,17 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
                 }
                 .Code { info, text: cspan } => {
                     let info_str = slice_str(text, info)
-                    let lang = extract_lang(info_str)
+                    let cmeta = marrow.highlight.parse_code_info(info_str)
                     let code_str = slice_str(text, cspan)
-                    let lc_lang = lang.trim()
+                    let lc_lang = cmeta.lang.trim()
                     if opts.mermaid && (lc_lang == "mermaid" || lc_lang == "MERMAID") {
                         match render_mermaid_block(code_str) {
                             .Some(fig) => out.push_str(fig)
-                            .None => out.push_str(marrow.highlight.plain_code(lang, code_str))
+                            .None => out.push_str(marrow.highlight.plain_code(cmeta.lang, code_str))
                         }
                     } else {
                         word_count += count_words_plain(code_str)
-                        if opts.highlight {
-                            out.push_str(marrow.highlight.highlight_code(lang, code_str))
-                        } else {
-                            out.push_str(marrow.highlight.plain_code(lang, code_str))
-                        }
+                        out.push_str(marrow.highlight.highlight_code_meta(cmeta, code_str, opts.highlight))
                     }
                 }
                 .Raw { text: rspan } => {
@@ -678,6 +1429,18 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
         }
     }
 
+    let final_html = out.to_str() ?? ""
+    if !math_slots.is_empty() {
+        final_html = restore_math_slots(move final_html, math_slots.view_of())
+    }
+    if !fn_pre.ref_slots.is_empty() {
+        final_html = restore_footnote_slots(move final_html, fn_pre.ref_slots.view_of())
+    }
+    if !fn_pre.ordered.is_empty() {
+        let fn_sec = render_footnotes_section(fn_pre.ordered.view_of(), opts)
+        final_html = "$final_html$fn_sec"
+    }
+
     let final_excerpt = if !explicit_excerpt.is_empty() {
         move explicit_excerpt
     } else if !first_para_plain.is_empty() {
@@ -687,7 +1450,7 @@ pub fn render_full(src: str, opts: MarkdownOptions) -> MarkdownResult {
     }
 
     MarkdownResult {
-        html: out.to_str() ?? "",
+        html: move final_html,
         toc: move toc,
         word_count: word_count,
         reading_time: reading_time_minutes(word_count),

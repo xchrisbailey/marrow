@@ -622,6 +622,8 @@ priv fn run_build_core(
         unsafe_html: cfg.unsafe_html,
         highlight: cfg.highlight,
         mermaid: cfg.mermaid,
+        math: cfg.math,
+        anchor_links: cfg.anchor_links,
     }
     let reg = marrow.assets.new_registry(opts.root, cfg)
 

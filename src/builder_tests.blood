@@ -706,3 +706,35 @@ test "v3 phase 1: block partials and named blocks across layout chain" {
         assert !post_html.contains("name=\"fallback\"")
     }
 }
+
+test "v3 phase 2: full site build with math, callouts, footnotes, anchor links, code meta, and cache invalidation" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/p2/content")?
+        std.sys.Fs.make_dir_all("/p2/layouts")?
+        std.sys.write_text("/p2/marrow.toml", "[site]\ntitle = \"P2\"\nurl = \"https://p2.test/\"\n\n[markdown]\nmath = true\nanchor_links = \"right\"\n")?
+        std.sys.write_text("/p2/layouts/html.hbs", "<!doctype html><html><body>{{{ $$page.content }}}</body></html>")?
+        let d = "$"
+        std.sys.write_text("/p2/content/index.md", "---\ntitle: Math & Docs\n---\n\n## Equation\n\nInline ${d}x^2 + y^2 = z^2${d} and note[^1].\n\n> [!TIP] Speed\n> Pre-rendered at build time.\n\n```rust {2} title=\"demo.rs\"\nfn main() {\n    let x = 42;\n}\n```\n\n[^1]: Rendered by math.tex.\n")?
+
+        let rep1 = build_site(BuildOptions { root: "/p2", today_override: "2026-12-25" })?
+        assert rep1.pages_rendered == 1u64
+        let h1 = std.sys.Fs.read_text("/p2/public/index.html")?
+        assert h1.contains("math-svg")
+        assert h1.contains("callout-tip")
+        assert h1.contains("heading-anchor")
+        assert h1.contains("code-title\">demo.rs")
+        assert h1.contains("section class=\"footnotes\"")
+
+        // Verify check_site passes with footnote #fn-1 and #fnref-1 fragments!
+        let chk = check_site(BuildOptions { root: "/p2", today_override: "2026-12-25" })?
+        assert chk.broken.is_empty()
+
+        // Changing anchor_links invalidates markdown cache cleanly
+        std.sys.write_text("/p2/marrow.toml", "[site]\ntitle = \"P2\"\nurl = \"https://p2.test/\"\n\n[markdown]\nmath = false\nanchor_links = \"none\"\n")?
+        let rep2 = build_site(BuildOptions { root: "/p2", today_override: "2026-12-25" })?
+        assert rep2.pages_rendered == 1u64
+        let h2 = std.sys.Fs.read_text("/p2/public/index.html")?
+        assert !h2.contains("math-svg")
+        assert !h2.contains("heading-anchor")
+    }
+}

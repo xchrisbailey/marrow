@@ -37,6 +37,15 @@ Lock {
       path: "pkg/image"
     }
     LockedDep {
+      name: "math.tex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:5318c07486e5fbaa8ae13ec17e06b5c7df48dc6e62275f7bd92f536d6b354cb9"
+      path: "pkg/math/tex"
+    }
+    LockedDep {
       name: "md"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

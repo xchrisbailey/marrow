@@ -82,3 +82,121 @@ Second paragraph.
     let res2 = render_full(with_more, MarkdownOptions {})
     assert res2.excerpt == "Intro teaser paragraph."
 }
+
+test "v3 phase 2: native LaTeX math inline and display skips code blocks and currency" {
+    let d = "$"
+    let src = "Einstein wrote ${d}E = mc^2${d} and prices are ${d}5 or ${d}10.\n\n${d}${d}\\frac{a}{b}${d}${d}\n\nInline code `${d}x^2${d}` stays literal.\n\n```tex\n${d}${d}y = mx + b${d}${d}\n```\n"
+    let html = render(src, MarkdownOptions { math: true })
+    assert html.contains("<span class=\"math math-inline\"")
+    assert html.contains("<div class=\"math math-display\"")
+    assert html.contains("<svg class=\"math-svg\"")
+    assert html.contains("<rect ")
+    assert html.contains("${d}5 or ${d}10")
+    assert html.contains("<code>${d}x^2${d}</code>")
+    assert html.contains("${d}${d}y = mx + b${d}${d}")
+
+    // math = false leaves $ untouched
+    let off = render("Formula ${d}E = mc^2${d} here.", MarkdownOptions { math: false })
+    assert !off.contains("math-svg")
+    assert off.contains("${d}E = mc^2${d}")
+
+    // Verify math.tex y-axis convention on \frac{a}{b}:
+    // numerator ('a' / math italic a) vs denominator ('b' / math italic b)
+    let mb = math.tex.typeset("\\frac{a}{b}", math.tex.LayoutOptions.display(20.0f32))?
+    assert mb.items.len() >= 3u64
+    let num_y = 0.0f32
+    let den_y = 0.0f32
+    let rule_y = 0.0f32
+    let seen_glyphs = 0u64
+    for it in mb.items {
+        match it {
+            .Glyph { y, .. } => {
+                if seen_glyphs == 0u64 { num_y = y } else { den_y = y }
+                seen_glyphs += 1u64
+            }
+            .Rule { y, .. } => { rule_y = y }
+            _ => {}
+        }
+    }
+    assert seen_glyphs == 2u64
+    // In math.tex, check whether y increases upward (num_y > den_y) or downward (num_y < den_y)
+    assert num_y != den_y && rule_y != 0.0f32
+    assert num_y > den_y
+}
+
+test "v3 phase 2: GitHub/Obsidian callouts and nested blockquotes" {
+    let src = """
+> [!NOTE]
+> Helpful context here.
+
+> [!WARNING] Watch Out
+> First warning line.
+>
+> Second warning paragraph.
+
+> Normal quote stays blockquote.
+"""
+    let html = render(src, MarkdownOptions {})
+    assert html.contains("<aside class=\"callout callout-note\">\n<p class=\"callout-title\">Note</p>")
+    assert html.contains("<p>Helpful context here.</p>\n</aside>")
+    assert html.contains("<aside class=\"callout callout-warning\">\n<p class=\"callout-title\">Watch Out</p>")
+    assert html.contains("<p>Second warning paragraph.</p>\n</aside>")
+    assert html.contains("<blockquote>\n<p>Normal quote stays blockquote.</p>\n</blockquote>")
+}
+
+test "v3 phase 2: GFM footnotes emit superscripts, backlinks, and footnotes section" {
+    let src = """
+Marrow is fast[^perf] and pure Blood[^blood]. Again[^perf].
+
+[^perf]: Builds in milliseconds with **zero** JS runtime.
+[^blood]: Written in Blood 0.0.19.
+"""
+    let html = render(src, MarkdownOptions {})
+    assert html.contains("<sup class=\"footnote-ref\" id=\"fnref-perf\"><a href=\"#fn-perf\">1</a></sup>")
+    assert html.contains("<sup class=\"footnote-ref\" id=\"fnref-blood\"><a href=\"#fn-blood\">2</a></sup>")
+    assert html.contains("<sup class=\"footnote-ref\" id=\"fnref-perf-2\"><a href=\"#fn-perf\">1</a></sup>")
+    assert html.contains("<section class=\"footnotes\" role=\"doc-endnotes\">")
+    assert html.contains("<li id=\"fn-perf\">")
+    assert html.contains("<strong>zero</strong>")
+    assert html.contains("href=\"#fnref-perf\"")
+    assert html.contains("href=\"#fnref-perf-2\"")
+}
+
+test "v3 phase 2: heading anchor links left, right, and none" {
+    let src = "## Hello World\n"
+    let none_h = render(src, MarkdownOptions { anchor_links: .None })
+    assert none_h == "<h2 id=\"hello-world\">Hello World</h2>\n"
+
+    let left_h = render(src, MarkdownOptions { anchor_links: .Left })
+    assert left_h == "<h2 id=\"hello-world\"><a class=\"heading-anchor\" href=\"#hello-world\" aria-hidden=\"true\">#</a>Hello World</h2>\n"
+
+    let right_h = render(src, MarkdownOptions { anchor_links: .Right })
+    assert right_h == "<h2 id=\"hello-world\">Hello World<a class=\"heading-anchor\" href=\"#hello-world\" aria-hidden=\"true\">#</a></h2>\n"
+}
+
+test "v3 phase 2: code block line highlighting, linenos, and filename title" {
+    let src = """
+```rust {2,4-5} linenos title="src/main.rs"
+fn main() {
+    let a = 1;
+    let b = 2;
+    let c = a + b;
+    println!("{}", c);
+}
+```
+"""
+    let html = render(src, MarkdownOptions {})
+    assert html.contains("<figure class=\"code-block\"><figcaption class=\"code-title\">src/main.rs</figcaption>")
+    assert html.contains("has-line-numbers")
+    assert html.contains("<span class=\"code-line highlighted\"><span class=\"line-number\" aria-hidden=\"true\">2</span>")
+    assert html.contains("<span class=\"code-line highlighted\"><span class=\"line-number\" aria-hidden=\"true\">4</span>")
+    assert html.contains("<span class=\"code-line highlighted\"><span class=\"line-number\" aria-hidden=\"true\">5</span>")
+    assert html.contains("<span class=\"code-line\"><span class=\"line-number\" aria-hidden=\"true\">3</span>")
+    assert html.contains("</figure>")
+
+    // Options hash changes when math or anchor_links changes
+    let k1 = options_hash(MarkdownOptions { math: true, anchor_links: .None })
+    let k2 = options_hash(MarkdownOptions { math: false, anchor_links: .None })
+    let k3 = options_hash(MarkdownOptions { math: true, anchor_links: .Right })
+    assert k1 != k2 && k1 != k3 && k2 != k3
+}

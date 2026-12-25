@@ -189,3 +189,285 @@ pub fn plain_code(lang: str, code: str) -> str {
     out.push_str("</code></pre>\n")
     out.to_str() ?? ""
 }
+
+pub struct CodeBlockMeta {
+    pub lang: str
+    pub highlight_lines: Vec<u64>
+    pub linenos: bool
+    pub title: str
+}
+
+priv fn parse_line_ranges_into(spec: str, mut lines: Vec<u64>) {
+    for part in spec.split(",") {
+        let p = part.trim()
+        if p.is_empty() {
+            continue
+        }
+        let dash_opt: Option<u64> = try {
+            .Some(p.find("-")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        match dash_opt {
+            .Some(d) => {
+                let a_v: view str = p[0..d]
+                let b_v: view str = p[(d + 1u64)..p.len()]
+                let a_opt: Option<i64> = try {
+                    .Some(std.num.parse_i64(a_v.to_owned().trim())?)
+                } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                let b_opt: Option<i64> = try {
+                    .Some(std.num.parse_i64(b_v.to_owned().trim())?)
+                } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                if a_opt is .Some(a) && b_opt is .Some(b) {
+                    if a >= 1 && b >= a && (b - a) <= 10000 {
+                        let cur = a
+                        while cur <= b {
+                            lines.push(cur.to_u64())
+                            cur += 1
+                        }
+                    }
+                }
+            }
+            .None => {
+                let n_opt: Option<i64> = try {
+                    .Some(std.num.parse_i64(p)?)
+                } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                if n_opt is .Some(n) {
+                    if n >= 1 {
+                        lines.push(n.to_u64())
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_code_info(info: str) -> CodeBlockMeta {
+    let t = info.trim()
+    let n = t.len()
+    let i = 0u64
+    // Language ends at whitespace or '{'
+    while i < n {
+        let ch = t.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '{' {
+            break
+        }
+        i += 1u64
+    }
+    let lang_v: view str = t[0..i]
+    let lang = lang_v.to_owned()
+    let highlight_lines: Vec<u64> = []
+    let linenos = false
+    let title: str = ""
+
+    while i < n {
+        while i < n && (t.byte(i) == ' ' || t.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let ch = t.byte(i)
+        if ch == '{' {
+            let start = i + 1u64
+            let close_opt: Option<u64> = try {
+                .Some(t.find_from("}", start)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            match close_opt {
+                .Some(close_at) => {
+                    let inner_v: view str = t[start..close_at]
+                    parse_line_ranges_into(inner_v.to_owned(), mut highlight_lines)
+                    i = close_at + 1u64
+                }
+                .None => {
+                    i = n
+                }
+            }
+            continue
+        }
+        // Parse key or key=value token
+        let ks = i
+        while i < n && t.byte(i) != ' ' && t.byte(i) != '\t' && t.byte(i) != '=' && t.byte(i) != '{' {
+            i += 1u64
+        }
+        let key_v: view str = t[ks..i]
+        let key = key_v.to_owned()
+        if i < n && t.byte(i) == '=' {
+            i += 1u64
+            let val: str = ""
+            if i < n && (t.byte(i) == '"' || t.byte(i) == '\'') {
+                let q = t.byte(i)
+                i += 1u64
+                let vs = i
+                while i < n && t.byte(i) != q {
+                    i += 1u64
+                }
+                let vv: view str = t[vs..i]
+                val = vv.to_owned()
+                if i < n {
+                    i += 1u64
+                }
+            } else {
+                let vs = i
+                while i < n && t.byte(i) != ' ' && t.byte(i) != '\t' {
+                    i += 1u64
+                }
+                let vv: view str = t[vs..i]
+                val = vv.to_owned()
+            }
+            if key == "title" || key == "filename" {
+                title = move val
+            } else if key == "hl_lines" || key == "highlight" {
+                parse_line_ranges_into(val, mut highlight_lines)
+            } else if key == "linenos" {
+                linenos = val != "false" && val != "0"
+            }
+        } else {
+            if key == "linenos" || key == "showLineNumbers" || key == "line-numbers" {
+                linenos = true
+            }
+        }
+    }
+
+    CodeBlockMeta {
+        lang: move lang,
+        highlight_lines: move highlight_lines,
+        linenos: linenos,
+        title: move title,
+    }
+}
+
+priv fn has_line_number(lines: [u64], line_no: u64) -> bool {
+    for ln in lines {
+        if ln == line_no {
+            return true
+        }
+    }
+    false
+}
+
+pub fn highlight_code_meta(meta: CodeBlockMeta, code: str, highlight_enabled: bool) -> str {
+    // Fast path: unchanged output when no v3 code-block enhancements are used
+    if meta.highlight_lines.is_empty() && !meta.linenos && meta.title.is_empty() {
+        if highlight_enabled {
+            return highlight_code(meta.lang, code)
+        }
+        return plain_code(meta.lang, code)
+    }
+
+    let trimmed_lang = meta.lang.trim()
+    let norm = normalize_lang(trimmed_lang)
+    let use_syntax = highlight_enabled && syntax.lang_from_name(norm) != .Plain
+    let wrap_lines = meta.linenos || !meta.highlight_lines.is_empty()
+
+    let out = std.bytes.Bytes.with_capacity(code.len() + 128u64)
+    if !meta.title.is_empty() {
+        out.push_str("<figure class=\"code-block\"><figcaption class=\"code-title\">")
+        html_escape_into(meta.title, mut out)
+        out.push_str("</figcaption>")
+    }
+
+    out.push_str("<pre class=\"marrow-code")
+    if meta.linenos {
+        out.push_str(" has-line-numbers")
+    }
+    out.push_str("\"><code")
+    if !trimmed_lang.is_empty() {
+        out.push_str(" class=\"language-")
+        html_escape_into(trimmed_lang, mut out)
+        out.push_str("\"")
+    }
+    out.push_str(">")
+
+    let lexer = syntax.start(norm)
+    let spans: Vec<syntax.Span> = []
+    let n = code.len()
+    let pos = 0u64
+    let line_no = 1u64
+
+    while pos < n {
+        let line_start = pos
+        let line_end = pos
+        while line_end < n && code.byte(line_end) != '\n' {
+            line_end += 1u64
+        }
+        let has_nl = line_end < n && code.byte(line_end) == '\n'
+        let line_view: view str = code[line_start..line_end]
+        let line_str = line_view.to_owned()
+
+        if wrap_lines {
+            let is_hl = has_line_number(meta.highlight_lines.view_of(), line_no)
+            if is_hl {
+                out.push_str("<span class=\"code-line highlighted\">")
+            } else {
+                out.push_str("<span class=\"code-line\">")
+            }
+            if meta.linenos {
+                out.push_str("<span class=\"line-number\" aria-hidden=\"true\">")
+                out.push_u64(line_no)
+                out.push_str("</span>")
+            }
+        }
+
+        if use_syntax {
+            spans.clear()
+            syntax.lex_line(mut lexer, line_str, mut spans)
+            let cursor = 0u64
+            for sp in spans {
+                if sp.start > cursor && sp.start <= line_str.len() {
+                    let gap: view str = line_str[cursor..sp.start]
+                    html_escape_into(gap.to_owned(), mut out)
+                }
+                if sp.end > sp.start && sp.end <= line_str.len() {
+                    let tok_view: view str = line_str[sp.start..sp.end]
+                    let cls = tone_class(sp.tone)
+                    if !cls.is_empty() {
+                        out.push_str("<span class=\"tok-")
+                        out.push_str(cls)
+                        out.push_str("\">")
+                        html_escape_into(tok_view.to_owned(), mut out)
+                        out.push_str("</span>")
+                    } else {
+                        html_escape_into(tok_view.to_owned(), mut out)
+                    }
+                    cursor = sp.end
+                }
+            }
+            if cursor < line_str.len() {
+                let tail: view str = line_str[cursor..line_str.len()]
+                html_escape_into(tail.to_owned(), mut out)
+            }
+        } else {
+            html_escape_into(line_str, mut out)
+        }
+
+        if wrap_lines {
+            out.push_str("</span>")
+        }
+        if has_nl {
+            out.push_byte('\n')
+            pos = line_end + 1u64
+        } else {
+            pos = line_end
+        }
+        line_no += 1u64
+    }
+
+    out.push_str("</code></pre>")
+    if !meta.title.is_empty() {
+        out.push_str("</figure>")
+    }
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
