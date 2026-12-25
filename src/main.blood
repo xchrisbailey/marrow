@@ -49,7 +49,7 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
     }
 }
 
-pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
     match cmd {
         .Build { root, out, minify, drafts, clean } => {
             let opts = marrow.builder.BuildOptions {
@@ -123,10 +123,12 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
 }
 
 pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
-    try {
-        let cmd = cli.parse_versioned<marrow.Cli>("marrow", "0.1.0", std.os.args())?
-        run_cli(cmd)
-    } catch {
-        u => cli.report(u)
+    provide { std.tasks.PoolTasks } {
+        try {
+            let cmd = cli.parse_versioned<marrow.Cli>("marrow", "0.1.0", std.os.args())?
+            run_cli(cmd)
+        } catch {
+            u => cli.report(u)
+        }
     }
 }

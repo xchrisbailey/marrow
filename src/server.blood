@@ -311,7 +311,7 @@ priv fn make_now() -> http.Now needs { std.sys.Clock } {
     }
 }
 
-pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { ServerError } {
+pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { ServerError } {
     let cfg = try {
         marrow.config.load(opts.root)?
     } catch {

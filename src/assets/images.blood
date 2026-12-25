@@ -111,7 +111,22 @@ pub fn parse_widths_attr(raw: str) -> Vec<u32> {
     out
 }
 
-pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<u32>, formats_override: Vec<str>) -> ProcessedImage needs { std.sys.Fs } fails { AssetError } {
+pub struct ImageRequest {
+    pub src_rel: str
+    pub widths_override: Vec<u32>
+    pub formats_override: Vec<str>
+}
+
+struct ImageMetaParsed {
+    orig_w: u32
+    orig_h: u32
+    orig_ext: str
+    variant_hashes: Map<str, str>
+    loaded: bool
+    dirty: bool
+}
+
+priv fn make_image_memo_key(src_rel: str, widths_override: [u32], formats_override: [str]) -> str {
     let key_b = std.bytes.Bytes.new()
     key_b.push_str(src_rel)
     key_b.push_byte('|')
@@ -124,29 +139,11 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
         key_b.push_str(f)
         key_b.push_byte(',')
     }
-    let memo_key = key_b.to_str() ?? src_rel.clone()
-    if reg.processed_images.lookup(memo_key) is .Some(existing) {
-        return existing
-    }
+    key_b.to_str() ?? src_rel.clone()
+}
 
-    let abs = std.path.join(std.path.join(reg.root, "assets"), src_rel)
-    let raw_bytes = try {
-        std.sys.Fs.read(abs)?
-    } catch {
-        std.sys.IoError { .. } => fail AssetError { asset: src_rel.clone(), message: "image not found at '$abs'" }
-    }
-    let source_hash = hash_bytes_hex8(raw_bytes.view_of())
-    let img_cache_dir = std.path.join(reg.cache_dir, "images")
-    let meta_path = std.path.join(img_cache_dir, "$source_hash.meta")
-
-    // Fast path: try loading cached (orig_w, orig_h, orig_ext) without decoding PNG/JPEG pixels
-    let orig_w = 0u32
-    let orig_h = 0u32
-    let orig_ext: str = ""
-    let decoded_source: Option<image.Image> = .None
+priv fn load_image_meta(meta_path: str) -> ImageMetaParsed needs { std.sys.Fs } {
     let variant_hashes: Map<str, str> = Map.new()
-    let meta_dirty = false
-
     let cached_meta_opt: Option<str> = try {
         if std.sys.Fs.exists(meta_path)? {
             .Some(std.sys.Fs.read_text(meta_path)?)
@@ -157,8 +154,6 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
         std.sys.IoError { .. } => .None
         std.Malformed { .. } => .None
     }
-
-    let meta_loaded = false
     if cached_meta_opt is .Some(ms) {
         let lines = ms.lines()
         if !lines.is_empty() {
@@ -168,13 +163,6 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
                 let w_opt: Option<u64> = try { .Some(std.num.parse_u64(hdr_parts[off])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
                 let h_opt: Option<u64> = try { .Some(std.num.parse_u64(hdr_parts[off + 1u64])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
                 if w_opt is .Some(wv) && h_opt is .Some(hv) && wv > 0u64 && hv > 0u64 {
-                    orig_w = wv.to_u32()
-                    orig_h = hv.to_u32()
-                    orig_ext = hdr_parts[off + 2u64].clone()
-                    meta_loaded = true
-                    if off == 0u64 {
-                        meta_dirty = true
-                    }
                     for li in 1u64..lines.len() {
                         let ln = lines[li].trim()
                         if ln.starts_with("v|") {
@@ -185,29 +173,56 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
                             }
                         }
                     }
+                    return ImageMetaParsed {
+                        orig_w: wv.to_u32(),
+                        orig_h: hv.to_u32(),
+                        orig_ext: hdr_parts[off + 2u64].clone(),
+                        variant_hashes: move variant_hashes,
+                        loaded: true,
+                        dirty: off == 0u64,
+                    }
                 }
             }
         }
     }
-
-    if !meta_loaded {
-        let pixels: Vec<u8> = []
-        let hdr = try {
-            image.decode_into(raw_bytes.view_of(), image.Caps.default(), mut pixels)?
-        } catch {
-            _ => fail AssetError { asset: src_rel.clone(), message: "failed to decode image '$src_rel'" }
-        }
-        orig_w = hdr.w
-        orig_h = hdr.h
-        orig_ext = format_to_ext(hdr.format)
-        decoded_source = .Some(image.Image { w: orig_w, h: orig_h, pixels: move pixels })
-        meta_dirty = true
+    ImageMetaParsed {
+        orig_w: 0u32,
+        orig_h: 0u32,
+        orig_ext: "",
+        variant_hashes: move variant_hashes,
+        loaded: false,
+        dirty: true,
     }
+}
 
-    let req_widths = if !widths_override.is_empty() { widths_override } else { reg.default_widths.clone() }
-    let widths = compute_target_widths(req_widths.view_of(), orig_w)
+priv fn save_image_meta(img_cache_dir: str, meta_path: str, orig_w: u32, orig_h: u32, orig_ext: str, variant_hashes: Map<str, str>) needs { std.sys.Fs } {
+    let mb = std.bytes.Bytes.new()
+    mb.push_str("v2|")
+    mb.push_u64(orig_w.to_u64())
+    mb.push_byte('|')
+    mb.push_u64(orig_h.to_u64())
+    mb.push_byte('|')
+    mb.push_str(orig_ext)
+    mb.push_byte('\n')
+    for vk in variant_hashes.keys_view() {
+        if variant_hashes.get_view(vk) is .Some(vh) {
+            mb.push_str("v|")
+            mb.push_str(vk)
+            mb.push_byte('|')
+            mb.push_str(vh)
+            mb.push_byte('\n')
+        }
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(img_cache_dir)?
+        write_fast_bytes(meta_path, mb.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
 
-    let req_formats = if !formats_override.is_empty() { formats_override } else { reg.default_formats.clone() }
+priv fn normalize_formats_list(req_formats: [str], orig_ext: str) -> Vec<str> {
     let norm_formats: Vec<str> = []
     for rf in req_formats {
         let nf = normalize_format(rf, orig_ext)
@@ -225,39 +240,436 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
     if norm_formats.is_empty() {
         norm_formats.push(orig_ext.clone())
     }
+    norm_formats
+}
 
-    let base = basename_of(src_rel)
-    let (stem, _) = split_ext(base)
+struct ResampleJob {
+    src_idx: u64
+    tw: u32
+    th: u32
+    asset: str
+}
+
+struct EncodeJob {
+    img_idx: u64
+    slot_idx: u64
+    resampled_idx: i64   // -1 => use decoded_sources[src_idx]
+    src_idx: u64
+    fmt: str
+    jpeg_quality: u32
+    asset: str
+}
+
+struct VariantSlot {
+    tw: u32
+    th: u32
+    fmt: str
+    vkey: str
+    cache_path: str
+    fast_vhash: str
+    encoded: Option<Vec<u8>>
+    needs_encode: bool
+}
+
+struct PreparedImage {
+    memo_key: str
+    src_rel: str
+    abs: str
+    stem: str
+    source_hash: str
+    meta_path: str
+    raw_bytes: Vec<u8>
+    orig_w: u32
+    orig_h: u32
+    orig_ext: str
+    variant_hashes: Map<str, str>
+    meta_dirty: bool
+    needs_decode: bool
+    decode_idx: i64
+    widths_override: Vec<u32>
+    formats_override: Vec<str>
+    slots: Vec<VariantSlot>
+}
+
+struct DecodeOut {
+    w: u32
+    h: u32
+    ext: str
+    pixels: Vec<u8>
+    err: Option<AssetError>
+}
+
+pub fn process_images_batch(mut reg: AssetRegistry, requests: [ImageRequest]) needs { std.sys.Fs, std.tasks.Tasks } fails { AssetError } {
+    if requests.is_empty() {
+        return
+    }
+    let img_cache_dir = std.path.join(reg.cache_dir, "images")
     let q_key = "q${reg.jpeg_quality}"
 
-    let variants: Vec<ImageVariant> = []
-    // Cache resized images per width across formats so we only resample once per width
-    for tw in widths {
-        let th_u64 = (orig_h.to_u64() * tw.to_u64() + orig_w.to_u64() / 2u64) / orig_w.to_u64()
-        let th = if th_u64 == 0u64 { 1u32 } else { th_u64.to_u32() }
+    // 1. Deduplicate and inspect .meta / disk cache for each unique request
+    let prepared: Vec<PreparedImage> = []
+    let seen_keys: Set<str> = Set.new()
+    let decode_indices: Vec<u64> = []
 
-        let resized_opt: Option<image.Image> = .None
+    for req in requests {
+        let memo_key = make_image_memo_key(req.src_rel, req.widths_override.view_of(), req.formats_override.view_of())
+        if reg.processed_images.contains(memo_key) || seen_keys.contains(memo_key) {
+            continue
+        }
+        seen_keys.insert(memo_key.clone())
 
-        for fmt in norm_formats {
-            let vkey = "$tw|$fmt|$q_key"
-            // Fast path: if .meta knows the vhash AND the hashed file already exists in out_dir,
-            // skip reading cached variant bytes off disk and skip re-hashing completely.
-            let fast_vhash_opt: Option<str> = match variant_hashes.get_view(vkey) {
-                .Some(vh) => {
-                    let cand_rel = "$stem-$tw.$vh.$fmt"
-                    let cand_full = std.path.join(reg.out_dir, cand_rel)
-                    let out_exists = try { std.sys.Fs.exists(cand_full)? } catch { std.sys.IoError { .. } => false }
-                    if out_exists {
-                        .Some(vh.to_owned())
+        let abs = std.path.join(std.path.join(reg.root, "assets"), req.src_rel)
+        let raw_bytes = try {
+            std.sys.Fs.read(abs)?
+        } catch {
+            std.sys.IoError { .. } => fail AssetError { asset: req.src_rel.clone(), message: "image not found at '$abs'" }
+        }
+        let source_hash = hash_bytes_hex8(raw_bytes.view_of())
+        let meta_path = std.path.join(img_cache_dir, "$source_hash.meta")
+        let meta = load_image_meta(meta_path)
+        let base = basename_of(req.src_rel)
+        let (stem, _) = split_ext(base)
+
+        let p_idx = prepared.len()
+        let needs_decode = !meta.loaded
+        let decode_idx = -1i64
+        if needs_decode {
+            decode_idx = decode_indices.len().to_i64()
+            decode_indices.push(p_idx)
+        }
+
+        prepared.push(PreparedImage {
+            memo_key: move memo_key,
+            src_rel: req.src_rel.clone(),
+            abs: move abs,
+            stem: move stem,
+            source_hash: move source_hash,
+            meta_path: move meta_path,
+            raw_bytes: move raw_bytes,
+            orig_w: meta.orig_w,
+            orig_h: meta.orig_h,
+            orig_ext: move meta.orig_ext,
+            variant_hashes: move meta.variant_hashes,
+            meta_dirty: meta.dirty,
+            needs_decode: needs_decode,
+            decode_idx: decode_idx,
+            widths_override: req.widths_override.clone(),
+            formats_override: req.formats_override.clone(),
+            slots: [],
+        })
+    }
+
+    if prepared.is_empty() {
+        return
+    }
+
+    // 2. Parallel decode of any images that had no .meta
+    let decoded_sources: Vec<image.Image> = []
+    if !decode_indices.is_empty() {
+        let dec_outs = std.tasks.par_map(decode_indices.view_of()) { p_idx =>
+            let pixels: Vec<u8> = []
+            let res: Result<image.Header, AssetError> = try {
+                .Ok(image.decode_into(prepared[p_idx].raw_bytes.view_of(), image.Caps.default(), mut pixels)?)
+            } catch {
+                _ => .Err(AssetError {
+                    asset: prepared[p_idx].src_rel.clone(),
+                    message: "failed to decode image '${prepared[p_idx].src_rel}'",
+                })
+            }
+            match move res {
+                .Ok(hdr) => DecodeOut {
+                    w: hdr.w,
+                    h: hdr.h,
+                    ext: format_to_ext(hdr.format),
+                    pixels: move pixels,
+                    err: .None,
+                }
+                .Err(ae) => DecodeOut {
+                    w: 0u32,
+                    h: 0u32,
+                    ext: "",
+                    pixels: [],
+                    err: .Some(move ae),
+                }
+            }
+        }
+        for di in 0u64..decode_indices.len() {
+            let p_idx = decode_indices[di]
+            if dec_outs[di].err is .Some(ae) {
+                fail ae.clone()
+            }
+            prepared[p_idx].orig_w = dec_outs[di].w
+            prepared[p_idx].orig_h = dec_outs[di].h
+            prepared[p_idx].orig_ext = dec_outs[di].ext.clone()
+            decoded_sources.push(image.Image {
+                w: dec_outs[di].w,
+                h: dec_outs[di].h,
+                pixels: dec_outs[di].pixels.clone(),
+            })
+        }
+    }
+
+    // 3. Plan all variant slots and check .meta fast-path + disk cache
+    let late_decode_indices: Vec<u64> = []
+    for p_idx in 0u64..prepared.len() {
+        let orig_w = prepared[p_idx].orig_w
+        let orig_h = prepared[p_idx].orig_h
+        let orig_ext = prepared[p_idx].orig_ext.clone()
+        let stem = prepared[p_idx].stem.clone()
+        let source_hash = prepared[p_idx].source_hash.clone()
+
+        let req_widths = if !prepared[p_idx].widths_override.is_empty() {
+            prepared[p_idx].widths_override.clone()
+        } else {
+            reg.default_widths.clone()
+        }
+        let widths = compute_target_widths(req_widths.view_of(), orig_w)
+
+        let req_formats = if !prepared[p_idx].formats_override.is_empty() {
+            prepared[p_idx].formats_override.clone()
+        } else {
+            reg.default_formats.clone()
+        }
+        let norm_formats = normalize_formats_list(req_formats.view_of(), orig_ext)
+
+        let any_miss = false
+        let slots: Vec<VariantSlot> = []
+        for tw in widths {
+            let th_u64 = (orig_h.to_u64() * tw.to_u64() + orig_w.to_u64() / 2u64) / orig_w.to_u64()
+            let th = if th_u64 == 0u64 { 1u32 } else { th_u64.to_u32() }
+            for fmt in norm_formats {
+                let vkey = "$tw|$fmt|$q_key"
+                let fast_vhash: str = match prepared[p_idx].variant_hashes.get_view(vkey) {
+                    .Some(vh) => {
+                        let cand_rel = "$stem-$tw.$vh.$fmt"
+                        let cand_full = std.path.join(reg.out_dir, cand_rel)
+                        let out_exists = try { std.sys.Fs.exists(cand_full)? } catch { std.sys.IoError { .. } => false }
+                        if out_exists { vh.to_owned() } else { "" }
+                    }
+                    .None => ""
+                }
+                let cache_name = "$source_hash-$tw-$q_key.$fmt"
+                let cache_path = std.path.join(img_cache_dir, cache_name)
+                if !fast_vhash.is_empty() {
+                    reg.cache_hits += 1u64
+                    slots.push(VariantSlot {
+                        tw: tw,
+                        th: th,
+                        fmt: fmt.clone(),
+                        vkey: move vkey,
+                        cache_path: move cache_path,
+                        fast_vhash: move fast_vhash,
+                        encoded: .None,
+                        needs_encode: false,
+                    })
+                    continue
+                }
+                let cached_opt: Option<Vec<u8>> = try {
+                    if std.sys.Fs.exists(cache_path)? {
+                        .Some(std.sys.Fs.read(cache_path)?)
                     } else {
                         .None
                     }
+                } catch {
+                    std.sys.IoError { .. } => .None
                 }
-                .None => .None
+                match move cached_opt {
+                    .Some(bytes) => {
+                        reg.cache_hits += 1u64
+                        slots.push(VariantSlot {
+                            tw: tw,
+                            th: th,
+                            fmt: fmt.clone(),
+                            vkey: move vkey,
+                            cache_path: move cache_path,
+                            fast_vhash: "",
+                            encoded: .Some(move bytes),
+                            needs_encode: false,
+                        })
+                    }
+                    .None => {
+                        reg.cache_misses += 1u64
+                        any_miss = true
+                        slots.push(VariantSlot {
+                            tw: tw,
+                            th: th,
+                            fmt: fmt.clone(),
+                            vkey: move vkey,
+                            cache_path: move cache_path,
+                            fast_vhash: "",
+                            encoded: .None,
+                            needs_encode: true,
+                        })
+                    }
+                }
             }
+        }
+        prepared[p_idx].slots = move slots
+        if any_miss && prepared[p_idx].decode_idx < 0 {
+            prepared[p_idx].decode_idx = (decoded_sources.len() + late_decode_indices.len()).to_i64()
+            late_decode_indices.push(p_idx)
+        }
+    }
 
-            if fast_vhash_opt is .Some(vhash) {
-                reg.cache_hits += 1u64
+    // 4. Parallel decode any images that had .meta but suffered a variant cache miss
+    if !late_decode_indices.is_empty() {
+        let late_outs = std.tasks.par_map(late_decode_indices.view_of()) { p_idx =>
+            let pixels: Vec<u8> = []
+            let res: Result<image.Header, AssetError> = try {
+                .Ok(image.decode_into(prepared[p_idx].raw_bytes.view_of(), image.Caps.default(), mut pixels)?)
+            } catch {
+                _ => .Err(AssetError {
+                    asset: prepared[p_idx].src_rel.clone(),
+                    message: "failed to decode image '${prepared[p_idx].src_rel}'",
+                })
+            }
+            match move res {
+                .Ok(hdr) => DecodeOut {
+                    w: hdr.w,
+                    h: hdr.h,
+                    ext: format_to_ext(hdr.format),
+                    pixels: move pixels,
+                    err: .None,
+                }
+                .Err(ae) => DecodeOut {
+                    w: 0u32,
+                    h: 0u32,
+                    ext: "",
+                    pixels: [],
+                    err: .Some(move ae),
+                }
+            }
+        }
+        for li in 0u64..late_decode_indices.len() {
+            if late_outs[li].err is .Some(ae) {
+                fail ae.clone()
+            }
+            decoded_sources.push(image.Image {
+                w: late_outs[li].w,
+                h: late_outs[li].h,
+                pixels: late_outs[li].pixels.clone(),
+            })
+        }
+    }
+
+    // 5. Build parallel resample jobs and encode jobs across all missed variants
+    let resample_jobs: Vec<ResampleJob> = []
+    let resample_map: Map<str, u64> = Map.new()
+    let encode_jobs: Vec<EncodeJob> = []
+
+    for p_idx in 0u64..prepared.len() {
+        let orig_w = prepared[p_idx].orig_w
+        let orig_h = prepared[p_idx].orig_h
+        let dec_idx = prepared[p_idx].decode_idx
+        for s_idx in 0u64..prepared[p_idx].slots.len() {
+            if !prepared[p_idx].slots[s_idx].needs_encode {
+                continue
+            }
+            let tw = prepared[p_idx].slots[s_idx].tw
+            let th = prepared[p_idx].slots[s_idx].th
+            let src_u = dec_idx.to_u64()
+            let r_idx = -1i64
+            if !(tw == orig_w && th == orig_h) {
+                let rkey = "$p_idx|$tw|$th"
+                match resample_map.lookup(rkey) {
+                    .Some(existing_r) => {
+                        r_idx = existing_r.to_i64()
+                    }
+                    .None => {
+                        let next_r = resample_jobs.len()
+                        resample_map.insert(move rkey, next_r)
+                        resample_jobs.push(ResampleJob {
+                            src_idx: src_u,
+                            tw: tw,
+                            th: th,
+                            asset: prepared[p_idx].src_rel.clone(),
+                        })
+                        r_idx = next_r.to_i64()
+                    }
+                }
+            }
+            encode_jobs.push(EncodeJob {
+                img_idx: p_idx,
+                slot_idx: s_idx,
+                resampled_idx: r_idx,
+                src_idx: src_u,
+                fmt: prepared[p_idx].slots[s_idx].fmt.clone(),
+                jpeg_quality: reg.jpeg_quality,
+                asset: prepared[p_idx].src_rel.clone(),
+            })
+        }
+    }
+
+    // 6. Parallel Lanczos resampling across CPU cores
+    let resampled_imgs: Vec<image.Image> = []
+    if !resample_jobs.is_empty() {
+        let r_outs = std.tasks.par_map(resample_jobs.view_of()) { job =>
+            let r: Result<image.Image, AssetError> = try {
+                .Ok(image.resample(decoded_sources[job.src_idx], job.tw, job.th, .Lanczos)?)
+            } catch {
+                _ => .Err(AssetError {
+                    asset: job.asset.clone(),
+                    message: "failed to resize image to ${job.tw}x${job.th}",
+                })
+            }
+            move r
+        }
+        for ro in move r_outs {
+            match move ro {
+                .Ok(img) => resampled_imgs.push(move img)
+                .Err(ae) => fail ae
+            }
+        }
+    }
+
+    // 7. Parallel variant encoding across CPU cores
+    if !encode_jobs.is_empty() {
+        let e_outs = std.tasks.par_map(encode_jobs.view_of()) { job =>
+            let r: Result<Vec<u8>, AssetError> = try {
+                if job.resampled_idx >= 0 {
+                    .Ok(encode_variant(resampled_imgs[job.resampled_idx.to_u64()], job.fmt, job.jpeg_quality, job.asset)?)
+                } else {
+                    .Ok(encode_variant(decoded_sources[job.src_idx], job.fmt, job.jpeg_quality, job.asset)?)
+                }
+            } catch {
+                ae => .Err(ae)
+            }
+            move r
+        }
+        let _ = try {
+            std.sys.Fs.make_dir_all(img_cache_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        for ei in 0u64..encode_jobs.len() {
+            let enc = match e_outs[ei] {
+                .Ok(ref_bytes) => ref_bytes.clone()
+                .Err(ae) => fail ae.clone()
+            }
+            let p_idx = encode_jobs[ei].img_idx
+            let s_idx = encode_jobs[ei].slot_idx
+            let cache_path = prepared[p_idx].slots[s_idx].cache_path.clone()
+            let _ = try {
+                write_fast_bytes(cache_path, enc.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            prepared[p_idx].slots[s_idx].encoded = .Some(move enc)
+        }
+    }
+
+    // 8. Write outputs, persist updated .meta files, and populate reg.processed_images
+    for p_idx in 0u64..prepared.len() {
+        let stem = prepared[p_idx].stem.clone()
+        let variants: Vec<ImageVariant> = []
+        for s_idx in 0u64..prepared[p_idx].slots.len() {
+            let tw = prepared[p_idx].slots[s_idx].tw
+            let th = prepared[p_idx].slots[s_idx].th
+            let fmt = prepared[p_idx].slots[s_idx].fmt.clone()
+            if !prepared[p_idx].slots[s_idx].fast_vhash.is_empty() {
+                let vhash = prepared[p_idx].slots[s_idx].fast_vhash.clone()
                 let out_rel = "$stem-$tw.$vhash.$fmt"
                 reg.outputs.insert(out_rel.clone())
                 variants.push(ImageVariant {
@@ -270,122 +682,64 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
                 })
                 continue
             }
-
-            let cache_name = "$source_hash-$tw-$q_key.$fmt"
-            let cache_path = std.path.join(img_cache_dir, cache_name)
-            let encoded_opt: Option<Vec<u8>> = try {
-                if std.sys.Fs.exists(cache_path)? {
-                    .Some(std.sys.Fs.read(cache_path)?)
-                } else {
-                    .None
+            if prepared[p_idx].slots[s_idx].encoded is .Some(enc_bytes) {
+                let vhash = hash_bytes_hex8(enc_bytes.view_of())
+                let vkey = prepared[p_idx].slots[s_idx].vkey.clone()
+                if match prepared[p_idx].variant_hashes.get_view(vkey) { .Some(old_vh) => old_vh != vhash, .None => true } {
+                    prepared[p_idx].variant_hashes.insert(move vkey, vhash.clone())
+                    prepared[p_idx].meta_dirty = true
                 }
-            } catch {
-                std.sys.IoError { .. } => .None
-            }
-
-            let encoded: Vec<u8> = match move encoded_opt {
-                .Some(cached) => {
-                    reg.cache_hits += 1u64
-                    move cached
-                }
-                .None => {
-                    reg.cache_misses += 1u64
-                    // Lazily decode source image only on a cache miss
-                    if decoded_source is .None {
-                        let pixels: Vec<u8> = []
-                        let hdr = try {
-                            image.decode_into(raw_bytes.view_of(), image.Caps.default(), mut pixels)?
-                        } catch {
-                            _ => fail AssetError { asset: src_rel.clone(), message: "failed to decode image '$src_rel'" }
-                        }
-                        decoded_source = .Some(image.Image { w: hdr.w, h: hdr.h, pixels: move pixels })
-                    }
-                    if resized_opt is .None && !(tw == orig_w && th == orig_h) {
-                        let rimg = match decoded_source {
-                            .Some(src_img) => try {
-                                image.resample(src_img, tw, th, .Lanczos)?
-                            } catch {
-                                _ => fail AssetError { asset: src_rel.clone(), message: "failed to resize image to ${tw}x${th}" }
-                            }
-                            .None => fail AssetError { asset: src_rel.clone(), message: "missing decoded image" }
-                        }
-                        resized_opt = .Some(move rimg)
-                    }
-                    let enc = match resized_opt {
-                        .Some(ri) => encode_variant(ri, fmt, reg.jpeg_quality, src_rel)?
-                        .None => match decoded_source {
-                            .Some(src_img) => encode_variant(src_img, fmt, reg.jpeg_quality, src_rel)?
-                            .None => fail AssetError { asset: src_rel.clone(), message: "missing decoded image" }
-                        }
-                    }
-                    // Persist in on-disk cache (best-effort)
-                    let _ = try {
-                        std.sys.Fs.make_dir_all(img_cache_dir)?
-                        write_fast_bytes(cache_path, enc.view_of())?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false
-                    }
-                    move enc
-                }
-            }
-
-            let vhash = hash_bytes_hex8(encoded.view_of())
-            if match variant_hashes.get_view(vkey) { .Some(old_vh) => old_vh != vhash, .None => true } {
-                variant_hashes.insert(move vkey, vhash.clone())
-                meta_dirty = true
-            }
-            let out_rel = "$stem-$tw.$vhash.$fmt"
-            write_hashed_output_if_missing(reg.out_dir, out_rel, encoded.view_of())?
-            reg.outputs.insert(out_rel.clone())
-
-            variants.push(ImageVariant {
-                width: tw,
-                height: th,
-                format: fmt.clone(),
-                mime: ext_to_mime(fmt),
-                url: "/$out_rel",
-                out_rel: move out_rel,
-            })
-        }
-    }
-
-    if meta_dirty {
-        let mb = std.bytes.Bytes.new()
-        mb.push_str("v2|")
-        mb.push_u64(orig_w.to_u64())
-        mb.push_byte('|')
-        mb.push_u64(orig_h.to_u64())
-        mb.push_byte('|')
-        mb.push_str(orig_ext)
-        mb.push_byte('\n')
-        for vk in variant_hashes.keys_view() {
-            if variant_hashes.get_view(vk) is .Some(vh) {
-                mb.push_str("v|")
-                mb.push_str(vk)
-                mb.push_byte('|')
-                mb.push_str(vh)
-                mb.push_byte('\n')
+                let out_rel = "$stem-$tw.$vhash.$fmt"
+                write_hashed_output_if_missing(reg.out_dir, out_rel, enc_bytes.view_of())?
+                reg.outputs.insert(out_rel.clone())
+                variants.push(ImageVariant {
+                    width: tw,
+                    height: th,
+                    format: fmt.clone(),
+                    mime: ext_to_mime(fmt),
+                    url: "/$out_rel",
+                    out_rel: move out_rel,
+                })
             }
         }
-        let _ = try {
-            std.sys.Fs.make_dir_all(img_cache_dir)?
-            write_fast_bytes(meta_path, mb.view_of())?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-    }
 
-    let result = ProcessedImage {
-        orig_width: orig_w,
-        orig_height: orig_h,
-        orig_format: move orig_ext,
-        variants: move variants,
-        deps: [move abs],
+        if prepared[p_idx].meta_dirty {
+            save_image_meta(
+                img_cache_dir,
+                prepared[p_idx].meta_path,
+                prepared[p_idx].orig_w,
+                prepared[p_idx].orig_h,
+                prepared[p_idx].orig_ext,
+                prepared[p_idx].variant_hashes,
+            )
+        }
+
+        let result = ProcessedImage {
+            orig_width: prepared[p_idx].orig_w,
+            orig_height: prepared[p_idx].orig_h,
+            orig_format: prepared[p_idx].orig_ext.clone(),
+            variants: move variants,
+            deps: [prepared[p_idx].abs.clone()],
+        }
+        reg.processed_images.insert(prepared[p_idx].memo_key.clone(), move result)
     }
-    reg.processed_images.insert(move memo_key, result.clone())
-    result
+}
+
+pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<u32>, formats_override: Vec<str>) -> ProcessedImage needs { std.sys.Fs, std.tasks.Tasks } fails { AssetError } {
+    let memo_key = make_image_memo_key(src_rel, widths_override.view_of(), formats_override.view_of())
+    if reg.processed_images.lookup(memo_key) is .Some(existing) {
+        return existing
+    }
+    let reqs: Vec<ImageRequest> = [ImageRequest {
+        src_rel: src_rel.clone(),
+        widths_override: widths_override.clone(),
+        formats_override: formats_override.clone(),
+    }]
+    process_images_batch(mut reg, reqs.view_of())?
+    match reg.processed_images.lookup(memo_key) {
+        .Some(res) => res
+        .None => fail AssetError { asset: src_rel.clone(), message: "image processing produced no output" }
+    }
 }
 
 priv fn build_srcset(variants: [ImageVariant], fmt: str) -> str {

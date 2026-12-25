@@ -594,7 +594,7 @@ priv fn deserialize_md_cache(raw: str) -> Option<MarkdownResult> {
     })
 }
 
-pub fn render_cached(cache_dir: str, src: str, body_hash: str, opts: MarkdownOptions) -> MarkdownResult needs { std.sys.Fs } {
+pub fn load_md_cache(cache_dir: str, body_hash: str, opts: MarkdownOptions) -> Option<MarkdownResult> needs { std.sys.Fs } {
     let md_dir = std.path.join(cache_dir, "markdown")
     let opt_key = options_hash(opts)
     let cache_path = std.path.join(md_dir, "$body_hash-$opt_key.cache")
@@ -609,11 +609,15 @@ pub fn render_cached(cache_dir: str, src: str, body_hash: str, opts: MarkdownOpt
         std.Malformed { .. } => .None
     }
     if cached_opt is .Some(raw) {
-        if deserialize_md_cache(raw) is .Some(res) {
-            return res
-        }
+        return deserialize_md_cache(raw)
     }
-    let res = render_full(src, opts)
+    .None
+}
+
+pub fn save_md_cache(cache_dir: str, body_hash: str, opts: MarkdownOptions, res: MarkdownResult) needs { std.sys.Fs } {
+    let md_dir = std.path.join(cache_dir, "markdown")
+    let opt_key = options_hash(opts)
+    let cache_path = std.path.join(md_dir, "$body_hash-$opt_key.cache")
     let serialized = serialize_md_cache(res)
     let bytes = std.bytes.of_str(serialized)
     let _ = try {
@@ -623,5 +627,4 @@ pub fn render_cached(cache_dir: str, src: str, body_hash: str, opts: MarkdownOpt
     } catch {
         std.sys.IoError { .. } => false
     }
-    res
 }

@@ -204,3 +204,161 @@ pub fn bundle_js(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { s
     reg.emitted.insert(move key, asset.clone())
     asset
 }
+
+priv fn batch_output_rel(src_rel: str) -> str {
+    let dir = dirname_of(src_rel)
+    let base = basename_of(src_rel)
+    let (stem, _) = split_ext(base)
+    if dir.is_empty() {
+        "$stem.js"
+    } else {
+        "$dir/$stem.js"
+    }
+}
+
+priv fn try_esbuild_batch(rel_entries: [str], outdir: str, cwd: str, minify: bool) -> Option<Result<str, str>> needs { std.sys.Process } {
+    let args: Vec<str> = []
+    for e in rel_entries {
+        args.push(e.clone())
+    }
+    args.push("--bundle")
+    args.push("--format=esm")
+    args.push("--outbase=assets")
+    args.push("--outdir=$outdir")
+    if minify {
+        args.push("--minify")
+    }
+    run_external_bundler("esbuild", move args, cwd)
+}
+
+priv fn try_bun_batch(rel_entries: [str], outdir: str, cwd: str, minify: bool) -> Option<Result<str, str>> needs { std.sys.Process } {
+    let args: Vec<str> = ["build"]
+    for e in rel_entries {
+        args.push(e.clone())
+    }
+    args.push("--target=browser")
+    args.push("--root=assets")
+    args.push("--outdir=$outdir")
+    if minify {
+        args.push("--minify")
+    }
+    run_external_bundler("bun", move args, cwd)
+}
+
+/// Pre-bundles multiple external JS/TS entry points in a single `esbuild` or `bun build`
+/// subprocess call, cutting repeated bundler startup latency when >= 2 scripts are referenced.
+pub fn bundle_js_batch(mut reg: AssetRegistry, srcs: [str]) needs { std.sys.Fs, std.sys.Process } fails { AssetError } {
+    if reg.js_bundler == .Native || srcs.len() < 2u64 {
+        return
+    }
+    let ext_srcs: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for src_rel in srcs {
+        let key = "js:$src_rel"
+        if reg.emitted.contains(key) || seen.contains(src_rel) {
+            continue
+        }
+        let abs = std.path.join(std.path.join(reg.root, "assets"), src_rel)
+        let exists = try { std.sys.Fs.exists(abs)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            continue
+        }
+        let wants_ext = match reg.js_bundler {
+            .Esbuild => true
+            .Bun => true
+            .Native => false
+            .Auto => {
+                if is_ts_file(src_rel) || reg.minify {
+                    true
+                } else {
+                    let txt = try {
+                        std.sys.Fs.read_text(abs)?
+                    } catch {
+                        std.sys.IoError { .. } => fail AssetError { asset: src_rel.clone(), message: "failed to read '$abs'" }
+                        std.Malformed { .. } => fail AssetError { asset: src_rel.clone(), message: "script is not valid UTF-8" }
+                    }
+                    has_esm_import(txt)
+                }
+            }
+        }
+        if wants_ext {
+            seen.insert(src_rel.clone())
+            ext_srcs.push(src_rel.clone())
+        }
+    }
+    if ext_srcs.len() < 2u64 {
+        return
+    }
+
+    let batch_dir_rel = ".marrow/cache/js_batch"
+    let batch_dir_full = std.path.join(reg.root, batch_dir_rel)
+    let _ = try {
+        std.sys.Fs.make_dir_all(batch_dir_full)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let rel_entries: Vec<str> = []
+    for s in ext_srcs {
+        rel_entries.push(std.path.join("assets", s))
+    }
+
+    let ok = match reg.js_bundler {
+        .Esbuild => match try_esbuild_batch(rel_entries.view_of(), batch_dir_rel, reg.root, reg.minify) {
+            .Some(.Ok(_)) => true
+            .Some(.Err(msg)) => fail AssetError { asset: ext_srcs[0].clone(), message: move msg }
+            .None => false
+        }
+        .Bun => match try_bun_batch(rel_entries.view_of(), batch_dir_rel, reg.root, reg.minify) {
+            .Some(.Ok(_)) => true
+            .Some(.Err(msg)) => fail AssetError { asset: ext_srcs[0].clone(), message: move msg }
+            .None => false
+        }
+        .Auto => match try_esbuild_batch(rel_entries.view_of(), batch_dir_rel, reg.root, reg.minify) {
+            .Some(.Ok(_)) => true
+            .Some(.Err(msg)) => fail AssetError { asset: ext_srcs[0].clone(), message: move msg }
+            .None => match try_bun_batch(rel_entries.view_of(), batch_dir_rel, reg.root, reg.minify) {
+                .Some(.Ok(_)) => true
+                .Some(.Err(msg)) => fail AssetError { asset: ext_srcs[0].clone(), message: move msg }
+                .None => false
+            }
+        }
+        .Native => false
+    }
+
+    if !ok {
+        return
+    }
+
+    for src_rel in ext_srcs {
+        let out_file = std.path.join(batch_dir_full, batch_output_rel(src_rel))
+        let bundled_opt: Option<str> = try {
+            if std.sys.Fs.exists(out_file)? {
+                .Some(std.sys.Fs.read_text(out_file)?)
+            } else {
+                .None
+            }
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if bundled_opt is .Some(code) {
+            let final_bytes = std.bytes.of_str(code)
+            let hash8 = hash_bytes_hex8(final_bytes.view_of())
+            let out_rel = js_out_rel(src_rel, hash8)
+            write_hashed_output_if_missing(reg.out_dir, out_rel, final_bytes.view_of())?
+            reg.outputs.insert(out_rel.clone())
+            let abs = std.path.join(std.path.join(reg.root, "assets"), src_rel)
+            let key = "js:$src_rel"
+            let asset = EmittedAsset {
+                src_rel: src_rel.clone(),
+                out_rel: out_rel.clone(),
+                url: "/$out_rel",
+                hash8: move hash8,
+                deps: [move abs],
+            }
+            reg.emitted.insert(move key, move asset)
+        }
+    }
+}

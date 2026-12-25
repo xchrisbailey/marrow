@@ -88,7 +88,7 @@ test "bundle_js native fallback inlines relative js imports and rejects ts" {
 }
 
 test "process_image resizes png to webp and png, verifies decoded dimensions, and hits disk cache" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/site/assets/img")?
         let png_bytes = make_test_png(80u32, 40u32)?
         assert png_bytes.len() > 0u64

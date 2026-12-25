@@ -75,7 +75,7 @@ section = "musings"
 }
 
 test "end-to-end build produces html, hashed assets, images, feeds, sitemap, robots, and excludes drafts" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         setup_mem_site()?
 
         let opts = BuildOptions {
@@ -131,7 +131,7 @@ test "end-to-end build produces html, hashed assets, images, feeds, sitemap, rob
 }
 
 test "incremental rebuilds invalidate only affected targets" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         setup_mem_site()?
 
         let opts = BuildOptions {
@@ -179,7 +179,7 @@ test "incremental rebuilds invalidate only affected targets" {
 }
 
 test "dev mode includes drafts and injects live-reload script" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         setup_mem_site()?
         let opts = BuildOptions {
             root: "/ws",
@@ -198,7 +198,7 @@ test "dev mode includes drafts and injects live-reload script" {
 }
 
 test "init_site, build_site, and clean_site roundtrip" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         init_site("/starter")?
         let rep = build_site(BuildOptions { root: "/starter", today_override: "2026-12-24" })?
         assert rep.pages_rendered == 2u64
@@ -214,7 +214,7 @@ test "init_site, build_site, and clean_site roundtrip" {
 }
 
 test "markdown disk cache and unchanged html output skip work on warm builds" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         setup_mem_site()?
         let opts = BuildOptions {
             root: "/ws",
@@ -236,5 +236,56 @@ test "markdown disk cache and unchanged html output skip work on warm builds" {
         assert r2.pages_rendered == 5u64
         assert r2.image_cache_hits == 4u64
         assert r2.image_cache_misses == 0u64
+    }
+}
+
+test "parallel page rendering (>= 16 pages) is deterministic across PoolTasks and Tasks.Deterministic" {
+    let run_with_pool = provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/par/content/posts")?
+        std.sys.Fs.make_dir_all("/par/layouts")?
+        std.sys.write_text("/par/marrow.toml", "[site]\ntitle = \"ParSite\"\nurl = \"https://par.test/\"\n")?
+        std.sys.write_text("/par/layouts/html.hbs", "<!doctype html><html><head><title>{{ $$page.title }}</title></head><body>{{{ $$page.content }}}</body></html>")?
+        for i in 0u64..24u64 {
+            let ns: str = ""
+            std.text.push_u64(mut ns, i)
+            let p = "/par/content/posts/post-$ns.md"
+            std.sys.write_text(p, "---\ntitle: Post $ns\ndate: 2026-12-01\n---\n\n## Section $ns\n\nBody of **post $ns**.\n")?
+        }
+        let rep = build_site(BuildOptions { root: "/par", today_override: "2026-12-24" })?
+        assert rep.pages_rendered == 24u64
+        let out: Vec<str> = []
+        for i in 0u64..24u64 {
+            let ns: str = ""
+            std.text.push_u64(mut ns, i)
+            out.push(std.sys.Fs.read_text("/par/public/posts/post-$ns/index.html")?)
+        }
+        move out
+    }
+
+    let run_det = provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/par/content/posts")?
+        std.sys.Fs.make_dir_all("/par/layouts")?
+        std.sys.write_text("/par/marrow.toml", "[site]\ntitle = \"ParSite\"\nurl = \"https://par.test/\"\n")?
+        std.sys.write_text("/par/layouts/html.hbs", "<!doctype html><html><head><title>{{ $$page.title }}</title></head><body>{{{ $$page.content }}}</body></html>")?
+        for i in 0u64..24u64 {
+            let ns: str = ""
+            std.text.push_u64(mut ns, i)
+            let p = "/par/content/posts/post-$ns.md"
+            std.sys.write_text(p, "---\ntitle: Post $ns\ndate: 2026-12-01\n---\n\n## Section $ns\n\nBody of **post $ns**.\n")?
+        }
+        let rep = build_site(BuildOptions { root: "/par", today_override: "2026-12-24" })?
+        assert rep.pages_rendered == 24u64
+        let out: Vec<str> = []
+        for i in 0u64..24u64 {
+            let ns: str = ""
+            std.text.push_u64(mut ns, i)
+            out.push(std.sys.Fs.read_text("/par/public/posts/post-$ns/index.html")?)
+        }
+        move out
+    }
+
+    assert run_with_pool.len() == run_det.len()
+    for i in 0u64..run_with_pool.len() {
+        assert run_with_pool[i] == run_det[i]
     }
 }
