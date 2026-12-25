@@ -140,3 +140,60 @@ test "format_reload_sse_payload emits css hot-swap urls or full reload json" {
     assert parsed_full.get("kind") == .Some(marrow.value.from_str("full"))
     assert parsed_full.get("urls") is .None
 }
+
+test "v3 phase 6: bind_with_fallback skips occupied port and dev SPA fallback serves index.html for non-asset routes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        // 1. Occupy an ephemeral port P, then assert bind_with_fallback(P) picks a free port > P
+        let holder = http.listen_on(http.LOOPBACK, 0u16)?
+        defer { std.sys.Net.close_quiet(move holder) }
+        let holder_port = std.sys.Net.local_port(holder)?
+
+        let (listener, bound_port) = bind_with_fallback(http.LOOPBACK, holder_port, 20u16)?
+        assert bound_port > holder_port && bound_port <= holder_port + 20u16
+
+        let nb_ok = try {
+            std.sys.Net.set_nonblocking(listener, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let raw_fd = std.os.into_raw(move listener)
+        defer {
+            let fd = std.os.from_raw(raw_fd)
+            std.sys.Net.close_quiet(move fd)
+        }
+        assert nb_ok
+
+        let files: Map<str, Vec<u8>> = Map.new()
+        files.insert("index.html", std.bytes.of_str("<!doctype html><html><body>SPA Shell</body></html>"))
+        files.insert("404.html", std.bytes.of_str("<!doctype html><html><body>Custom 404</body></html>"))
+        let reactor = http.Reactor.open(http.Config {}, raw_fd, 32u64)?
+        let transport = http.SocketTransport { listener: raw_fd }
+        defer { reactor.close_sockets(transport) }
+        let handler = DevHandler.new(move files, true)
+
+        // Unknown non-asset route falls back to index.html (200 OK)
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound_port), .None)?
+        defer { std.sys.Net.close_quiet(move c1) }
+        std.sys.Net.set_nonblocking(c1, true)?
+        let req1 = std.bytes.of_str("GET /app/dashboard/42 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        std.sys.Net.send(c1, req1.view_of())?
+        let resp1 = std.bytes.Bytes.new()
+        recv_available(c1, mut resp1, mut reactor, transport, mut handler)
+        let r1 = resp1.to_str() ?? ""
+        assert r1.contains("200 OK")
+        assert r1.contains("SPA Shell")
+
+        // Unknown asset path (with extension) still returns custom 404.html (404 Not Found)
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound_port), .None)?
+        defer { std.sys.Net.close_quiet(move c2) }
+        std.sys.Net.set_nonblocking(c2, true)?
+        let req2 = std.bytes.of_str("GET /missing.png HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        std.sys.Net.send(c2, req2.view_of())?
+        let resp2 = std.bytes.Bytes.new()
+        recv_available(c2, mut resp2, mut reactor, transport, mut handler)
+        let r2 = resp2.to_str() ?? ""
+        assert r2.contains("404 Not Found")
+        assert r2.contains("Custom 404")
+    }
+}

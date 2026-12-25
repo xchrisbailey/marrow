@@ -5,6 +5,7 @@ pub struct DevOptions {
     pub host: str = "127.0.0.1"
     pub port: u16 = 3000u16
     pub drafts: bool = true
+    pub open: bool = false
 }
 
 pub struct ServerError {
@@ -154,14 +155,21 @@ pub struct DevHandler {
     pub files: Map<str, Vec<u8>>
     pub sse_clients: Vec<http.ConnId>
     pub last_error: Option<str>
+    pub spa_fallback: bool = false
 }
 
-pub fn DevHandler.new(move files: Map<str, Vec<u8>>) -> DevHandler {
+pub fn DevHandler.new(move files: Map<str, Vec<u8>>, spa_fallback: bool = false) -> DevHandler {
     DevHandler {
         files: move files,
         sse_clients: [],
         last_error: .None,
+        spa_fallback: spa_fallback,
     }
+}
+
+pub fn looks_like_asset_path(req_path: str) -> bool {
+    let base = marrow.assets.basename_of(req_path)
+    base.contains(".")
 }
 
 priv fn write_status_response(mut tx: std.bytes.Bytes, status: u16, content_type: str, body: [u8], date: [u8], close: bool, head_only: bool) {
@@ -234,6 +242,13 @@ impl http.StreamHandler for DevHandler {
                 }
             }
             .None => {
+                // Optional SPA fallback for non-asset routes when `[dev] spa_fallback = true`
+                if h.spa_fallback && !looks_like_asset_path(path) {
+                    if h.files.get_view("index.html") is .Some(spa_idx) {
+                        write_status_response(mut tx, 200u16, "text/html; charset=utf-8", spa_idx.view_of(), date, close, is_head)
+                        return .Respond
+                    }
+                }
                 // Check custom 404.html if present
                 match h.files.get_view("404.html") {
                     .Some(custom_404) => {
@@ -327,6 +342,66 @@ priv fn make_now() -> http.Now needs { std.sys.Clock } {
     }
 }
 
+pub fn bind_with_fallback(addr: u32, start_port: u16, max_offset: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { ServerError } {
+    if start_port == 0u16 {
+        let listener = try {
+            http.listen_on(addr, 0u16)?
+        } catch {
+            std.sys.IoError { .. } => fail ServerError { message: "failed to bind ephemeral port" }
+        }
+        let port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            std.sys.IoError { .. } => 0u16
+        }
+        return (move listener, port)
+    }
+
+    let offset = 0u16
+    while offset <= max_offset {
+        let cand_u32 = start_port.to_u32() + offset.to_u32()
+        if cand_u32 > 65535u32 {
+            break
+        }
+        let cand = cand_u32.to_u16()
+        let bound_opt: Option<std.os.Fd> = try {
+            .Some(http.listen_on(addr, cand)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        match move bound_opt {
+            .Some(listener) => return (move listener, cand)
+            .None => {}
+        }
+        offset += 1u16
+    }
+
+    let end_port = start_port.to_u32() + max_offset.to_u32()
+    fail ServerError { message: "failed to listen on ports $start_port..=$end_port (all occupied)" }
+}
+
+priv fn open_browser(url: str) needs { std.sys.Process } {
+    for prog in ["open", "xdg-open"] {
+        let cmd = std.sys.Command {
+            program: prog.clone(),
+            args: [url.clone()],
+            cwd: "",
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+        }
+        let ok = try {
+            let st = std.sys.Process.run_status(cmd)?
+            st.status is .Code { code: 0u8 }
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            return
+        }
+    }
+}
+
 pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { ServerError } {
     let cfg = try {
         marrow.config.load(opts.root)?
@@ -350,10 +425,9 @@ pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Pr
     println_out("marrow built ${initial.pages_rendered} pages, ${initial.feeds_written} feeds, ${initial.assets_emitted} assets in ${initial.elapsed_ms}ms")
 
     let addr = parse_ipv4(opts.host)
-    let listener = try {
-        http.listen_on(addr, opts.port)?
-    } catch {
-        std.sys.IoError { .. } => fail ServerError { message: "failed to listen on ${opts.host}:${opts.port}" }
+    let (listener, bound_port) = bind_with_fallback(addr, opts.port, 20u16)?
+    if opts.port != 0u16 && bound_port != opts.port {
+        println_out("port ${opts.port} is already in use, switched to port $bound_port")
     }
     let nb_ok = try {
         std.sys.Net.set_nonblocking(listener, true)?
@@ -396,9 +470,13 @@ pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Pr
     let _ = watcher.attach(opts.root)
 
     let snapshot = load_output_snapshot(out_dir)
-    let handler = DevHandler.new(move snapshot)
+    let handler = DevHandler.new(move snapshot, cfg.dev_spa_fallback)
 
-    println_out("marrow dev server listening at http://${opts.host}:${opts.port}/ (watching ${opts.root})")
+    let url = "http://${opts.host}:$bound_port/"
+    println_out("marrow dev server listening at $url (watching ${opts.root})")
+    if opts.open {
+        open_browser(url)
+    }
 
     let events: Vec<watch.Event> = []
     let event_seq = 0u64

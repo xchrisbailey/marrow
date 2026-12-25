@@ -14,6 +14,8 @@ pub fn BrokenLink.format(b: BrokenLink) -> str {
 pub struct CheckReport {
     pub pages_checked: u64
     pub links_checked: u64
+    pub external_links_checked: u64 = 0u64
+    pub external_cache_hits: u64 = 0u64
     pub broken: Vec<BrokenLink>
 }
 
@@ -376,7 +378,7 @@ pub fn check_built_site(out_dir: str, outputs: [str], base_path: str) -> CheckRe
     }
 }
 
-pub fn check_site(opts: BuildOptions) -> CheckReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BuildError } {
+priv fn check_site(opts: BuildOptions) -> CheckReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BuildError } {
     let cfg = try {
         marrow.config.load(opts.root)?
     } catch {
@@ -388,4 +390,313 @@ pub fn check_site(opts: BuildOptions) -> CheckReport needs { std.sys.Fs, std.sys
     build_opts.strict = false
     let rep = build_site(build_opts)?
     check_built_site(out_dir, rep.manifest.outputs.view_of(), cfg.base_path)
+}
+
+pub const EXTERNAL_CACHE_TTL_SECS: u64 = 86_400u64
+
+struct ExtCacheEntry {
+    ok: bool
+    status: u16
+    reason: str
+    checked_at: u64
+}
+
+priv fn load_external_cache(cache_path: str) -> Map<str, ExtCacheEntry> needs { std.sys.Fs } {
+    let map: Map<str, ExtCacheEntry> = Map.new()
+    let raw_opt: Option<str> = try {
+        if std.sys.Fs.exists(cache_path)? {
+            .Some(std.sys.Fs.read_text(cache_path)?)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = raw_opt else { return map }
+    let parsed_opt: Option<marrow.value.Value> = try {
+        .Some(marrow.value.parse_json(raw)?)
+    } catch {
+        marrow.value.ParseError { .. } => .None
+    }
+    let .Some(root) = parsed_opt else { return map }
+    if root is .Obj { entries } {
+        for e in entries {
+            let ok = match e.value.get_view("ok") { .Some(v) => v.as_bool() ?? false, .None => false }
+            let status = match e.value.get_view("status") { .Some(v) => (v.as_int() ?? 0).to_u16(), .None => 0u16 }
+            let reason = match e.value.get_view("reason") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let checked_at = match e.value.get_view("checked_at") { .Some(v) => (v.as_int() ?? 0).to_u64(), .None => 0u64 }
+            map.insert(e.key.clone(), ExtCacheEntry {
+                ok: ok,
+                status: status,
+                reason: move reason,
+                checked_at: checked_at,
+            })
+        }
+    }
+    map
+}
+
+priv fn save_external_cache(cache_dir: str, cache_path: str, map: Map<str, ExtCacheEntry>) needs { std.sys.Fs } {
+    let keys: Vec<str> = []
+    for k in map.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort_by { a, b => marrow.value.cmp_str(a, b) }
+    let root = marrow.value.empty_obj()
+    for k in keys {
+        if map.get_view(k) is .Some(ent) {
+            let obj = marrow.value.empty_obj()
+            obj.set("ok", marrow.value.from_bool(ent.ok))
+            obj.set("status", marrow.value.from_int(ent.status.to_i64()))
+            obj.set("reason", marrow.value.from_str(ent.reason.clone()))
+            obj.set("checked_at", marrow.value.from_int(ent.checked_at.to_i64()))
+            root.set(k.clone(), move obj)
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    marrow.value.push_json_into(root, mut buf)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    let _ = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        marrow.assets.write_fast_bytes(cache_path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_http_external_url(u: str) -> bool {
+    let t = u.trim()
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
+priv fn probe_external_url(url: str) -> ExtCacheEntry needs { http.Client } {
+    let timeout = http.ClientTimeout {
+        connect_ms: 5_000u64,
+        headers_ms: 10_000u64,
+        total_ms: 15_000u64,
+        idle_ms: 10_000u64,
+    }
+    let redir = http.RedirectConfig { max_redirects: 5u32, strip_sensitive_cross_origin: true, allow_https_downgrade: false }
+
+    // Try HEAD first; fall back to GET on 403/405/501
+    let head_req = http.ClientRequest.head(url).with_timeout(timeout)
+    let head_req_h = try {
+        http.ClientRequest.with_header(move head_req, "User-Agent", "marrow-link-checker/3.0")?
+    } catch {
+        http.InvalidHeader.EmptyName => http.ClientRequest.head(url).with_timeout(timeout)
+        http.InvalidHeader.BadNameByte { .. } => http.ClientRequest.head(url).with_timeout(timeout)
+        http.InvalidHeader.BadValueByte { .. } => http.ClientRequest.head(url).with_timeout(timeout)
+        http.InvalidHeader.EmptyBearerToken => http.ClientRequest.head(url).with_timeout(timeout)
+    }
+
+    let head_res: Result<u16, str> = try {
+        let resp = http.execute_with_redirects(head_req_h, redir)?
+        .Ok(resp.status)
+    } catch {
+        err => .Err(err.describe())
+    }
+
+    let need_get = match head_res {
+        .Ok(st) => st == 403u16 || st == 405u16 || st == 501u16
+        .Err(_) => false
+    }
+
+    if !need_get {
+        return match move head_res {
+            .Ok(st) => {
+                let ok = st >= 200u16 && st < 400u16
+                let st_s: str = ""
+                std.text.push_u64(mut st_s, st.to_u64())
+                ExtCacheEntry {
+                    ok: ok,
+                    status: st,
+                    reason: if ok { "HTTP $st_s" } else { "HTTP status $st_s" },
+                    checked_at: 0u64,
+                }
+            }
+            .Err(msg) => ExtCacheEntry {
+                ok: false,
+                status: 0u16,
+                reason: move msg,
+                checked_at: 0u64,
+            }
+        }
+    }
+
+    let get_req = http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(65_536u64)
+    let get_req_h = try {
+        http.ClientRequest.with_header(move get_req, "User-Agent", "marrow-link-checker/3.0")?
+    } catch {
+        http.InvalidHeader.EmptyName => http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(65_536u64)
+        http.InvalidHeader.BadNameByte { .. } => http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(65_536u64)
+        http.InvalidHeader.BadValueByte { .. } => http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(65_536u64)
+        http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(65_536u64)
+    }
+    let get_res: Result<u16, str> = try {
+        let resp = http.execute_with_redirects(get_req_h, redir)?
+        .Ok(resp.status)
+    } catch {
+        err => .Err(err.describe())
+    }
+    match move get_res {
+        .Ok(st) => {
+            let ok = st >= 200u16 && st < 400u16
+            let st_s: str = ""
+            std.text.push_u64(mut st_s, st.to_u64())
+            ExtCacheEntry {
+                ok: ok,
+                status: st,
+                reason: if ok { "HTTP $st_s" } else { "HTTP status $st_s" },
+                checked_at: 0u64,
+            }
+        }
+        .Err(msg) => ExtCacheEntry {
+            ok: false,
+            status: 0u16,
+            reason: move msg,
+            checked_at: 0u64,
+        }
+    }
+}
+
+/// Validates all external `http://` and `https://` links concurrently with TTL disk caching
+/// in `<cache_dir>/external_links.json`.
+pub fn check_external_links(
+    out_dir: str,
+    cache_dir: str,
+    outputs: [str],
+    now_unix_secs: u64,
+    ttl_secs: u64,
+) -> (u64, u64, Vec<BrokenLink>) needs { std.sys.Fs, http.Client, std.tasks.Tasks } {
+    let html_files: Vec<str> = []
+    for o in outputs {
+        if o.ends_with(".html") || o.ends_with(".htm") {
+            html_files.push(o.clone())
+        }
+    }
+    html_files.sort_by { a, b => marrow.value.cmp_str(a, b) }
+
+    // Map unique external URL -> list of source pages referencing it
+    let url_order: Vec<str> = []
+    let url_sources: Map<str, Vec<str>> = Map.new()
+
+    for rel in html_files {
+        let full = std.path.join(out_dir, rel)
+        let html_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(full)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        let .Some(html) = html_opt else { continue }
+        let ids: Set<str> = Set.new()
+        let links: Vec<ExtractedLink> = []
+        scan_html_ids_and_links(html, mut ids, mut links)
+        let src_page = out_rel_to_display_page(rel)
+        let seen_on_page: Set<str> = Set.new()
+        for link in links {
+            let t = link.target.trim()
+            if !is_http_external_url(t) || seen_on_page.contains(t) {
+                continue
+            }
+            seen_on_page.insert(t.clone())
+            match url_sources.remove(t) {
+                .Some(list) => {
+                    list.push(src_page.clone())
+                    url_sources.insert(t.clone(), move list)
+                }
+                .None => {
+                    url_order.push(t.clone())
+                    url_sources.insert(t.clone(), [src_page.clone()])
+                }
+            }
+        }
+    }
+
+    if url_order.is_empty() {
+        return (0u64, 0u64, [])
+    }
+    url_order.sort_by { a, b => marrow.value.cmp_str(a, b) }
+
+    let cache_path = std.path.join(cache_dir, "external_links.json")
+    let cache = load_external_cache(cache_path)
+    let to_fetch: Vec<str> = []
+    let cache_hits = 0u64
+
+    for u in url_order {
+        let hit = match cache.get_view(u) {
+            .Some(ent) => now_unix_secs >= ent.checked_at && (now_unix_secs - ent.checked_at) < ttl_secs
+            .None => false
+        }
+        if hit {
+            cache_hits += 1u64
+        } else {
+            to_fetch.push(u.clone())
+        }
+    }
+
+    if !to_fetch.is_empty() {
+        let fetched = std.tasks.par_map(to_fetch.view_of()) { u =>
+            probe_external_url(u)
+        }
+        for fi in 0u64..to_fetch.len() {
+            let ent = fetched[fi].clone()
+            ent.checked_at = now_unix_secs
+            cache.insert(to_fetch[fi].clone(), move ent)
+        }
+        save_external_cache(cache_dir, cache_path, cache)
+    }
+
+    let broken: Vec<BrokenLink> = []
+    for u in url_order {
+        if cache.get_view(u) is .Some(ent) {
+            if !ent.ok {
+                let srcs = url_sources.lookup(u) ?? []
+                for sp in srcs {
+                    broken.push(BrokenLink {
+                        source_page: sp.clone(),
+                        kind: "external",
+                        target: u.clone(),
+                        reason: ent.reason.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    (url_order.len(), cache_hits, move broken)
+}
+
+pub fn check_site_with_external(opts: BuildOptions, check_external: bool) -> CheckReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, http.Client } fails { BuildError } {
+    let cfg = try {
+        marrow.config.load(opts.root)?
+    } catch {
+        e => fail BuildError { stage: "config", message: e.format() }
+    }
+    let out_dir_name = if !opts.out_dir_override.is_empty() { opts.out_dir_override.clone() } else { cfg.out_dir.clone() }
+    let out_dir = std.path.join(opts.root, out_dir_name)
+    let build_opts = opts.clone()
+    build_opts.strict = false
+    let rep = build_site(build_opts)?
+    let report = check_built_site(out_dir, rep.manifest.outputs.view_of(), cfg.base_path)
+    if check_external {
+        let cache_dir = std.path.join(opts.root, ".marrow/cache")
+        let wall = std.sys.Clock.wall()
+        let now_secs = if wall.ns > 0 { (wall.ns / 1_000_000_000).to_u64() } else { 0u64 }
+        let (ext_checked, ext_hits, ext_broken) = check_external_links(
+            out_dir,
+            cache_dir,
+            rep.manifest.outputs.view_of(),
+            now_secs,
+            EXTERNAL_CACHE_TTL_SECS,
+        )
+        report.external_links_checked = ext_checked
+        report.external_cache_hits = ext_hits
+        for eb in ext_broken {
+            report.broken.push(eb.clone())
+        }
+    }
+    report
 }

@@ -114,6 +114,7 @@ pub struct Config {
     pub search_path: str = "/search-index.json"
     pub search_excerpt_len: u64 = 300u64
     pub i18n: I18nConfig = I18nConfig {}
+    pub dev_spa_fallback: bool = false
     pub emit_redirects_file: bool = false
     pub sitemap_enabled: bool = false
     pub sitemap_path: str = "/sitemap.xml"
@@ -701,6 +702,14 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
             default_lang: move def_lang,
             languages: move langs,
             prefix_default: prefix_def,
+        }
+    }
+
+    if root.get("dev") is .Some(dev_val) {
+        if dev_val.get("spa_fallback") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.dev_spa_fallback = b
+            }
         }
     }
 

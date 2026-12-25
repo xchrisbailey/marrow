@@ -30,6 +30,8 @@ pub enum Cli {
         drafts: bool,
         @cli.Command(long: "strict", help: "Strict mode (exit non-zero on any broken link or fragment)")
         strict: bool,
+        @cli.Command(long: "external", help: "Also validate external http:// and https:// links")
+        external: bool,
     },
     /// Serve the site locally with file watching and live reload.
     Dev {
@@ -41,6 +43,19 @@ pub enum Cli {
         port: u16,
         @cli.Command(long: "drafts", help: "Include draft pages")
         drafts: bool,
+        @cli.Command(long: "open", help: "Open the dev server URL in the default browser")
+        open: bool,
+    },
+    /// Scaffold a new content file from an archetype.
+    New {
+        @cli.Command(positional: true, help: "Target content path (e.g. posts/my-post)")
+        target: str,
+        @cli.Command(short: "r", long: "root", help: "Project root directory", default: ".")
+        root: str,
+        @cli.Command(short: "t", long: "title", help: "Page title (defaults to humanized slug)", default: "")
+        title: str,
+        @cli.Command(long: "force", help: "Overwrite existing file if present")
+        force: bool,
     },
     /// Remove generated output directory and incremental cache.
     Clean {
@@ -64,7 +79,7 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
     }
 }
 
-pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, http.Client } {
     match cmd {
         .Build { root, out, minify, drafts, clean, strict, compress } => {
             let opts = marrow.builder.BuildOptions {
@@ -88,7 +103,7 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
             println_out("marrow built ${report.pages_rendered} pages, ${report.feeds_written} feeds, ${report.assets_emitted} assets in ${report.elapsed_ms}ms")
             0u8
         }
-        .Check { root, out, drafts, strict } => {
+        .Check { root, out, drafts, strict, external } => {
             let _ = strict
             let opts = marrow.builder.BuildOptions {
                 root: root.clone(),
@@ -97,7 +112,7 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
                 dev_mode: false,
             }
             let report = try {
-                marrow.builder.check_site(opts)?
+                marrow.builder.check_site_with_external(opts, external)?
             } catch {
                 e => {
                     std.sys.Stdio.eprintln("error: ${e.format()}")
@@ -111,15 +126,20 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
                 std.sys.Stdio.eprintln("marrow check failed: ${report.broken.len()} broken link(s) across ${report.pages_checked} pages")
                 return 1u8
             }
-            println_out("marrow check ok: ${report.pages_checked} pages, ${report.links_checked} internal links verified")
+            if external {
+                println_out("marrow check ok: ${report.pages_checked} pages, ${report.links_checked} internal links, ${report.external_links_checked} external links (${report.external_cache_hits} cached) verified")
+            } else {
+                println_out("marrow check ok: ${report.pages_checked} pages, ${report.links_checked} internal links verified")
+            }
             0u8
         }
-        .Dev { root, host, port, drafts } => {
+        .Dev { root, host, port, drafts, open } => {
             let dopts = marrow.server.DevOptions {
                 root: root.clone(),
                 host: host.clone(),
                 port: port,
                 drafts: drafts || true,
+                open: open,
             }
             try {
                 marrow.server.serve(dopts)?
@@ -129,6 +149,24 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
                     1u8
                 }
             }
+        }
+        .New { target, root, title, force } => {
+            let nopts = marrow.builder.NewOptions {
+                root: root.clone(),
+                target: target.clone(),
+                title: title.clone(),
+                force: force,
+            }
+            let created = try {
+                marrow.builder.new_content(nopts)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    return 1u8
+                }
+            }
+            println_out("created $created")
+            0u8
         }
         .Clean { root } => {
             let ok = try {
@@ -165,10 +203,14 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process,
     }
 }
 
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
-    provide { std.tasks.PoolTasks } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    provide {
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
+    } {
         try {
-            let cmd = cli.parse_versioned<marrow.Cli>("marrow", "0.1.0", std.os.args())?
+            let cmd = cli.parse_versioned<marrow.Cli>("marrow", "0.3.0", std.os.args())?
             run_cli(cmd)
         } catch {
             u => cli.report(u)

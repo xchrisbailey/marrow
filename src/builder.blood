@@ -1441,3 +1441,156 @@ Welcome to **Marrow**!
         }
     }
 }
+
+pub struct NewOptions {
+    pub root: str
+    pub target: str
+    pub title: str = ""
+    pub force: bool = false
+    pub today_override: str = ""
+}
+
+priv fn humanize_slug(slug: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(slug.len())
+    let cap_next = true
+    for i in 0u64..slug.len() {
+        let ch = slug.byte(i)
+        if ch == '-' || ch == '_' {
+            out.push_byte(' ')
+            cap_next = true
+        } else if cap_next && ch >= 'a' && ch <= 'z' {
+            out.push_byte(ch - 32u8)
+            cap_next = false
+        } else {
+            out.push_byte(ch)
+            cap_next = false
+        }
+    }
+    out.to_str() ?? slug.clone()
+}
+
+struct ArchetypeVars {
+    title: str
+    slug: str
+    date: str
+    section: str
+}
+
+priv fn apply_archetype_vars(tpl: str, vars: ArchetypeVars) -> str {
+    let s = tpl.replace("{{ title }}", vars.title)
+    s = s.replace("{{title}}", vars.title)
+    s = s.replace("{{ slug }}", vars.slug)
+    s = s.replace("{{slug}}", vars.slug)
+    s = s.replace("{{ date }}", vars.date)
+    s = s.replace("{{date}}", vars.date)
+    s = s.replace("{{ section }}", vars.section)
+    s = s.replace("{{section}}", vars.section)
+    s
+}
+
+/// Scaffolds a new content file from `archetypes/<section>.md` (or `archetypes/default.md`
+/// or a built-in fallback), substituting `{{ title }}`, `{{ slug }}`, and `{{ date }}`.
+pub fn new_content(opts: NewOptions) -> str needs { std.sys.Fs, std.sys.Clock } fails { BuildError } {
+    let raw = opts.target.trim()
+    while raw.starts_with("/") {
+        let v: view str = raw[1..raw.len()]
+        raw = v.to_owned()
+    }
+    while raw.ends_with("/") && raw.len() > 0u64 {
+        let v: view str = raw[0..(raw.len() - 1u64)]
+        raw = v.to_owned()
+    }
+    if raw.is_empty() || raw.contains("..") || raw.contains("\\") {
+        fail BuildError { stage: "new", message: "invalid target path '${opts.target}'" }
+    }
+
+    let (rel_file, slug_src) = if raw.ends_with(".md") || raw.ends_with(".markdown") || raw.ends_with(".hbs") || raw.ends_with(".html") {
+        let base = marrow.assets.basename_of(raw)
+        let (stem, _) = marrow.assets.split_ext(base)
+        (raw.clone(), move stem)
+    } else {
+        ("$raw.md", marrow.assets.basename_of(raw))
+    }
+
+    let dir_part = marrow.assets.dirname_of(rel_file)
+    let section = if dir_part.is_empty() {
+        ""
+    } else {
+        let slash_opt: Option<u64> = try { .Some(dir_part.find("/")?) } catch { std.NotFound { .. } => .None }
+        match slash_opt {
+            .Some(at) => {
+                let v: view str = dir_part[0..at]
+                v.to_owned()
+            }
+            .None => dir_part.clone()
+        }
+    }
+
+    let out_path = std.path.join(std.path.join(opts.root, "content"), rel_file)
+    let already_exists = try {
+        std.sys.Fs.exists(out_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if already_exists && !opts.force {
+        fail BuildError { stage: "new", message: "file '$out_path' already exists (pass --force to overwrite)" }
+    }
+
+    let title = if !opts.title.trim().is_empty() {
+        opts.title.trim()
+    } else {
+        humanize_slug(slug_src)
+    }
+    let today = today_utc_iso(opts.today_override)
+
+    // Archetype resolution: archetypes/<section>.md -> archetypes/default.md -> built-in fallback
+    let archetype_tpl: str = ""
+    let arch_dir = std.path.join(opts.root, "archetypes")
+    let candidates: Vec<str> = []
+    if !section.is_empty() {
+        candidates.push(std.path.join(arch_dir, "$section.md"))
+    }
+    candidates.push(std.path.join(arch_dir, "default.md"))
+
+    for cand in candidates {
+        let found_opt: Option<str> = try {
+            if std.sys.Fs.exists(cand)? {
+                .Some(std.sys.Fs.read_text(cand)?)
+            } else {
+                .None
+            }
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if found_opt is .Some(t) {
+            archetype_tpl = move t
+            break
+        }
+    }
+    if archetype_tpl.is_empty() {
+        archetype_tpl = "---\ntitle: \"{{ title }}\"\ndate: {{ date }}\ndraft: true\nsummary: \"\"\ntags: []\n---\n\nWrite your content here.\n"
+    }
+
+    let vars = ArchetypeVars {
+        title: move title,
+        slug: move slug_src,
+        date: move today,
+        section: move section,
+    }
+    let rendered = apply_archetype_vars(archetype_tpl, vars)
+    let parent = marrow.assets.dirname_of(out_path)
+    if !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => fail BuildError { stage: "new", message: "failed to create directory '$parent'" }
+        }
+    }
+    try {
+        std.sys.write_text(out_path, rendered)?
+    } catch {
+        std.sys.IoError { .. } => fail BuildError { stage: "new", message: "failed to write '$out_path'" }
+    }
+    out_path
+}
