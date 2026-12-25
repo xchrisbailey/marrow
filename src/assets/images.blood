@@ -99,7 +99,8 @@ pub fn parse_widths_attr(raw: str) -> Vec<u32> {
         let n_opt: Option<u64> = try {
             .Some(std.num.parse_u64(t)?)
         } catch {
-            _ => .None
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
         }
         if n_opt is .Some(n) {
             if n > 0u64 && n <= 65535u64 {
@@ -175,7 +176,7 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
                     .None
                 }
             } catch {
-                _ => .None
+                std.sys.IoError { .. } => .None
             }
 
             let encoded: Vec<u8> = match move encoded_opt {
@@ -185,30 +186,25 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
                 }
                 .None => {
                     reg.cache_misses += 1u64
-                    if resized_opt is .None {
-                        let rimg = if tw == orig_w && th == orig_h {
-                            source_img.clone()
-                        } else {
-                            try {
-                                image.resample(source_img, tw, th, .Lanczos)?
-                            } catch {
-                                _ => fail AssetError { asset: src_rel.clone(), message: "failed to resize image to ${tw}x${th}" }
-                            }
+                    if resized_opt is .None && !(tw == orig_w && th == orig_h) {
+                        let rimg = try {
+                            image.resample(source_img, tw, th, .Lanczos)?
+                        } catch {
+                            _ => fail AssetError { asset: src_rel.clone(), message: "failed to resize image to ${tw}x${th}" }
                         }
                         resized_opt = .Some(move rimg)
                     }
-                    let img_for_enc = match resized_opt {
-                        .Some(ri) => ri.clone()
-                        .None => source_img.clone()
+                    let enc = match resized_opt {
+                        .Some(ri) => encode_variant(ri, fmt, reg.jpeg_quality, src_rel)?
+                        .None => encode_variant(source_img, fmt, reg.jpeg_quality, src_rel)?
                     }
-                    let enc = encode_variant(img_for_enc, fmt, reg.jpeg_quality, src_rel)?
                     // Persist in on-disk cache (best-effort)
                     let _ = try {
                         std.sys.Fs.make_dir_all(img_cache_dir)?
-                        std.sys.Fs.write(cache_path, enc.clone())?
+                        std.sys.Fs.write(cache_path, enc)?
                         true
                     } catch {
-                        _ => false
+                        std.sys.IoError { .. } => false
                     }
                     move enc
                 }

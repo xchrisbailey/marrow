@@ -45,7 +45,7 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
         std.sys.Stdio.write_out(bytes.view_of())?
         true
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
 }
 

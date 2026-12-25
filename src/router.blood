@@ -145,7 +145,7 @@ priv fn first_segment(dir: str) -> str {
     let idx = try {
         dir.find("/")?
     } catch {
-        _ => return dir.clone()
+        std.NotFound { .. } => return dir.clone()
     }
     let v: view str = dir[0..idx]
     v.to_owned()
@@ -156,7 +156,7 @@ pub fn discover(root: str, site_url: str, include_drafts: bool) -> RouteCollecti
     let exists = try {
         std.sys.Fs.exists(content_dir)?
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
     if !exists {
         return RouteCollection { pages: [], all_files: [] }

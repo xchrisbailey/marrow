@@ -52,9 +52,9 @@ priv fn parse_ymd(date_str: str) -> Option<(i64, i64, i64)> {
     let yv: view str = t[0..4]
     let mv: view str = t[5..7]
     let dv: view str = t[8..10]
-    let y = try { std.num.parse_i64(yv.to_owned())? } catch { _ => return .None }
-    let m = try { std.num.parse_i64(mv.to_owned())? } catch { _ => return .None }
-    let d = try { std.num.parse_i64(dv.to_owned())? } catch { _ => return .None }
+    let y = try { std.num.parse_i64(yv.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let m = try { std.num.parse_i64(mv.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let d = try { std.num.parse_i64(dv.to_owned())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
     if m < 1 || m > 12 || d < 1 || d > 31 {
         return .None
     }

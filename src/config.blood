@@ -292,7 +292,7 @@ pub fn load(root: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
     let exists = try {
         std.sys.Fs.exists(path)?
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
     if !exists {
         return Config {}

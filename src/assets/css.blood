@@ -50,7 +50,7 @@ priv fn parse_at_import(css: str, at: u64) -> Option<(str, u64)> {
     let semi_opt: Option<u64> = try {
         .Some(css.find_from(";", i)?)
     } catch {
-        _ => .None
+        std.NotFound { .. } => .None
     }
     let .Some(semi) = semi_opt else { return .None }
     let rest_v: view str = css[i..semi]
@@ -59,7 +59,7 @@ priv fn parse_at_import(css: str, at: u64) -> Option<(str, u64)> {
         let close_opt: Option<u64> = try {
             .Some(rest.find(")")?)
         } catch {
-            _ => .None
+            std.NotFound { .. } => .None
         }
         let .Some(close_at) = close_opt else { return .None }
         let inner_v: view str = rest[4..close_at]
@@ -88,7 +88,7 @@ priv fn rewrite_css_urls(mut reg: AssetRegistry, css: str, css_dir: str, mut dep
         let found_opt: Option<u64> = try {
             .Some(css.find_from("url(", pos)?)
         } catch {
-            _ => .None
+            std.NotFound { .. } => .None
         }
         let .Some(at) = found_opt else {
             let tail: view str = css[pos..n]
@@ -110,7 +110,7 @@ priv fn rewrite_css_urls(mut reg: AssetRegistry, css: str, css_dir: str, mut dep
         let close_opt: Option<u64> = try {
             .Some(css.find_from(")", at + 4u64)?)
         } catch {
-            _ => .None
+            std.NotFound { .. } => .None
         }
         let .Some(close_at) = close_opt else {
             let tail: view str = css[pos..n]

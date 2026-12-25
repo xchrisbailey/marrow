@@ -112,7 +112,7 @@ pub fn lex_template(src: str, source_name: str) -> Vec<TplToken> fails { Templat
         let open_opt: Option<u64> = try {
             .Some(src.find_from("{{", pos)?)
         } catch {
-            _ => .None
+            std.NotFound { .. } => .None
         }
         let .Some(open_at) = open_opt else {
             let tail: view str = src[pos..n]

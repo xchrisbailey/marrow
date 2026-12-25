@@ -63,7 +63,8 @@ test "discover detects route collisions" {
             false
         } catch {
             RouteError.Collision { out_rel, .. } => out_rel == "about/index.html"
-            _ => false
+            RouteError.ReadFailed { .. } => false
+            RouteError.FrontmatterFailed { .. } => false
         }
         assert collided
     }

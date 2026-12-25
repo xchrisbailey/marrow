@@ -31,7 +31,8 @@ pub fn parse_ipv4(host: str) -> u32 {
         let n_opt: Option<u64> = try {
             .Some(std.num.parse_u64(parts[i])?)
         } catch {
-            _ => .None
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
         }
         let .Some(n) = n_opt else { return http.LOOPBACK }
         if n > 255u64 {
@@ -119,7 +120,7 @@ priv fn load_dir_snapshot_rec(dir: str, rel_prefix: str, mut out: Map<str, Vec<u
     let entries = try {
         std.sys.Fs.list(dir)?
     } catch {
-        _ => return
+        std.sys.IoError { .. } => return
     }
     for ent in entries {
         if ent.name.is_empty() || ent.name.starts_with(".") {
@@ -133,7 +134,7 @@ priv fn load_dir_snapshot_rec(dir: str, rel_prefix: str, mut out: Map<str, Vec<u
             let data_opt: Option<Vec<u8>> = try {
                 .Some(std.sys.Fs.read(full)?)
             } catch {
-                _ => .None
+                std.sys.IoError { .. } => .None
             }
             if data_opt is .Some(bytes) {
                 out.insert(move rel, move bytes)
@@ -299,7 +300,7 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
         std.sys.Stdio.write_out(bytes.view_of())?
         true
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
 }
 
@@ -393,14 +394,14 @@ pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Pr
             reactor.dispatch_stream_sockets(transport, mut handler, make_now())?
             true
         } catch {
-            _ => false
+            std.sys.IoError { .. } => false
         }
 
         events.clear()
         let count = try {
             watcher.next_batch(mut events, 0u64)?
         } catch {
-            _ => 0u64
+            std.sys.IoError { .. } => 0u64
         }
 
         if count > 0u64 {

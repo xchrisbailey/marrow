@@ -41,11 +41,7 @@ format = "atom"
 title = "Musings Atom"
 section = "musings"
 """
-    let cfg = try {
-        parse(src, "marrow.toml")?
-    } catch {
-        _ => default_config()
-    }
+    let cfg = parse(src, "marrow.toml")?
     assert cfg.site.title == "srcery.computer"
     assert cfg.site.url == "https://srcery.computer/"
     assert cfg.out_dir == "dist"
@@ -80,7 +76,8 @@ test "invalid bundler fails with ConfigError" {
         false
     } catch {
         ConfigError.InvalidValue { field, .. } => field == "assets.js.bundler"
-        _ => false
+        ConfigError.ReadFailed { .. } => false
+        ConfigError.ParseFailed { .. } => false
     }
     assert bad
 }

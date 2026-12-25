@@ -36,12 +36,12 @@ priv fn recv_available(fd: std.os.Fd, mut buf: std.bytes.Bytes, mut reactor: htt
             reactor.dispatch_stream_sockets(transport, mut handler, now)?
             true
         } catch {
-            _ => false
+            std.sys.IoError { .. } => false
         }
         let n_opt: Option<u64> = try {
             .Some(std.sys.Net.recv_upto(fd, mut buf, 4096u64)?)
         } catch {
-            _ => .None
+            std.sys.IoError { .. } => .None
         }
         if n_opt is .Some(n) {
             if n > 0u64 {

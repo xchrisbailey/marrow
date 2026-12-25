@@ -1,6 +1,6 @@
 namespace marrow.assets
 
-priv fn make_test_png(w: u32, h: u32) -> Vec<u8> {
+priv fn make_test_png(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
     let total = w.to_u64() * h.to_u64() * 4u64
     let pixels: Vec<u8> = Vec.with_capacity(total)
     for y in 0u32..h {
@@ -12,11 +12,7 @@ priv fn make_test_png(w: u32, h: u32) -> Vec<u8> {
         }
     }
     let img = image.Image { w: w, h: h, pixels: move pixels }
-    try {
-        image.png_encode(img)?
-    } catch {
-        _ => []
-    }
+    image.png_encode(img)?
 }
 
 test "bundle_css resolves recursive imports, rewrites url() assets, and minifies" {
@@ -94,7 +90,7 @@ test "bundle_js native fallback inlines relative js imports and rejects ts" {
 test "process_image resizes png to webp and png, verifies decoded dimensions, and hits disk cache" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/site/assets/img")?
-        let png_bytes = make_test_png(80u32, 40u32)
+        let png_bytes = make_test_png(80u32, 40u32)?
         assert png_bytes.len() > 0u64
         std.sys.Fs.write("/site/assets/img/hero.png", png_bytes)?
 

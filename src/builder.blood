@@ -39,7 +39,7 @@ pub fn inject_dev_reload(html: str) -> str {
     let idx_opt: Option<u64> = try {
         .Some(html.find("</body>")?)
     } catch {
-        _ => .None
+        std.NotFound { .. } => .None
     }
     match idx_opt {
         .Some(at) => {
@@ -53,11 +53,17 @@ pub fn inject_dev_reload(html: str) -> str {
 
 priv fn compute_config_hash(root: str, opts: BuildOptions) -> str needs { std.sys.Fs } {
     let cfg_path = std.path.join(root, "marrow.toml")
-    let raw = try {
-        std.sys.Fs.read_text(cfg_path)?
+    let raw_opt: Option<str> = try {
+        if std.sys.Fs.exists(cfg_path)? {
+            .Some(std.sys.Fs.read_text(cfg_path)?)
+        } else {
+            .None
+        }
     } catch {
-        _ => ""
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
     }
+    let raw = raw_opt ?? ""
     let min_s = match opts.minify_override {
         .Some(b) => if b { "1" } else { "0" }
         .None => "-"
@@ -245,13 +251,13 @@ priv fn run_build_core(
 
     let out_dir = std.path.join(opts.root, cfg.out_dir)
     if opts.clean {
-        let has_out = try { std.sys.Fs.exists(out_dir)? } catch { _ => false }
+        let has_out = try { std.sys.Fs.exists(out_dir)? } catch { std.sys.IoError { .. } => false }
         if has_out {
             let _ = try {
                 std.sys.Fs.remove_tree(out_dir)?
                 true
             } catch {
-                _ => false
+                std.sys.IoError { .. } => false
             }
         }
     }
@@ -334,7 +340,7 @@ priv fn run_build_core(
                 let out_exists = try {
                     std.sys.Fs.exists(std.path.join(out_dir, page.out_rel))?
                 } catch {
-                    _ => false
+                    std.sys.IoError { .. } => false
                 }
                 if out_exists {
                     reg.outputs.insert(page.out_rel.clone())
@@ -471,7 +477,7 @@ priv fn run_build_core(
     // 7. Copy static/ passthrough directory if present
     let static_copied = 0u64
     let static_dir = std.path.join(opts.root, "static")
-    let has_static = try { std.sys.Fs.exists(static_dir)? } catch { _ => false }
+    let has_static = try { std.sys.Fs.exists(static_dir)? } catch { std.sys.IoError { .. } => false }
     if has_static && !use_incremental {
         copy_static_rec(static_dir, out_dir, "", mut reg.outputs, mut static_copied)?
     }
@@ -490,7 +496,7 @@ priv fn run_build_core(
                         false
                     }
                 } catch {
-                    _ => false
+                    std.sys.IoError { .. } => false
                 }
                 if ok {
                     stale_removed += 1u64
@@ -556,7 +562,7 @@ pub fn clean_site(root: str) needs { std.sys.Fs } fails { BuildError } {
     let cache_dir = std.path.join(root, ".marrow")
 
     for target in [out_dir, cache_dir] {
-        let exists = try { std.sys.Fs.exists(target)? } catch { _ => false }
+        let exists = try { std.sys.Fs.exists(target)? } catch { std.sys.IoError { .. } => false }
         if exists {
             try {
                 std.sys.Fs.remove_tree(target)?

@@ -2,11 +2,7 @@ namespace marrow.frontmatter
 
 test "split yaml frontmatter and body" {
     let src = "---\ntitle: \"Hello World\"\ndate: 2026-12-16\ndraft: false\nnoindex: true\n---\n\n# Body\n"
-    let res = try {
-        split(src)?
-    } catch {
-        _ => FrontmatterResult { has_frontmatter: false, meta: marrow.value.empty_obj(), body: "", body_start_line: 0u64, raw_frontmatter: "" }
-    }
+    let res = split(src)?
     assert res.has_frontmatter
     assert res.meta.get("title") == .Some(marrow.value.from_str("Hello World"))
     assert res.meta.get("date") == .Some(marrow.value.from_str("2026-12-16"))
@@ -18,11 +14,7 @@ test "split yaml frontmatter and body" {
 
 test "split toml frontmatter" {
     let src = "+++\ntitle = \"TOML Post\"\ndraft = true\n+++\nHello!\n"
-    let res = try {
-        split(src)?
-    } catch {
-        _ => FrontmatterResult { has_frontmatter: false, meta: marrow.value.empty_obj(), body: "", body_start_line: 0u64, raw_frontmatter: "" }
-    }
+    let res = split(src)?
     assert res.has_frontmatter
     assert res.meta.get("title") == .Some(marrow.value.from_str("TOML Post"))
     assert res.meta.get("draft") == .Some(marrow.value.from_bool(true))
@@ -31,11 +23,7 @@ test "split toml frontmatter" {
 
 test "split document without frontmatter" {
     let src = "User-agent: *\nAllow: /\n"
-    let res = try {
-        split(src)?
-    } catch {
-        _ => FrontmatterResult { has_frontmatter: true, meta: marrow.value.empty_obj(), body: "", body_start_line: 0u64, raw_frontmatter: "" }
-    }
+    let res = split(src)?
     assert !res.has_frontmatter
     assert res.body == src
     assert res.body_start_line == 1u64
@@ -47,7 +35,7 @@ test "unterminated frontmatter returns error" {
         false
     } catch {
         FrontmatterError.Unterminated { .. } => true
-        _ => false
+        FrontmatterError.ParseFailed { .. } => false
     }
     assert failed
 }

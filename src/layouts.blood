@@ -79,13 +79,13 @@ pub fn load_store(root: str) -> TemplateStore needs { std.sys.Fs } fails { Layou
     let partial_files: Vec<str> = []
 
     let layouts_dir = std.path.join(root, "layouts")
-    let has_layouts = try { std.sys.Fs.exists(layouts_dir)? } catch { _ => false }
+    let has_layouts = try { std.sys.Fs.exists(layouts_dir)? } catch { std.sys.IoError { .. } => false }
     if has_layouts {
         load_hbs_dir(layouts_dir, "", mut layouts, mut layout_files)?
     }
 
     let partials_dir = std.path.join(root, "partials")
-    let has_partials = try { std.sys.Fs.exists(partials_dir)? } catch { _ => false }
+    let has_partials = try { std.sys.Fs.exists(partials_dir)? } catch { std.sys.IoError { .. } => false }
     if has_partials {
         load_hbs_dir(partials_dir, "", mut partials, mut partial_files)?
     }

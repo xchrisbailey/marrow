@@ -57,13 +57,13 @@ pub fn scope_svg_ids(svg: str, prefix: str) -> str {
         let found = try {
             svg.find_from(needle, pos)?
         } catch {
-            _ => break
+            std.NotFound { .. } => break
         }
         let val_start = found + 4u64
         let quote_end = try {
             svg.find_from("\"", val_start)?
         } catch {
-            _ => break
+            std.NotFound { .. } => break
         }
         if quote_end > val_start {
             // Ensure preceded by whitespace or '<' (not e.g. data-id=")
@@ -99,10 +99,9 @@ pub fn render_mermaid_block(code: str) -> Option<str> {
     if trimmed.is_empty() {
         return .None
     }
-    let svg = try {
-        mermaid.render_svg_bare(trimmed, mermaid.Style.dark())?
-    } catch {
-        _ => return .None
+    let svg_opt = (try mermaid.render_svg_bare(trimmed, mermaid.Style.dark())).ok()
+    let .Some(svg) = svg_opt else {
+        return .None
     }
     let raw_bytes = std.bytes.of_str(trimmed)
     let h = std.hash.xxh64(raw_bytes.view_of(), 0u64)

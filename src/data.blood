@@ -99,7 +99,7 @@ pub fn load_dir(root: str) -> DataResult needs { std.sys.Fs } fails { DataError 
     let exists = try {
         std.sys.Fs.exists(data_dir)?
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
     if !exists {
         return DataResult { root: marrow.value.empty_obj(), files: [] }

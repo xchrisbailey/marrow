@@ -135,7 +135,7 @@ pub fn expand(html: str, on_directive: |Directive| -> str fails E) -> str fails 
         let found_opt: Option<u64> = try {
             .Some(html.find_from("<marrow:", pos)?)
         } catch {
-            _ => .None
+            std.NotFound { .. } => .None
         }
         let .Some(at) = found_opt else {
             let tail: view str = html[pos..n]
