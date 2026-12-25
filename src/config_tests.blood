@@ -81,3 +81,30 @@ test "invalid bundler fails with ConfigError" {
     }
     assert bad
 }
+
+test "qol phase 2: unknown config keys emit warnings while valid keys and site extras do not" {
+    let valid_src = """
+[site]
+title = "Demo"
+custom_extra = "ok"
+
+[markdown]
+highlight = true
+"""
+    let valid_cfg = parse(valid_src, "marrow.toml")?
+    assert valid_cfg.warnings.is_empty()
+
+    let typo_src = """
+unknown_top = true
+
+[markdown]
+higlight = false
+
+[build]
+out_directory = "dist"
+"""
+    let typo_cfg = parse(typo_src, "marrow.toml")?
+    assert typo_cfg.warnings.len() == 3u64
+    assert typo_cfg.warnings[0].contains("unknown_top")
+    assert typo_cfg.warnings[1].contains("build.out_directory") || typo_cfg.warnings[1].contains("markdown.higlight")
+}

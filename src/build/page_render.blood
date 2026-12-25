@@ -41,6 +41,7 @@ struct PageWriteCtx {
     cache_dir: str
     minify: bool
     dev_mode: bool
+    live_reload: bool
     search_enabled: bool
     prev_records_by_url: Map<str, marrow.graph.PageRecord>
 }
@@ -120,7 +121,7 @@ priv fn finalize_and_write_page(
     if write_ctx.minify && page.is_html {
         final_html = marrow.emit.minify_html(final_html)
     }
-    if write_ctx.dev_mode && page.is_html {
+    if write_ctx.dev_mode && write_ctx.live_reload && page.is_html {
         final_html = inject_dev_reload(final_html)
     }
     let keep_search = write_ctx.search_enabled && page.is_html

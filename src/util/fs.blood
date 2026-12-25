@@ -43,3 +43,40 @@ pub fn write_fast_str(path: str, s: str) needs { std.sys.Fs } fails { std.sys.Io
     let raw: [u8] = s
     write_fast_bytes(path, raw)?
 }
+
+/// Walks upward from the current directory looking for `marrow.toml` when `explicit_root` is empty.
+pub fn find_project_root(explicit_root: str) -> str needs { std.sys.Fs } {
+    let trimmed = explicit_root.trim()
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    let cur = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => "."
+    }
+    let depth = 0u64
+    while depth < 64u64 {
+        let cfg_path = std.path.join(cur, "marrow.toml")
+        let has_cfg = try {
+            std.sys.Fs.exists(cfg_path)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if has_cfg {
+            return cur
+        }
+        let parent_opt: Option<str> = try {
+            .Some(std.path.parent(cur)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let .Some(parent) = parent_opt else { break }
+        if parent == cur || parent.is_empty() {
+            break
+        }
+        cur = move parent
+        depth += 1u64
+    }
+    "."
+}

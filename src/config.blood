@@ -122,6 +122,38 @@ pub struct Config {
     pub robots_allow: Vec<str> = ["/"]
     pub robots_disallow: Vec<str> = []
     pub robots_sitemap: bool = true
+    pub check_ignore: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+priv fn key_in_list(key: str, known: [str]) -> bool {
+    for k in known {
+        if k == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn warn_unknown_keys(
+    table: marrow.value.Value,
+    section_label: str,
+    known: [str],
+    path: str,
+    mut warnings: Vec<str>,
+) {
+    if table is .Obj { entries } {
+        for e in entries {
+            if !key_in_list(e.key, known) {
+                let full_key = if section_label.is_empty() {
+                    e.key.clone()
+                } else {
+                    "$section_label.${e.key}"
+                }
+                warnings.push("$path: unknown config key '$full_key'")
+            }
+        }
+    }
 }
 
 pub enum ConfigError {
@@ -176,6 +208,18 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
 
     let cfg = default_config()
 
+    warn_unknown_keys(
+        root,
+        "",
+        [
+            "site", "build", "base_path", "markdown", "images", "assets",
+            "feeds", "pagination", "taxonomies", "collections", "related",
+            "search", "i18n", "dev", "redirects", "sitemap", "robots", "check",
+        ],
+        path,
+        mut cfg.warnings,
+    )
+
     if root.get("site") is .Some(site_val) {
         match site_val {
             .Obj { entries } => {
@@ -198,6 +242,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     if root.get("build") is .Some(build_val) {
+        warn_unknown_keys(build_val, "build", ["out_dir", "base_path", "minify", "drafts", "compress"], path, mut cfg.warnings)
         if build_val.get("out_dir") is .Some(v) {
             if v.as_str() is .Some(s) {
                 cfg.out_dir = move s
@@ -232,6 +277,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     if root.get("markdown") is .Some(md_val) {
+        warn_unknown_keys(md_val, "markdown", ["heading_ids", "unsafe_html", "highlight", "mermaid", "math", "anchor_links"], path, mut cfg.warnings)
         if md_val.get("heading_ids") is .Some(v) {
             if v.as_bool() is .Some(b) {
                 cfg.heading_ids = b
@@ -276,6 +322,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     if root.get("images") is .Some(img_val) {
+        warn_unknown_keys(img_val, "images", ["widths", "formats", "jpeg_quality", "webp_quality", "avif_quality", "encoder"], path, mut cfg.warnings)
         if img_val.get("widths") is .Some(w_val) {
             match w_val {
                 .List { items } => {
@@ -367,7 +414,9 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     if root.get("assets") is .Some(assets_val) {
+        warn_unknown_keys(assets_val, "assets", ["js"], path, mut cfg.warnings)
         if assets_val.get("js") is .Some(js_val) {
+            warn_unknown_keys(js_val, "assets.js", ["bundler"], path, mut cfg.warnings)
             if js_val.get("bundler") is .Some(b_val) {
                 match b_val.as_str() {
                     .Some(s) => {
@@ -393,6 +442,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
         match feeds_val {
             .List { items } => {
                 for item in items {
+                    warn_unknown_keys(item, "feeds", ["path", "format", "title", "description", "section", "tag", "exclude_drafts", "exclude_future", "limit"], path, mut cfg.warnings)
                     let fc = FeedConfig {}
                     if item.get("path") is .Some(v) {
                         fc.path = v.as_str() ?? "/feed.xml"
@@ -442,6 +492,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     if root.get("pagination") is .Some(pag_val) {
+        warn_unknown_keys(pag_val, "pagination", ["paginate_by", "sections"], path, mut cfg.warnings)
         if pag_val.get("paginate_by") is .Some(v) {
             if v.as_int() is .Some(n) {
                 if n > 0 {
@@ -607,6 +658,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     if root.get("related") is .Some(rel_val) {
+        warn_unknown_keys(rel_val, "related", ["limit"], path, mut cfg.warnings)
         if rel_val.get("limit") is .Some(v) {
             if v.as_int() is .Some(n) {
                 if n >= 0 {
@@ -617,6 +669,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     if root.get("search") is .Some(s_val) {
+        warn_unknown_keys(s_val, "search", ["enabled", "path", "excerpt_len"], path, mut cfg.warnings)
         cfg.search_enabled = true
         if s_val.get("enabled") is .Some(v) {
             if v.as_bool() is .Some(b) {
@@ -638,6 +691,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     if root.get("i18n") is .Some(i_val) {
+        warn_unknown_keys(i_val, "i18n", ["default_lang", "prefix_default", "languages"], path, mut cfg.warnings)
         let def_lang = match i_val.get("default_lang") {
             .Some(v) => v.as_str() ?? cfg.site.lang.clone()
             .None => cfg.site.lang.clone()
@@ -676,6 +730,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     if root.get("dev") is .Some(dev_val) {
+        warn_unknown_keys(dev_val, "dev", ["spa_fallback"], path, mut cfg.warnings)
         if dev_val.get("spa_fallback") is .Some(v) {
             if v.as_bool() is .Some(b) {
                 cfg.dev_spa_fallback = b
@@ -684,6 +739,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     if root.get("redirects") is .Some(red_val) {
+        warn_unknown_keys(red_val, "redirects", ["file", "cloudflare"], path, mut cfg.warnings)
         if red_val.get("file") is .Some(v) {
             if v.as_bool() is .Some(b) {
                 cfg.emit_redirects_file = b
@@ -697,6 +753,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     if root.get("sitemap") is .Some(sm_val) {
+        warn_unknown_keys(sm_val, "sitemap", ["enabled", "path"], path, mut cfg.warnings)
         cfg.sitemap_enabled = true
         if sm_val.get("enabled") is .Some(v) {
             if v.as_bool() is .Some(b) {
@@ -711,6 +768,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
     }
 
     if root.get("robots") is .Some(rb_val) {
+        warn_unknown_keys(rb_val, "robots", ["enabled", "sitemap", "allow", "disallow"], path, mut cfg.warnings)
         cfg.robots_enabled = true
         if rb_val.get("enabled") is .Some(v) {
             if v.as_bool() is .Some(b) {
@@ -742,6 +800,24 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
                     }
                 }
                 cfg.robots_disallow = move list
+            }
+        }
+    }
+
+    if root.get("check") is .Some(chk_val) {
+        warn_unknown_keys(chk_val, "check", ["ignore"], path, mut cfg.warnings)
+        if chk_val.get("ignore") is .Some(iv) {
+            if iv is .List { items } {
+                let list: Vec<str> = []
+                for it in items {
+                    if it.as_str() is .Some(s) {
+                        let t = s.trim()
+                        if !t.is_empty() {
+                            list.push(move t)
+                        }
+                    }
+                }
+                cfg.check_ignore = move list
             }
         }
     }

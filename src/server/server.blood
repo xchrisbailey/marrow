@@ -5,6 +5,20 @@ pub struct DevOptions {
     pub host: str = "127.0.0.1"
     pub port: u16 = 3000u16
     pub drafts: bool = true
+    pub live_reload: bool = true
+    pub open: bool = false
+}
+
+pub struct PreviewOptions {
+    pub root: str
+    pub out_dir_override: str = ""
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 4173u16
+    pub minify: bool = false
+    pub compress: bool = false
+    pub drafts: bool = false
+    pub clean: bool = false
+    pub no_build: bool = false
     pub open: bool = false
 }
 
@@ -156,14 +170,16 @@ pub struct DevHandler {
     pub sse_clients: Vec<http.ConnId>
     pub last_error: Option<str>
     pub spa_fallback: bool = false
+    pub base_path: str = ""
 }
 
-pub fn DevHandler.new(move files: Map<str, Vec<u8>>, spa_fallback: bool = false) -> DevHandler {
+pub fn DevHandler.new_with_base(move files: Map<str, Vec<u8>>, spa_fallback: bool, base_path: str) -> DevHandler {
     DevHandler {
         files: move files,
         sse_clients: [],
         last_error: .None,
         spa_fallback: spa_fallback,
+        base_path: marrow.util.normalize_base_path(base_path),
     }
 }
 
@@ -208,8 +224,9 @@ impl http.StreamHandler for DevHandler {
             "/"
         }
 
-        // SSE live-reload endpoint
-        if path == "/__marrow/events" {
+        // SSE live-reload endpoint (works at root and under base_path)
+        let sse_prefixed = if !h.base_path.is_empty() { "${h.base_path}/__marrow/events" } else { "" }
+        if path == "/__marrow/events" || (!sse_prefixed.is_empty() && path == sse_prefixed) {
             h.sse_clients.push(id)
             return .StartSse {
                 config: http.SseConfig {
@@ -217,6 +234,39 @@ impl http.StreamHandler for DevHandler {
                     heartbeat_ms: 15_000u64,
                     write_timeout_ms: 10_000u64,
                 },
+            }
+        }
+
+        // Redirect `/` -> `<base_path>/` and strip `<base_path>` prefix when configured
+        let eff_path = path.clone()
+        if !h.base_path.is_empty() {
+            if eff_path == "/" {
+                let loc = "${h.base_path}/"
+                let r = http.begin_response(mut tx, 302u16, date)
+                tx.push_str("Location: ")
+                tx.push_str(loc)
+                tx.push_str("\r\nContent-Length: 0\r\n")
+                if close {
+                    tx.push_str("Connection: close\r\n")
+                }
+                http.finish_headers(mut tx, move r)
+                return .Respond
+            }
+            if eff_path == h.base_path {
+                let loc = "${h.base_path}/"
+                let r = http.begin_response(mut tx, 302u16, date)
+                tx.push_str("Location: ")
+                tx.push_str(loc)
+                tx.push_str("\r\nContent-Length: 0\r\n")
+                if close {
+                    tx.push_str("Connection: close\r\n")
+                }
+                http.finish_headers(mut tx, move r)
+                return .Respond
+            }
+            if eff_path.starts_with("${h.base_path}/") {
+                let v: view str = eff_path[h.base_path.len()..eff_path.len()]
+                eff_path = v.to_owned()
             }
         }
 
@@ -228,7 +278,7 @@ impl http.StreamHandler for DevHandler {
             return .Respond
         }
 
-        match resolve_request_key(path, h.files) {
+        match resolve_request_key(eff_path, h.files) {
             .Some(key) => {
                 let mime = mime_for_path(key)
                 match h.files.get_view(key) {
@@ -243,7 +293,7 @@ impl http.StreamHandler for DevHandler {
             }
             .None => {
                 // Optional SPA fallback for non-asset routes when `[dev] spa_fallback = true`
-                if h.spa_fallback && !looks_like_asset_path(path) {
+                if h.spa_fallback && !looks_like_asset_path(eff_path) {
                     if h.files.get_view("index.html") is .Some(spa_idx) {
                         write_status_response(mut tx, 200u16, "text/html; charset=utf-8", spa_idx.view_of(), date, close, is_head)
                         return .Respond
@@ -414,6 +464,7 @@ pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Pr
         root: opts.root.clone(),
         drafts_override: .Some(opts.drafts),
         dev_mode: true,
+        live_reload: opts.live_reload,
     }
 
     let initial = try {
@@ -470,10 +521,12 @@ pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Pr
     let _ = watcher.attach(opts.root)
 
     let snapshot = load_output_snapshot(out_dir)
-    let handler = DevHandler.new(move snapshot, cfg.dev_spa_fallback)
+    let handler = DevHandler.new_with_base(move snapshot, cfg.dev_spa_fallback, cfg.base_path)
 
-    let url = "http://${opts.host}:$bound_port/"
-    println_out("marrow dev server listening at $url (watching ${opts.root})")
+    let url = "http://${opts.host}:$bound_port${cfg.base_path}/"
+    let drafts_s = if opts.drafts { "on" } else { "off" }
+    let lr_s = if opts.live_reload { "on" } else { "off" }
+    println_out("marrow dev server listening at $url (drafts: $drafts_s, live-reload: $lr_s, watching ${opts.root})")
     if opts.open {
         open_browser(url)
     }
@@ -522,8 +575,13 @@ pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Pr
                         handler.files = load_output_snapshot(out_dir)
                         handler.last_error = .None
                         let payload = format_reload_sse_payload(rep.css_only, rep.pages_rendered, rep.css_urls.view_of())
-                        let pushed = broadcast_sse(mut reactor, transport, mut handler, "reload", eid, payload, make_now().ms)
-                        println_out("marrow rebuilt ${rep.pages_rendered} pages (skipped ${rep.pages_skipped}) in ${rep.elapsed_ms}ms -> notified $pushed client(s)")
+                        let pushed = if opts.live_reload {
+                            broadcast_sse(mut reactor, transport, mut handler, "reload", eid, payload, make_now().ms)
+                        } else {
+                            0u64
+                        }
+                        let mode_tag = if rep.css_only { " (css-only)" } else { "" }
+                        println_out("marrow rebuilt ${rep.pages_rendered} pages (skipped ${rep.pages_skipped})$mode_tag in ${rep.elapsed_ms}ms -> notified $pushed client(s)")
                     }
                     .Err(be) => {
                         let msg = be.format()
@@ -539,5 +597,154 @@ pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Pr
         }
     }
 
+    0u8
+}
+
+/// Builds in production mode (unless `no_build = true`) and serves the output directory
+/// locally without file watching or live-reload injection.
+pub fn serve_preview(opts: PreviewOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { ServerError } {
+    let cfg = try {
+        marrow.config.load(opts.root)?
+    } catch {
+        e => fail ServerError { message: e.format() }
+    }
+    let out_dir_name = if !opts.out_dir_override.is_empty() { opts.out_dir_override.clone() } else { cfg.out_dir.clone() }
+    let out_dir = std.path.join(opts.root, out_dir_name)
+
+    if !opts.no_build {
+        let build_opts = marrow.builder.BuildOptions {
+            root: opts.root.clone(),
+            out_dir_override: opts.out_dir_override.clone(),
+            minify_override: if opts.minify { .Some(true) } else { .None },
+            compress_override: if opts.compress { .Some(true) } else { .None },
+            drafts_override: if opts.drafts { .Some(true) } else { .None },
+            clean: opts.clean,
+            dev_mode: false,
+            live_reload: false,
+        }
+        let rep = try {
+            marrow.builder.build_site(build_opts)?
+        } catch {
+            e => fail ServerError { message: "preview build failed: ${e.format()}" }
+        }
+        println_out("marrow built ${rep.pages_rendered} pages, ${rep.feeds_written} feeds, ${rep.assets_emitted} assets in ${rep.elapsed_ms}ms")
+    }
+
+    let addr = parse_ipv4(opts.host)
+    let (listener, bound_port) = bind_with_fallback(addr, opts.port, 20u16)?
+    if opts.port != 0u16 && bound_port != opts.port {
+        println_out("port ${opts.port} is already in use, switched to port $bound_port")
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let raw_fd = std.os.into_raw(move listener)
+    defer {
+        let fd = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+    if !nb_ok {
+        fail ServerError { message: "failed to set non-blocking mode on listener" }
+    }
+
+    let reactor = try {
+        http.Reactor.open(http.Config {}, raw_fd, 256u64)?
+    } catch {
+        std.sys.IoError { .. } => fail ServerError { message: "failed to open HTTP reactor" }
+    }
+    let transport = http.SocketTransport { listener: raw_fd }
+    defer {
+        reactor.close_sockets(transport)
+    }
+
+    let snapshot = load_output_snapshot(out_dir)
+    let handler = DevHandler.new_with_base(move snapshot, cfg.dev_spa_fallback, cfg.base_path)
+
+    let url = "http://${opts.host}:$bound_port${cfg.base_path}/"
+    println_out("marrow preview serving $out_dir at $url (Ctrl-C to stop)")
+    if opts.open {
+        open_browser(url)
+    }
+
+    while true {
+        let now = make_now()
+        let _ = try {
+            reactor.wait_capped(now.ms, 100u64)?
+            reactor.dispatch_stream_sockets(transport, mut handler, make_now())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    0u8
+}
+pub fn watch_build(opts: marrow.builder.BuildOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ServerError } {
+    let cfg = try {
+        marrow.config.load(opts.root)?
+    } catch {
+        e => fail ServerError { message: e.format() }
+    }
+    let initial = try {
+        marrow.builder.build_site(opts)?
+    } catch {
+        e => fail ServerError { message: "initial build failed: ${e.format()}" }
+    }
+    let last_manifest = initial.manifest
+    println_out("marrow built ${initial.pages_rendered} pages, ${initial.feeds_written} feeds, ${initial.assets_emitted} assets in ${initial.elapsed_ms}ms")
+    println_out("marrow watching ${opts.root} for changes (Ctrl-C to stop)")
+
+    let wcfg = watch.Config {
+        ignore: [cfg.out_dir.clone(), ".marrow", ".git", "node_modules"],
+        coalesce_ms: 50u64,
+        gitignore: true,
+    }
+    let watcher = try {
+        watch.Watch.open(move wcfg)?
+    } catch {
+        std.sys.IoError { .. } => fail ServerError { message: "failed to open file watcher" }
+    }
+    defer {
+        watcher.close()
+    }
+    let _ = watcher.attach(opts.root)
+
+    let events: Vec<watch.Event> = []
+    while true {
+        events.clear()
+        let count = try {
+            watcher.next_batch(mut events, 100u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if count > 0u64 {
+            let changed: Vec<str> = []
+            let seen: Set<str> = Set.new()
+            for ev in events {
+                if !seen.contains(ev.path) {
+                    seen.insert(ev.path.clone())
+                    changed.push(ev.path.clone())
+                }
+            }
+            if !changed.is_empty() {
+                let rebuild_res: Result<marrow.builder.BuildReport, marrow.builder.BuildError> = try {
+                    .Ok(marrow.builder.build_incremental(opts, last_manifest, changed.view_of())?)
+                } catch {
+                    be => .Err(be)
+                }
+                match move rebuild_res {
+                    .Ok(rep) => {
+                        last_manifest = move rep.manifest
+                        println_out("marrow rebuilt ${rep.pages_rendered} pages (skipped ${rep.pages_skipped}) in ${rep.elapsed_ms}ms")
+                    }
+                    .Err(be) => {
+                        std.sys.Stdio.eprintln("rebuild error: ${be.format()}")
+                    }
+                }
+            }
+        }
+    }
     0u8
 }
