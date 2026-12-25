@@ -6,7 +6,7 @@
     <ul class="docs-nav">
       {{#each $sections.docs | sort_by("params.order", "asc") as d}}
       <li>
-        <a href="{{ d.path }}" class="{{#if d.path === $page.path}}is-active{{/if}}">
+        <a href="{{ $site.base_path }}{{ d.path }}" class="{{#if d.path === $page.path}}is-active{{/if}}">
           {{#if d.params.chapter}}<span class="chap-num">{{ d.params.chapter }}</span>{{/if}}
           <span>{{ d.title }}</span>
         </a>
@@ -27,7 +27,7 @@
     <div class="chapter-grid">
       {{#each $sections.docs | sort_by("params.order", "asc") as d}}
       {{#if d.params.chapter}}
-      <a class="chapter-card" href="{{ d.path }}">
+      <a class="chapter-card" href="{{ $site.base_path }}{{ d.path }}">
         <span class="chap-label">Chapter {{ d.params.chapter }}</span>
         <h2>{{ d.title }}</h2>
         {{#if d.summary}}<p>{{ d.summary }}</p>{{/if}}

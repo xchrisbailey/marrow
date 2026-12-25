@@ -1,7 +1,7 @@
 <footer class="site-footer">
   <div class="site-footer-inner">
     <div class="footer-brand">
-      <a class="brand" href="/">
+      <a class="brand" href="{{ $site.base_path }}/">
         <span class="brand-mark"><marrow:inline src="icons/logo-dark.svg" /></span>
         <span class="brand-word">MARROW</span>
       </a>
@@ -9,12 +9,12 @@
     </div>
 
     <div class="footer-links">
-      <a href="/docs/getting-started/">Getting Started</a>
-      <a href="/docs/cli/">CLI Reference</a>
-      <a href="/docs/content-and-markdown/">Markdown</a>
-      <a href="/docs/templates-and-directives/">Directives</a>
-      <a href="/docs/configuration/">Configuration</a>
-      <a href="/docs/benchmarks/">Benchmarks</a>
+      <a href="{{ $site.base_path }}/docs/getting-started/">Getting Started</a>
+      <a href="{{ $site.base_path }}/docs/cli/">CLI Reference</a>
+      <a href="{{ $site.base_path }}/docs/content-and-markdown/">Markdown</a>
+      <a href="{{ $site.base_path }}/docs/templates-and-directives/">Directives</a>
+      <a href="{{ $site.base_path }}/docs/configuration/">Configuration</a>
+      <a href="{{ $site.base_path }}/docs/benchmarks/">Benchmarks</a>
       <a href="{{ $site.repo }}" rel="noopener">GitHub</a>
     </div>
   </div>

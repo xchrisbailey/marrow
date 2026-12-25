@@ -6,7 +6,7 @@
     <ul class="docs-nav">
       {{#each $sections.docs | sort_by("params.order", "asc") as d}}
       <li>
-        <a href="{{ d.path }}" class="{{#if d.path === $page.path}}is-active{{/if}}">
+        <a href="{{ $site.base_path }}{{ d.path }}" class="{{#if d.path === $page.path}}is-active{{/if}}">
           {{#if d.params.chapter}}<span class="chap-num">{{ d.params.chapter }}</span>{{/if}}
           <span>{{ d.title }}</span>
         </a>
@@ -32,13 +32,13 @@
 
     <nav class="docs-pager" aria-label="Chapter navigation">
       {{#if $page.params.prev_path}}
-      <a class="pager-link" href="{{ $page.params.prev_path }}">
+      <a class="pager-link" href="{{ $site.base_path }}{{ $page.params.prev_path }}">
         <span class="pager-dir">&larr; Previous</span>
         <span class="pager-title">{{ $page.params.prev_title }}</span>
       </a>
       {{/if}}
       {{#if $page.params.next_path}}
-      <a class="pager-link next" href="{{ $page.params.next_path }}">
+      <a class="pager-link next" href="{{ $site.base_path }}{{ $page.params.next_path }}">
         <span class="pager-dir">Next &rarr;</span>
         <span class="pager-title">{{ $page.params.next_title }}</span>
       </a>
