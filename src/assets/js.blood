@@ -191,7 +191,7 @@ pub fn bundle_js(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { s
     let final_bytes = std.bytes.of_str(bundled_code)
     let hash8 = hash_bytes_hex8(final_bytes.view_of())
     let out_rel = js_out_rel(src_rel, hash8)
-    write_output_bytes(reg.out_dir, out_rel, final_bytes.view_of())?
+    write_hashed_output_if_missing(reg.out_dir, out_rel, final_bytes.view_of())?
     reg.outputs.insert(out_rel.clone())
 
     let asset = EmittedAsset {

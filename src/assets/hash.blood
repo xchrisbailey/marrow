@@ -146,6 +146,12 @@ pub fn resolve_rel_path(base_dir: str, rel: str) -> str {
     std.text.join(stack, "/")
 }
 
+pub fn write_fast_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
 pub fn write_output_bytes(out_dir: str, out_rel: str, bytes: [u8]) needs { std.sys.Fs } fails { AssetError } {
     let full = std.path.join(out_dir, out_rel)
     let parent = dirname_of(full)
@@ -156,15 +162,20 @@ pub fn write_output_bytes(out_dir: str, out_rel: str, bytes: [u8]) needs { std.s
             std.sys.IoError { .. } => fail AssetError { asset: out_rel.clone(), message: "failed to create output directory '$parent'" }
         }
     }
-    let owned: Vec<u8> = Vec.with_capacity(bytes.len())
-    for i in 0u64..bytes.len() {
-        owned.push(bytes[i])
-    }
     try {
-        std.sys.Fs.write(full, owned)?
+        write_fast_bytes(full, bytes)?
     } catch {
         std.sys.IoError { .. } => fail AssetError { asset: out_rel.clone(), message: "failed to write output file '$full'" }
     }
+}
+
+pub fn write_hashed_output_if_missing(out_dir: str, out_rel: str, bytes: [u8]) needs { std.sys.Fs } fails { AssetError } {
+    let full = std.path.join(out_dir, out_rel)
+    let exists = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        return
+    }
+    write_output_bytes(out_dir, out_rel, bytes)?
 }
 
 pub fn emit_static_asset(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { std.sys.Fs } fails { AssetError } {
@@ -180,7 +191,7 @@ pub fn emit_static_asset(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset n
     }
     let hash8 = hash_bytes_hex8(bytes.view_of())
     let out_rel = hashed_filename(src_rel, hash8)
-    write_output_bytes(reg.out_dir, out_rel, bytes.view_of())?
+    write_hashed_output_if_missing(reg.out_dir, out_rel, bytes.view_of())?
     reg.outputs.insert(out_rel.clone())
 
     let asset = EmittedAsset {

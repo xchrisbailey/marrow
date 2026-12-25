@@ -139,9 +139,10 @@ pub fn save_manifest(root: str, m: BuildManifest) needs { std.sys.Fs } {
     let cache_dir = std.path.join(root, ".marrow/cache")
     let path = std.path.join(cache_dir, "manifest.json")
     let json = marrow.value.to_json(manifest_to_value(m))
+    let bytes = std.bytes.of_str(json)
     let _ = try {
         std.sys.Fs.make_dir_all(cache_dir)?
-        std.sys.write_text(path, json)?
+        marrow.assets.write_fast_bytes(path, bytes.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false
