@@ -1,0 +1,45 @@
+namespace marrow.emit
+
+test "html minifier strips comments, collapses whitespace, preserves pre/code/script/style/textarea" {
+    let raw = """
+<!doctype html>
+<html>
+  <head>
+    <!-- remove this comment -->
+    <title>  Hello   World  </title>
+    <style>
+      body {   color:  red;  }
+    </style>
+  </head>
+  <body>
+    <p>Hello   <a href="/a">one</a>   <a href="/b">two</a></p>
+    <pre>  keep   indent
+      line 2  </pre>
+    <code>a   +   b</code>
+    <textarea>  keep   spaces  </textarea>
+    <script>const s = "a   b";</script>
+  </body>
+</html>
+"""
+    let min = minify_html(raw)
+    assert !min.contains("remove this comment")
+    assert min.contains("<!doctype html><html><head><title>Hello World</title>")
+    assert min.contains("<p>Hello <a href=\"/a\">one</a> <a href=\"/b\">two</a></p>")
+    assert min.contains("<pre>  keep   indent\n      line 2  </pre>")
+    assert min.contains("<code>a   +   b</code>")
+    assert min.contains("<textarea>  keep   spaces  </textarea>")
+    assert min.contains("<script>const s = \"a   b\";</script>")
+    assert min.contains("body {   color:  red;  }")
+}
+
+test "render_search_widget_html honors base_path and custom placeholder" {
+    let cfg = marrow.config.Config {
+        base_path: "/docs",
+    }
+    let attrs: Vec<marrow.directives.Attr> = [
+        marrow.directives.Attr { name: "placeholder", value: "Find docs..." },
+    ]
+    let html = render_search_widget_html(cfg, attrs.view_of())
+    assert html.contains("/docs/search-index.json")
+    assert html.contains("Find docs...")
+}

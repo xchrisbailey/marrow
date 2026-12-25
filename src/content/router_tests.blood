@@ -98,3 +98,123 @@ test "compute_section_neighbors links prev and next chronologically by date" {
         assert checked == 3u64
     }
 }
+
+priv fn make_rel_page(
+    slug: str,
+    section: str,
+    date: str,
+    tags: Vec<str>,
+    params: marrow.value.Value,
+) -> PageEntry {
+    let url_path = if section.is_empty() { "/$slug/" } else { "/$section/$slug/" }
+    PageEntry {
+        source_path: "$section/$slug.md",
+        rel_path: "$section/$slug.md",
+        out_rel: if section.is_empty() { "$slug/index.html" } else { "$section/$slug/index.html" },
+        url_path: url_path.clone(),
+        url: "https://rel.test$url_path",
+        section: section.clone(),
+        slug: slug.clone(),
+        kind: .Markdown,
+        is_html: true,
+        is_section_index: false,
+        title: slug.clone(),
+        summary: "",
+        date: date.clone(),
+        draft: false,
+        layout: "",
+        tags: tags.clone(),
+        params: params.clone(),
+        body: "",
+        raw_frontmatter: "",
+        body_start_line: 1u64,
+    }
+}
+
+test "compute_series_and_related: exact scoring, tie-breaking, fallback, limit, and series order" {
+    let p_target_params = marrow.value.empty_obj()
+    p_target_params.set("series", marrow.value.from_str("Guide"))
+    p_target_params.set("series_order", marrow.value.from_int(2i64))
+    p_target_params.set("category", marrow.value.from_str("Systems"))
+
+    let p_same_tag_same_sec = marrow.value.empty_obj()
+    p_same_tag_same_sec.set("series", marrow.value.from_str("Guide"))
+    p_same_tag_same_sec.set("series_order", marrow.value.from_int(1i64))
+
+    let p_same_cat_other_sec = marrow.value.empty_obj()
+    p_same_cat_other_sec.set("category", marrow.value.from_str("Systems"))
+
+    let p_series_3 = marrow.value.empty_obj()
+    p_series_3.set("series", marrow.value.from_str("Guide"))
+    p_series_3.set("series_order", marrow.value.from_int(3i64))
+
+    let pages: Vec<PageEntry> = [
+        // 0: target (section=posts, tags=[blood], category=Systems)
+        make_rel_page("target", "posts", "2026-12-01", ["blood"], p_target_params),
+        // 1: shared tag + same section = 4 (older)
+        make_rel_page("s4-old", "posts", "2026-10-01", ["blood"], p_same_tag_same_sec),
+        // 2: shared tag + same section = 4 (newer, non-ISO date -> 2026-11-12)
+        make_rel_page("s4-new", "posts", "Nov 12, 2026", ["blood"], marrow.value.empty_obj()),
+        // 3: shared category (other section) = 3, same date tie-break: path /notes/a-tie/ < /notes/b-tie/
+        make_rel_page("b-tie", "notes", "2026-11-05", [], p_same_cat_other_sec),
+        // 4: shared tag (other section) = 3, same date 2026-11-05
+        make_rel_page("a-tie", "notes", "2026-11-05", ["blood"], marrow.value.empty_obj()),
+        // 5: same section only = 1 (newest same-section fallback)
+        make_rel_page("fb-new", "posts", "2026-12-10", [], p_series_3),
+        // 6: same section only = 1 (older same-section fallback, pushed out by limit=5)
+        make_rel_page("fb-old", "posts", "2026-01-01", [], marrow.value.empty_obj()),
+        // 7: unrelated other section = 0
+        make_rel_page("other", "misc", "2026-12-20", ["cooking"], marrow.value.empty_obj()),
+    ]
+
+    let cfg = marrow.config.Config {
+        related_limit: 5u64,
+        taxonomies: [
+            marrow.config.TaxonomyConfig { name: "tags", ordered: false },
+            marrow.config.TaxonomyConfig { name: "categories", ordered: false },
+        ],
+    }
+
+    compute_series_and_related(mut pages, cfg)
+
+    // Exact related order for target (limit = 5):
+    // 1. s4-new (score 4, 2026-11-12)
+    // 2. s4-old (score 4, 2026-10-01)
+    // 3. a-tie  (score 3, 2026-11-05, /notes/a-tie/)
+    // 4. b-tie  (score 3, 2026-11-05, /notes/b-tie/)
+    // 5. fb-new (score 1, 2026-12-10 fallback)
+    assert pages[0].related.len() == 5u64
+    assert pages[0].related[0].path == "/posts/s4-new/"
+    assert pages[0].related[1].path == "/posts/s4-old/"
+    assert pages[0].related[2].path == "/notes/a-tie/"
+    assert pages[0].related[3].path == "/notes/b-tie/"
+    assert pages[0].related[4].path == "/posts/fb-new/"
+
+    // Verify tighter cap (limit = 2) when more than limit share tags
+    let cfg_cap = marrow.config.Config {
+        related_limit: 2u64,
+        taxonomies: cfg.taxonomies.clone(),
+    }
+    compute_series_and_related(mut pages, cfg_cap)
+    assert pages[0].related.len() == 2u64
+    assert pages[0].related[0].path == "/posts/s4-new/"
+    assert pages[0].related[1].path == "/posts/s4-old/"
+
+    // Series order intact: s4-old (1) -> target (2) -> fb-new (3)
+    assert pages[0].series_name == "Guide"
+    assert pages[0].series_items.len() == 3u64
+    assert pages[0].series_prev.is_some()
+    assert pages[0].series_next.is_some()
+    let prev_path = match pages[0].series_prev { .Some(pl) => pl.path.clone(), .None => "" }
+    let next_path = match pages[0].series_next { .Some(pl) => pl.path.clone(), .None => "" }
+    assert prev_path == "/posts/s4-old/"
+    assert next_path == "/posts/fb-new/"
+
+    // related_limit = 0 clears related
+    let cfg_zero = marrow.config.Config {
+        related_limit: 0u64,
+        taxonomies: cfg.taxonomies.clone(),
+    }
+    compute_series_and_related(mut pages, cfg_zero)
+    assert pages[0].related.is_empty()
+}

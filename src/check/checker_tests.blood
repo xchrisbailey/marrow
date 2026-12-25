@@ -1,0 +1,42 @@
+namespace marrow.checker
+
+test "scan_html_ids_and_links captures ids, hrefs, and srcs" {
+    let ids: Set<str> = Set.new()
+    let links: Vec<ExtractedLink> = []
+    scan_html_ids_and_links(
+        "<h2 id=\"intro\">Hi</h2><a href=\"/about/#team\">Team</a><img src=\"/img/logo.png\" alt=\"logo\">",
+        mut ids,
+        mut links,
+    )
+    assert ids.contains("intro")
+    assert links.len() == 2u64
+    assert links[0].kind == "href"
+    assert links[0].target == "/about/#team"
+    assert links[1].kind == "img"
+    assert links[1].target == "/img/logo.png"
+}
+
+test "resolve_output_target resolves root, relative, and base_path links" {
+    let outs: Set<str> = Set.new()
+    outs.insert("index.html")
+    outs.insert("posts/hello/index.html")
+    outs.insert("assets/app.css")
+
+    assert resolve_output_target("/docs/posts/hello/", "index.html", "/docs", outs) == .Some("posts/hello/index.html")
+    assert resolve_output_target("../hello/", "posts/other/index.html", "", outs) == .Some("posts/hello/index.html")
+    assert resolve_output_target("/assets/app.css", "index.html", "", outs) == .Some("assets/app.css")
+    assert resolve_output_target("/missing/", "index.html", "", outs) == .None
+}
+
+test "check_built_site flags broken links and missing fragments" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out/posts")?
+        std.sys.write_text("/out/index.html", "<html><body><h1 id=\"top\">Home</h1><a href=\"/posts/#ok\">Good</a><a href=\"/posts/#nope\">BadFrag</a><a href=\"/missing/\">Missing</a></body></html>")?
+        std.sys.write_text("/out/posts/index.html", "<html><body><h2 id=\"ok\">Posts</h2></body></html>")?
+
+        let rep = check_built_site("/out", ["index.html", "posts/index.html"], "")
+        assert rep.pages_checked == 2u64
+        assert rep.links_checked == 3u64
+        assert rep.broken.len() == 2u64
+    }
+}
