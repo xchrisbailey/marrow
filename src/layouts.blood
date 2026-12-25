@@ -1,0 +1,184 @@
+namespace marrow.layouts
+
+pub struct TemplateStore {
+    pub layouts: Map<str, str>
+    pub partials: Map<str, str>
+    pub layout_files: Vec<str>
+    pub partial_files: Vec<str>
+}
+
+pub enum LayoutError {
+    ReadFailed { path: str, message: str }
+}
+
+pub fn LayoutError.format(e: LayoutError) -> str {
+    match e {
+        .ReadFailed { path, message } => "failed to read template $path: $message"
+    }
+}
+
+priv fn should_skip_name(name: str) -> bool {
+    name.is_empty() || name.starts_with(".")
+}
+
+priv fn strip_hbs_ext(rel: str) -> Option<str> {
+    if rel.ends_with(".hbs") && rel.len() > 4u64 {
+        let v: view str = rel[0..(rel.len() - 4u64)]
+        return .Some(v.to_owned())
+    }
+    if rel.ends_with(".html") && rel.len() > 5u64 {
+        let v: view str = rel[0..(rel.len() - 5u64)]
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+priv fn load_hbs_dir(dir: str, rel_prefix: str, mut map: Map<str, str>, mut files: Vec<str>) needs { std.sys.Fs } fails { LayoutError } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail .ReadFailed { path: dir.clone(), message: "failed to list directory" }
+    }
+
+    let names: Vec<str> = []
+    let is_dirs: Map<str, bool> = Map.new()
+    for ent in entries {
+        if should_skip_name(ent.name) {
+            continue
+        }
+        is_dirs.insert(ent.name.clone(), ent.kind == .Dir)
+        names.push(ent.name.clone())
+    }
+    names.sort_by { a, b => marrow.value.cmp_str(a, b) }
+
+    for name in names {
+        let full = std.path.join(dir, name)
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        let is_d = is_dirs.lookup(name) ?? false
+        if is_d {
+            load_hbs_dir(full, rel, mut map, mut files)?
+        } else {
+            if strip_hbs_ext(rel) is .Some(key) {
+                let text = try {
+                    std.sys.Fs.read_text(full)?
+                } catch {
+                    std.sys.IoError { .. } => fail .ReadFailed { path: full.clone(), message: "I/O error" }
+                    std.Malformed { .. } => fail .ReadFailed { path: full.clone(), message: "invalid UTF-8" }
+                }
+                files.push(move full)
+                map.insert(move key, move text)
+            }
+        }
+    }
+}
+
+pub fn load_store(root: str) -> TemplateStore needs { std.sys.Fs } fails { LayoutError } {
+    let layouts: Map<str, str> = Map.new()
+    let partials: Map<str, str> = Map.new()
+    let layout_files: Vec<str> = []
+    let partial_files: Vec<str> = []
+
+    let layouts_dir = std.path.join(root, "layouts")
+    let has_layouts = try { std.sys.Fs.exists(layouts_dir)? } catch { _ => false }
+    if has_layouts {
+        load_hbs_dir(layouts_dir, "", mut layouts, mut layout_files)?
+    }
+
+    let partials_dir = std.path.join(root, "partials")
+    let has_partials = try { std.sys.Fs.exists(partials_dir)? } catch { _ => false }
+    if has_partials {
+        load_hbs_dir(partials_dir, "", mut partials, mut partial_files)?
+    }
+
+    TemplateStore {
+        layouts: move layouts,
+        partials: move partials,
+        layout_files: move layout_files,
+        partial_files: move partial_files,
+    }
+}
+
+pub struct LayoutChain {
+    /// Ordered inner-to-outer layout keys to wrap the page with.
+    pub chain: Vec<str>
+    /// All candidate layout keys consulted (including absent ones, for incremental invalidation).
+    pub checked: Vec<str>
+}
+
+priv fn starts_with_doctype(html: str) -> bool {
+    let t = html.trim()
+    let lc = marrow.template.ascii_lower(if t.len() > 16u64 {
+        let v: view str = t[0..16]
+        v.to_owned()
+    } else {
+        t.clone()
+    })
+    lc.starts_with("<!doctype") || lc.starts_with("<html")
+}
+
+/// Resolves the ordered inner-to-outer layout chain for a page.
+pub fn resolve_chain(page: marrow.router.PageEntry, layouts: Map<str, str>) -> LayoutChain {
+    let chain: Vec<str> = []
+    let checked: Vec<str> = []
+
+    if !page.is_html || page.layout == "false" || page.layout == "none" {
+        return LayoutChain { chain: move chain, checked: move checked }
+    }
+
+    if !page.layout.is_empty() {
+        checked.push(page.layout.clone())
+        if layouts.contains(page.layout) {
+            chain.push(page.layout.clone())
+            let src = layouts.lookup(page.layout) ?? ""
+            if page.layout != "html" && !starts_with_doctype(src) {
+                checked.push("html")
+                if layouts.contains("html") {
+                    chain.push("html")
+                }
+            }
+        }
+        return LayoutChain { chain: move chain, checked: move checked }
+    }
+
+    // Inner section layout
+    let picked_inner: Option<str> = .None
+    if page.is_section_index && !page.section.is_empty() {
+        let sec_idx = "${page.section}/index"
+        checked.push(sec_idx.clone())
+        if layouts.contains(sec_idx) {
+            picked_inner = .Some(move sec_idx)
+        } else {
+            checked.push("index")
+            if layouts.contains("index") {
+                picked_inner = .Some("index")
+            }
+        }
+    } else if !page.section.is_empty() {
+        let sec_single = "${page.section}/single"
+        checked.push(sec_single.clone())
+        if layouts.contains(sec_single) {
+            picked_inner = .Some(move sec_single)
+        } else if page.kind == .Markdown {
+            checked.push("single")
+            if layouts.contains("single") {
+                picked_inner = .Some("single")
+            }
+        }
+    }
+
+    let inner_is_full_doc = false
+    if picked_inner is .Some(key) {
+        let src = layouts.lookup(key) ?? ""
+        inner_is_full_doc = starts_with_doctype(src)
+        chain.push(move key)
+    }
+
+    if !inner_is_full_doc {
+        checked.push("html")
+        if layouts.contains("html") {
+            chain.push("html")
+        }
+    }
+
+    LayoutChain { chain: move chain, checked: move checked }
+}

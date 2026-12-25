@@ -1,0 +1,393 @@
+namespace marrow.template
+
+pub struct RenderStats {
+    pub used_partials: Vec<str>
+    pub used_collections: bool
+    pub used_data_keys: Vec<str>
+}
+
+pub struct RenderOutput {
+    pub html: str
+    pub stats: RenderStats
+}
+
+struct EvalState {
+    globals: marrow.value.Value
+    partials: Map<str, str>
+    scopes: Vec<Vec<marrow.value.Entry>>
+    partial_stack: Vec<str>
+    used_partials_set: Set<str>
+    used_partials: Vec<str>
+    used_collections: bool
+    used_data_set: Set<str>
+    used_data_keys: Vec<str>
+}
+
+priv fn lookup_var(mut st: EvalState, name: str) -> marrow.value.Value {
+    // Search lexical scopes from innermost to outermost
+    let i = st.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let frame = st.scopes[i]
+        for j in 0u64..frame.len() {
+            if frame[j].key == name {
+                return frame[j].value.clone()
+            }
+        }
+    }
+    // Track global dependency reads
+    if name == "$$pages" || name == "$$sections" || name == "$$tags" {
+        st.used_collections = true
+    }
+    st.globals.get(name) ?? marrow.value.null()
+}
+
+priv fn set_local(mut st: EvalState, move name: str, move val: marrow.value.Value) {
+    let n = st.scopes.len()
+    if n == 0u64 {
+        st.scopes.push([marrow.value.Entry { key: move name, value: move val }])
+        return
+    }
+    let last = n - 1u64
+    let frame = std.mem.replace(mut st.scopes[last], [])
+    marrow.value.entries_set(mut frame, move name, move val)
+    st.scopes[last] = move frame
+}
+
+priv fn eval_expr(mut st: EvalState, expr: Expr, source: str, line: u64) -> marrow.value.Value fails { TemplateError } {
+    match expr {
+        .Null => marrow.value.null()
+        .Bool { v } => marrow.value.from_bool(v)
+        .Int { v } => marrow.value.from_int(v)
+        .Float { v } => marrow.value.from_float(v)
+        .Str { v } => marrow.value.from_str(v.clone())
+        .Ident { name } => lookup_var(mut st, name)
+        .List { items } => {
+            let out: Vec<marrow.value.Value> = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(eval_expr(mut st, it, source, line)?)
+            }
+            marrow.value.from_list(move out)
+        }
+        .Member { base, field } => {
+            // Track `$data.<key>` top-level reads for fine-grained invalidation
+            match base.view() {
+                .Ident { name } => {
+                    if name == "$$data" && !st.used_data_set.contains(field) {
+                        st.used_data_set.insert(field.clone())
+                        st.used_data_keys.push(field.clone())
+                    }
+                }
+                _ => {}
+            }
+            let bv = eval_expr(mut st, base.view(), source, line)?
+            if field == "length" {
+                match bv {
+                    .List { items } => return marrow.value.from_int(items.len().to_i64())
+                    .Str { v } => return marrow.value.from_int(v.len().to_i64())
+                    _ => {}
+                }
+            }
+            bv.get(field) ?? marrow.value.null()
+        }
+        .Index { base, index } => {
+            let bv = eval_expr(mut st, base.view(), source, line)?
+            let iv = eval_expr(mut st, index.view(), source, line)?
+            match bv {
+                .List { .. } => {
+                    let idx = iv.as_int() ?? -1
+                    bv.index_at(idx) ?? marrow.value.null()
+                }
+                .Obj { .. } => {
+                    let k = iv.to_display_str()
+                    bv.get(k) ?? marrow.value.null()
+                }
+                _ => marrow.value.null()
+            }
+        }
+        .Unary { op, expr: inner } => {
+            let v = eval_expr(mut st, inner.view(), source, line)?
+            match op {
+                .Not => marrow.value.from_bool(!v.is_truthy())
+                .Neg => match v {
+                    .Int { v: n } => marrow.value.from_int(-n)
+                    .Float { v: f } => marrow.value.from_float(-f)
+                    _ => marrow.value.from_int(0)
+                }
+            }
+        }
+        .Binary { op, left, right } => {
+            if op == .And {
+                let lv = eval_expr(mut st, left.view(), source, line)?
+                if !lv.is_truthy() {
+                    return lv
+                }
+                return eval_expr(mut st, right.view(), source, line)?
+            }
+            if op == .Or {
+                let lv = eval_expr(mut st, left.view(), source, line)?
+                if lv.is_truthy() {
+                    return lv
+                }
+                return eval_expr(mut st, right.view(), source, line)?
+            }
+            let lv = eval_expr(mut st, left.view(), source, line)?
+            let rv = eval_expr(mut st, right.view(), source, line)?
+            eval_binary(op, lv, rv)
+        }
+        .Ternary { cond, then_e, else_e } => {
+            let cv = eval_expr(mut st, cond.view(), source, line)?
+            if cv.is_truthy() {
+                eval_expr(mut st, then_e.view(), source, line)?
+            } else {
+                eval_expr(mut st, else_e.view(), source, line)?
+            }
+        }
+        .Pipe { input, name, args } => {
+            let iv = eval_expr(mut st, input.view(), source, line)?
+            let eval_args: Vec<marrow.value.Value> = Vec.with_capacity(args.len())
+            for a in args {
+                eval_args.push(eval_expr(mut st, a, source, line)?)
+            }
+            apply_filter(name, iv, eval_args.view_of(), source, line)?
+        }
+        .Call { name, args } => {
+            if args.is_empty() {
+                fail TemplateError { source: source.clone(), line: line, message: "function '$name' requires at least 1 argument" }
+            }
+            let first = eval_expr(mut st, args[0], source, line)?
+            let rest: Vec<marrow.value.Value> = []
+            for i in 1u64..args.len() {
+                rest.push(eval_expr(mut st, args[i], source, line)?)
+            }
+            apply_filter(name, first, rest.view_of(), source, line)?
+        }
+    }
+}
+
+priv fn eval_binary(op: BinOp, lv: marrow.value.Value, rv: marrow.value.Value) -> marrow.value.Value {
+    match op {
+        .Eq => marrow.value.from_bool(lv == rv)
+        .Ne => marrow.value.from_bool(lv != rv)
+        .Lt => marrow.value.from_bool(marrow.value.cmp_value(lv, rv) == .Less)
+        .Le => marrow.value.from_bool(marrow.value.cmp_value(lv, rv) != .Greater)
+        .Gt => marrow.value.from_bool(marrow.value.cmp_value(lv, rv) == .Greater)
+        .Ge => marrow.value.from_bool(marrow.value.cmp_value(lv, rv) != .Less)
+        .Add => {
+            if lv is .Str || rv is .Str {
+                let ls = lv.to_display_str()
+                let rs = rv.to_display_str()
+                return marrow.value.from_str("$ls$rs")
+            }
+            if lv is .Float || rv is .Float {
+                let lf = lv.as_float() ?? 0.0
+                let rf = rv.as_float() ?? 0.0
+                return marrow.value.from_float(lf + rf)
+            }
+            marrow.value.from_int((lv.as_int() ?? 0) + (rv.as_int() ?? 0))
+        }
+        .Sub => {
+            if lv is .Float || rv is .Float {
+                return marrow.value.from_float((lv.as_float() ?? 0.0) - (rv.as_float() ?? 0.0))
+            }
+            marrow.value.from_int((lv.as_int() ?? 0) - (rv.as_int() ?? 0))
+        }
+        .Mul => {
+            if lv is .Float || rv is .Float {
+                return marrow.value.from_float((lv.as_float() ?? 0.0) * (rv.as_float() ?? 0.0))
+            }
+            marrow.value.from_int((lv.as_int() ?? 0) * (rv.as_int() ?? 0))
+        }
+        .Div => {
+            let rf = rv.as_float() ?? 0.0
+            if rf == 0.0 {
+                return marrow.value.from_int(0)
+            }
+            if lv is .Int && rv is .Int {
+                let li = lv.as_int() ?? 0
+                let ri = rv.as_int() ?? 1
+                if ri != 0 && li % ri == 0 {
+                    return marrow.value.from_int(li / ri)
+                }
+            }
+            marrow.value.from_float((lv.as_float() ?? 0.0) / rf)
+        }
+        .Mod => {
+            let ri = rv.as_int() ?? 0
+            if ri == 0 {
+                return marrow.value.from_int(0)
+            }
+            marrow.value.from_int((lv.as_int() ?? 0) % ri)
+        }
+        .And => rv
+        .Or => lv
+    }
+}
+
+priv fn render_nodes(mut st: EvalState, nodes: [Node], source: str, mut out: std.bytes.Bytes) fails { TemplateError } {
+    for node in nodes {
+        match node {
+            .Text { text } => out.push_str(text)
+            .Output { expr, raw, line } => {
+                let val = eval_expr(mut st, expr, source, line)?
+                let s = val.to_display_str()
+                if raw {
+                    out.push_str(s)
+                } else {
+                    marrow.highlight.html_escape_into(s, mut out)
+                }
+            }
+            .Var { name, expr, line } => {
+                let val = eval_expr(mut st, expr, source, line)?
+                set_local(mut st, name.clone(), move val)
+            }
+            .Expect { names, line } => {
+                // Verify each expected prop exists in the current partial scope
+                let scope_idx = st.scopes.len()
+                for name in names {
+                    let found = false
+                    if scope_idx > 0u64 {
+                        let frame = st.scopes[scope_idx - 1u64]
+                        for e in frame {
+                            if e.key == name {
+                                found = true
+                                break
+                            }
+                        }
+                    }
+                    if !found {
+                        fail TemplateError {
+                            source: source.clone(),
+                            line: line,
+                            message: "missing expected partial parameter '$name'",
+                        }
+                    }
+                }
+            }
+            .If { branches, else_body, line } => {
+                let ran = false
+                for br in branches {
+                    let cv = eval_expr(mut st, br.cond, source, line)?
+                    if cv.is_truthy() {
+                        st.scopes.push([])
+                        render_nodes(mut st, br.body.view_of(), source, mut out)?
+                        st.scopes.truncate(st.scopes.len() - 1u64)
+                        ran = true
+                        break
+                    }
+                }
+                if !ran && !else_body.is_empty() {
+                    st.scopes.push([])
+                    render_nodes(mut st, else_body.view_of(), source, mut out)?
+                    st.scopes.truncate(st.scopes.len() - 1u64)
+                }
+            }
+            .Each { list_expr, item_name, index_name, body, line } => {
+                let lv = eval_expr(mut st, list_expr, source, line)?
+                match lv {
+                    .List { items } => {
+                        for idx in 0u64..items.len() {
+                            let frame: Vec<marrow.value.Entry> = [
+                                marrow.value.Entry { key: item_name.clone(), value: items[idx].clone() }
+                            ]
+                            if index_name is .Some(inm) {
+                                frame.push(marrow.value.Entry { key: inm.clone(), value: marrow.value.from_int(idx.to_i64()) })
+                            }
+                            st.scopes.push(move frame)
+                            render_nodes(mut st, body.view_of(), source, mut out)?
+                            st.scopes.truncate(st.scopes.len() - 1u64)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Partial { src, props, line } => {
+                // Cycle check
+                for active in st.partial_stack {
+                    if active == src {
+                        fail TemplateError {
+                            source: source.clone(),
+                            line: line,
+                            message: "cyclic partial include detected: '$src'",
+                        }
+                    }
+                }
+                if st.partial_stack.len() >= 32u64 {
+                    fail TemplateError {
+                        source: source.clone(),
+                        line: line,
+                        message: "maximum partial nesting depth exceeded at '$src'",
+                    }
+                }
+                let partial_src = match st.partials.lookup(src) {
+                    .Some(s) => move s
+                    .None => fail TemplateError {
+                        source: source.clone(),
+                        line: line,
+                        message: "partial '$src' not found",
+                    }
+                }
+                if !st.used_partials_set.contains(src) {
+                    st.used_partials_set.insert(src.clone())
+                    st.used_partials.push(src.clone())
+                }
+
+                // Evaluate props in caller scope BEFORE pushing partial scope
+                let frame: Vec<marrow.value.Entry> = []
+                for prop in props {
+                    let pv = eval_expr(mut st, prop.expr, source, line)?
+                    marrow.value.entries_set(mut frame, prop.name.clone(), move pv)
+                }
+
+                let partial_label = "partials/$src.hbs"
+                let partial_nodes = parse_template(partial_src, partial_label)?
+
+                // Isolate partial lexical scope (only its props + globals)
+                let saved_scopes = std.mem.replace(mut st.scopes, [move frame])
+                st.partial_stack.push(src.clone())
+                let res: Result<(), TemplateError> = try {
+                    render_nodes(mut st, partial_nodes.view_of(), partial_label, mut out)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e)
+                }
+                st.partial_stack.truncate(st.partial_stack.len() - 1u64)
+                st.scopes = move saved_scopes
+                match move res {
+                    .Ok(_) => {}
+                    .Err(e) => fail e
+                }
+            }
+        }
+    }
+}
+
+pub fn render_with_partials(src: str, source_name: str, globals: marrow.value.Value, partials: Map<str, str>) -> RenderOutput fails { TemplateError } {
+    let nodes = parse_template(src, source_name)?
+    let st = EvalState {
+        globals: globals.clone(),
+        partials: partials.clone(),
+        scopes: [[]],
+        partial_stack: [],
+        used_partials_set: Set.new(),
+        used_partials: [],
+        used_collections: false,
+        used_data_set: Set.new(),
+        used_data_keys: [],
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64u64)
+    render_nodes(mut st, nodes.view_of(), source_name, mut out)?
+    RenderOutput {
+        html: out.to_str() ?? "",
+        stats: RenderStats {
+            used_partials: move st.used_partials,
+            used_collections: st.used_collections,
+            used_data_keys: move st.used_data_keys,
+        },
+    }
+}
+
+pub fn render(src: str, source_name: str, globals: marrow.value.Value) -> RenderOutput fails { TemplateError } {
+    let empty: Map<str, str> = Map.new()
+    render_with_partials(src, source_name, globals, empty)?
+}

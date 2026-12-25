@@ -1,0 +1,58 @@
+namespace marrow.layouts
+
+test "load_store and resolve_chain follow hierarchical layout rules" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/layouts/musings")?
+        std.sys.Fs.make_dir_all("/site/partials")?
+        std.sys.write_text("/site/layouts/html.hbs", "<!doctype html><html>{{{ $$page.content }}}</html>")?
+        std.sys.write_text("/site/layouts/musings/single.hbs", "<article>{{{ $$page.content }}}</article>")?
+        std.sys.write_text("/site/layouts/musings/index.hbs", "<section>{{{ $$page.content }}}</section>")?
+        std.sys.write_text("/site/partials/header.hbs", "<header>hi</header>")?
+
+        let store = load_store("/site")?
+        assert store.layouts.len() == 3u64
+        assert store.partials.len() == 1u64
+
+        // Post in musings -> musings/single then html
+        let post = marrow.router.PageEntry {
+            source_path: "/site/content/musings/p.md",
+            rel_path: "musings/p.md",
+            out_rel: "musings/p/index.html",
+            url_path: "/musings/p/",
+            url: "https://example.com/musings/p/",
+            section: "musings",
+            slug: "p",
+            kind: .Markdown,
+            is_html: true,
+            is_section_index: false,
+            title: "P",
+            summary: "",
+            date: "",
+            draft: false,
+            layout: "",
+            tags: [],
+            params: marrow.value.empty_obj(),
+            body: "",
+            raw_frontmatter: "",
+            body_start_line: 1u64,
+        }
+        let c1 = resolve_chain(post, store.layouts)
+        assert c1.chain.len() == 2u64
+        assert c1.chain[0] == "musings/single"
+        assert c1.chain[1] == "html"
+
+        // Section index -> musings/index then html
+        let idx = post.clone()
+        idx.is_section_index = true
+        let c2 = resolve_chain(idx, store.layouts)
+        assert c2.chain.len() == 2u64
+        assert c2.chain[0] == "musings/index"
+        assert c2.chain[1] == "html"
+
+        // Non-HTML page -> empty chain
+        let xml = post.clone()
+        xml.is_html = false
+        let c3 = resolve_chain(xml, store.layouts)
+        assert c3.chain.len() == 0u64
+    }
+}

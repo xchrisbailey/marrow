@@ -1,0 +1,419 @@
+namespace marrow.template
+
+pub struct TemplateError {
+    pub source: str
+    pub line: u64
+    pub message: str
+}
+
+pub fn TemplateError.format(e: TemplateError) -> str {
+    if e.source.is_empty() {
+        "template error at line ${e.line}: ${e.message}"
+    } else {
+        "template error in ${e.source}:${e.line}: ${e.message}"
+    }
+}
+
+pub enum TplTokenKind {
+    Text { text: str }
+    Output { expr: str, raw: bool }
+    If { expr: str }
+    Elif { expr: str }
+    Else
+    EndIf
+    Each { header: str }
+    EndEach
+    Var { header: str }
+    Expect { header: str }
+    Partial { header: str }
+}
+
+pub struct TplToken {
+    pub kind: TplTokenKind
+    pub line: u64
+}
+
+priv fn count_newlines(s: str, from: u64, to: u64) -> u64 {
+    let c = 0u64
+    let i = from
+    while i < to {
+        if s.byte(i) == '\n' {
+            c += 1u64
+        }
+        i += 1u64
+    }
+    c
+}
+
+/// Finds closing `}}` or `}}}` while skipping quoted string literals.
+priv fn find_tag_close(src: str, start: u64, raw: bool) -> Option<u64> {
+    let n = src.len()
+    let i = start
+    let in_quote: u8 = 0u8
+    let escaped = false
+    while i < n {
+        let ch = src.byte(i)
+        if in_quote != 0u8 {
+            if escaped {
+                escaped = false
+            } else if ch == '\\' {
+                escaped = true
+            } else if ch == in_quote {
+                in_quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = ch
+            i += 1u64
+            continue
+        }
+        if raw {
+            if i + 2u64 < n && ch == '}' && src.byte(i + 1u64) == '}' && src.byte(i + 2u64) == '}' {
+                return .Some(i)
+            }
+        } else {
+            if i + 1u64 < n && ch == '}' && src.byte(i + 1u64) == '}' {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn has_kw_prefix(s: str, kw: str) -> bool {
+    if !s.starts_with(kw) {
+        return false
+    }
+    if s.len() == kw.len() {
+        return true
+    }
+    let next = s.byte(kw.len())
+    next == ' ' || next == '\t' || next == '\n' || next == '\r'
+}
+
+priv fn rest_after(s: str, prefix_len: u64) -> str {
+    if prefix_len >= s.len() {
+        return ""
+    }
+    let v: view str = s[prefix_len..s.len()]
+    v.to_owned().trim()
+}
+
+pub fn lex_template(src: str, source_name: str) -> Vec<TplToken> fails { TemplateError } {
+    let tokens: Vec<TplToken> = []
+    let n = src.len()
+    let pos = 0u64
+    let line = 1u64
+
+    while pos < n {
+        let open_opt: Option<u64> = try {
+            .Some(src.find_from("{{", pos)?)
+        } catch {
+            _ => .None
+        }
+        let .Some(open_at) = open_opt else {
+            let tail: view str = src[pos..n]
+            if !tail.is_empty() {
+                tokens.push(TplToken { kind: .Text { text: tail.to_owned() }, line: line })
+            }
+            break
+        }
+
+        if open_at > pos {
+            let seg: view str = src[pos..open_at]
+            tokens.push(TplToken { kind: .Text { text: seg.to_owned() }, line: line })
+            line += count_newlines(src, pos, open_at)
+        }
+
+        let tag_line = line
+        let is_raw = open_at + 2u64 < n && src.byte(open_at + 2u64) == '{'
+        let content_start = if is_raw { open_at + 3u64 } else { open_at + 2u64 }
+        let close_opt = find_tag_close(src, content_start, is_raw)
+        let .Some(close_at) = close_opt else {
+            let expected = if is_raw { "}}}" } else { "}}" }
+            fail TemplateError {
+                source: source_name.clone(),
+                line: tag_line,
+                message: "unclosed template tag (expected '$expected')",
+            }
+        }
+
+        let inner_view: view str = src[content_start..close_at]
+        let inner = inner_view.to_owned().trim()
+        let next_pos = if is_raw { close_at + 3u64 } else { close_at + 2u64 }
+        line += count_newlines(src, open_at, next_pos)
+        pos = next_pos
+
+        if is_raw {
+            tokens.push(TplToken { kind: .Output { expr: move inner, raw: true }, line: tag_line })
+            continue
+        }
+
+        if inner.starts_with("!") {
+            // Comment {{! ... }}
+            continue
+        }
+
+        if inner.starts_with("#") {
+            let body: view str = inner[1..inner.len()]
+            let kw = body.to_owned().trim()
+            if has_kw_prefix(kw, "if") {
+                tokens.push(TplToken { kind: .If { expr: rest_after(kw, 2u64) }, line: tag_line })
+            } else if has_kw_prefix(kw, "elif") {
+                tokens.push(TplToken { kind: .Elif { expr: rest_after(kw, 4u64) }, line: tag_line })
+            } else if kw == "else" {
+                tokens.push(TplToken { kind: .Else, line: tag_line })
+            } else if has_kw_prefix(kw, "each") {
+                tokens.push(TplToken { kind: .Each { header: rest_after(kw, 4u64) }, line: tag_line })
+            } else if has_kw_prefix(kw, "var") {
+                tokens.push(TplToken { kind: .Var { header: rest_after(kw, 3u64) }, line: tag_line })
+            } else if has_kw_prefix(kw, "expect") {
+                tokens.push(TplToken { kind: .Expect { header: rest_after(kw, 6u64) }, line: tag_line })
+            } else if has_kw_prefix(kw, "partial") {
+                tokens.push(TplToken { kind: .Partial { header: rest_after(kw, 7u64) }, line: tag_line })
+            } else {
+                fail TemplateError {
+                    source: source_name.clone(),
+                    line: tag_line,
+                    message: "unknown template directive '#$kw'",
+                }
+            }
+        } else if inner.starts_with("/") {
+            let body: view str = inner[1..inner.len()]
+            let kw = body.to_owned().trim()
+            if kw == "if" {
+                tokens.push(TplToken { kind: .EndIf, line: tag_line })
+            } else if kw == "each" {
+                tokens.push(TplToken { kind: .EndEach, line: tag_line })
+            } else {
+                fail TemplateError {
+                    source: source_name.clone(),
+                    line: tag_line,
+                    message: "unknown closing tag '/$kw'",
+                }
+            }
+        } else {
+            tokens.push(TplToken { kind: .Output { expr: move inner, raw: false }, line: tag_line })
+        }
+    }
+
+    tokens
+}
+
+pub enum ExprTok {
+    Ident { v: str }
+    Str { v: str }
+    Int { v: i64 }
+    Float { v: f64 }
+    Bool { v: bool }
+    Null
+    Dot
+    Comma
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Question
+    Colon
+    Pipe
+    Or
+    And
+    Bang
+    EqEq
+    NotEq
+    Lt
+    Le
+    Gt
+    Ge
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Assign
+    Eof
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn lex_expr(src: str, source_name: str, line: u64) -> Vec<ExprTok> fails { TemplateError } {
+    let toks: Vec<ExprTok> = []
+    let n = src.len()
+    let i = 0u64
+
+    while i < n {
+        let ch = src.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            i += 1u64
+            continue
+        }
+
+        if ch == '"' || ch == '\'' {
+            let quote = ch
+            i += 1u64
+            let b = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = src.byte(i)
+                if c == '\\' && i + 1u64 < n {
+                    let nx = src.byte(i + 1u64)
+                    if nx == 'n' {
+                        b.push_byte('\n')
+                    } else if nx == 't' {
+                        b.push_byte('\t')
+                    } else if nx == 'r' {
+                        b.push_byte('\r')
+                    } else {
+                        b.push_byte(nx)
+                    }
+                    i += 2u64
+                } else if c == quote {
+                    closed = true
+                    i += 1u64
+                    break
+                } else {
+                    b.push_byte(c)
+                    i += 1u64
+                }
+            }
+            if !closed {
+                fail TemplateError { source: source_name.clone(), line: line, message: "unterminated string literal" }
+            }
+            toks.push(.Str { v: b.to_str() ?? "" })
+            continue
+        }
+
+        if is_digit(ch) {
+            let start = i
+            let has_dot = false
+            while i < n && is_digit(src.byte(i)) {
+                i += 1u64
+            }
+            if i + 1u64 < n && src.byte(i) == '.' && is_digit(src.byte(i + 1u64)) {
+                has_dot = true
+                i += 1u64
+                while i < n && is_digit(src.byte(i)) {
+                    i += 1u64
+                }
+            }
+            let num_view: view str = src[start..i]
+            let num_s = num_view.to_owned()
+            if has_dot {
+                let f = try {
+                    std.num.parse_f64(num_s)?
+                } catch {
+                    _ => fail TemplateError { source: source_name.clone(), line: line, message: "invalid float '$num_s'" }
+                }
+                toks.push(.Float { v: f })
+            } else {
+                let iv = try {
+                    std.num.parse_i64(num_s)?
+                } catch {
+                    _ => fail TemplateError { source: source_name.clone(), line: line, message: "invalid integer '$num_s'" }
+                }
+                toks.push(.Int { v: iv })
+            }
+            continue
+        }
+
+        if is_ident_start(ch) {
+            let start = i
+            i += 1u64
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1u64
+            }
+            let id_view: view str = src[start..i]
+            let id = id_view.to_owned()
+            if id == "true" {
+                toks.push(.Bool { v: true })
+            } else if id == "false" {
+                toks.push(.Bool { v: false })
+            } else if id == "null" {
+                toks.push(.Null)
+            } else {
+                toks.push(.Ident { v: move id })
+            }
+            continue
+        }
+
+        // Multi-char operators
+        if ch == '=' && i + 1u64 < n && src.byte(i + 1u64) == '=' {
+            if i + 2u64 < n && src.byte(i + 2u64) == '=' {
+                i += 3u64
+            } else {
+                i += 2u64
+            }
+            toks.push(.EqEq)
+            continue
+        }
+        if ch == '!' && i + 1u64 < n && src.byte(i + 1u64) == '=' {
+            if i + 2u64 < n && src.byte(i + 2u64) == '=' {
+                i += 3u64
+            } else {
+                i += 2u64
+            }
+            toks.push(.NotEq)
+            continue
+        }
+        if ch == '&' && i + 1u64 < n && src.byte(i + 1u64) == '&' {
+            toks.push(.And)
+            i += 2u64
+            continue
+        }
+        if ch == '|' && i + 1u64 < n && src.byte(i + 1u64) == '|' {
+            toks.push(.Or)
+            i += 2u64
+            continue
+        }
+        if ch == '<' && i + 1u64 < n && src.byte(i + 1u64) == '=' {
+            toks.push(.Le)
+            i += 2u64
+            continue
+        }
+        if ch == '>' && i + 1u64 < n && src.byte(i + 1u64) == '=' {
+            toks.push(.Ge)
+            i += 2u64
+            continue
+        }
+
+        // Single-char tokens
+        if ch == '.' { toks.push(.Dot) }
+        else if ch == ',' { toks.push(.Comma) }
+        else if ch == '(' { toks.push(.LParen) }
+        else if ch == ')' { toks.push(.RParen) }
+        else if ch == '[' { toks.push(.LBracket) }
+        else if ch == ']' { toks.push(.RBracket) }
+        else if ch == '?' { toks.push(.Question) }
+        else if ch == ':' { toks.push(.Colon) }
+        else if ch == '|' { toks.push(.Pipe) }
+        else if ch == '!' { toks.push(.Bang) }
+        else if ch == '<' { toks.push(.Lt) }
+        else if ch == '>' { toks.push(.Gt) }
+        else if ch == '+' { toks.push(.Plus) }
+        else if ch == '-' { toks.push(.Minus) }
+        else if ch == '*' { toks.push(.Star) }
+        else if ch == '/' { toks.push(.Slash) }
+        else if ch == '%' { toks.push(.Percent) }
+        else if ch == '=' { toks.push(.Assign) }
+        else {
+            fail TemplateError { source: source_name.clone(), line: line, message: "unexpected character in expression" }
+        }
+        i += 1u64
+    }
+
+    toks.push(.Eof)
+    toks
+}

@@ -1,0 +1,163 @@
+namespace marrow.directives
+
+pub struct Attr {
+    pub name: str
+    pub value: str
+}
+
+pub struct Directive {
+    pub kind: str
+    pub attrs: Vec<Attr>
+}
+
+pub fn Directive.get_attr(d: Directive, name: str) -> Option<str> {
+    for a in d.attrs {
+        if a.name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+pub struct DirectiveError {
+    pub tag: str
+    pub message: str
+}
+
+pub fn DirectiveError.format(e: DirectiveError) -> str {
+    "directive <marrow:${e.tag}> error: ${e.message}"
+}
+
+priv fn is_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':'
+}
+
+priv fn skip_ws(s: str, from: u64) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Parses `<marrow:KIND attr="val" ... />` starting at `start` (which points at `<`).
+/// Returns `(Directive, end_pos_after_gt)` or `.None` if malformed.
+priv fn parse_marrow_tag(html: str, start: u64) -> Option<(Directive, u64)> {
+    let prefix = "<marrow:"
+    let n = html.len()
+    if start + prefix.len() > n {
+        return .None
+    }
+    let i = start + prefix.len()
+    let kind_start = i
+    while i < n && is_name_char(html.byte(i)) {
+        i += 1u64
+    }
+    if i == kind_start {
+        return .None
+    }
+    let kind_v: view str = html[kind_start..i]
+    let kind = kind_v.to_owned()
+
+    let attrs: Vec<Attr> = []
+    loop {
+        i = skip_ws(html, i)
+        if i >= n {
+            return .None
+        }
+        let ch = html.byte(i)
+        if ch == '/' && i + 1u64 < n && html.byte(i + 1u64) == '>' {
+            return .Some((Directive { kind: move kind, attrs: move attrs }, i + 2u64))
+        }
+        if ch == '>' {
+            return .Some((Directive { kind: move kind, attrs: move attrs }, i + 1u64))
+        }
+        let name_start = i
+        while i < n && is_name_char(html.byte(i)) {
+            i += 1u64
+        }
+        if i == name_start {
+            return .None
+        }
+        let name_v: view str = html[name_start..i]
+        let attr_name = name_v.to_owned()
+        i = skip_ws(html, i)
+        let attr_val: str = ""
+        if i < n && html.byte(i) == '=' {
+            i += 1u64
+            i = skip_ws(html, i)
+            if i < n && (html.byte(i) == '"' || html.byte(i) == '\'') {
+                let q = html.byte(i)
+                i += 1u64
+                let val_start = i
+                while i < n && html.byte(i) != q {
+                    i += 1u64
+                }
+                if i >= n {
+                    return .None
+                }
+                let val_v: view str = html[val_start..i]
+                attr_val = val_v.to_owned()
+                i += 1u64
+            } else {
+                let val_start = i
+                while i < n {
+                    let c = html.byte(i)
+                    if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || (c == '/' && i + 1u64 < n && html.byte(i + 1u64) == '>') {
+                        break
+                    }
+                    i += 1u64
+                }
+                let val_v: view str = html[val_start..i]
+                attr_val = val_v.to_owned()
+            }
+        } else {
+            attr_val = "true"
+        }
+        attrs.push(Attr { name: move attr_name, value: move attr_val })
+    }
+    .None
+}
+
+/// Expands all `<marrow:... />` directives in `html` using the supplied callback.
+pub fn expand(html: str, on_directive: |Directive| -> str fails E) -> str fails E {
+    let out = std.bytes.Bytes.with_capacity(html.len())
+    let n = html.len()
+    let pos = 0u64
+
+    while pos < n {
+        let found_opt: Option<u64> = try {
+            .Some(html.find_from("<marrow:", pos)?)
+        } catch {
+            _ => .None
+        }
+        let .Some(at) = found_opt else {
+            let tail: view str = html[pos..n]
+            out.push_str(tail)
+            break
+        }
+        if at > pos {
+            let seg: view str = html[pos..at]
+            out.push_str(seg)
+        }
+        match parse_marrow_tag(html, at) {
+            .Some((dir, end_pos)) => {
+                let rep = on_directive(dir)?
+                out.push_str(rep)
+                pos = end_pos
+            }
+            .None => {
+                out.push_str("<marrow:")
+                pos = at + 8u64
+            }
+        }
+    }
+
+    out.to_str() ?? ""
+}

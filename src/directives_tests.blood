@@ -1,0 +1,23 @@
+namespace marrow.directives
+
+test "expand parses single-quoted, double-quoted, and multiple marrow directives" {
+    let html = "<link href=\"<marrow:asset src='img/favicon.svg' />\" /><marrow:style src=\"styles/app.css\" /><marrow:image src=\"img/hero.png\" widths=\"400,800\" alt=\"Hero shot\" />"
+    let out = expand(html) { d =>
+        if d.kind == "asset" {
+            let s = d.get_attr("src") ?? ""
+            "/HASH-$s"
+        } else if d.kind == "style" {
+            let s = d.get_attr("src") ?? ""
+            "<link rel=\"stylesheet\" href=\"/$s\" />"
+        } else if d.kind == "image" {
+            let w = d.get_attr("widths") ?? ""
+            let alt = d.get_attr("alt") ?? ""
+            "<picture data-w=\"$w\" data-alt=\"$alt\"></picture>"
+        } else {
+            ""
+        }
+    }
+    assert out.contains("href=\"/HASH-img/favicon.svg\"")
+    assert out.contains("<link rel=\"stylesheet\" href=\"/styles/app.css\" />")
+    assert out.contains("<picture data-w=\"400,800\" data-alt=\"Hero shot\"></picture>")
+}

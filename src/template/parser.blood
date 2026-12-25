@@ -1,0 +1,607 @@
+namespace marrow.template
+
+@derive(Copy, Eq)
+pub enum UnaryOp {
+    Not
+    Neg
+}
+
+@derive(Copy, Eq)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+}
+
+pub enum Expr {
+    Null
+    Bool { v: bool }
+    Int { v: i64 }
+    Float { v: f64 }
+    Str { v: str }
+    Ident { name: str }
+    List { items: Vec<Expr> }
+    Member { base: Box<Expr>, field: str }
+    Index { base: Box<Expr>, index: Box<Expr> }
+    Unary { op: UnaryOp, expr: Box<Expr> }
+    Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> }
+    Ternary { cond: Box<Expr>, then_e: Box<Expr>, else_e: Box<Expr> }
+    Pipe { input: Box<Expr>, name: str, args: Vec<Expr> }
+    Call { name: str, args: Vec<Expr> }
+}
+
+pub struct IfBranch {
+    pub cond: Expr
+    pub body: Vec<Node>
+}
+
+pub struct PartialProp {
+    pub name: str
+    pub expr: Expr
+}
+
+pub enum Node {
+    Text { text: str }
+    Output { expr: Expr, raw: bool, line: u64 }
+    If { branches: Vec<IfBranch>, else_body: Vec<Node>, line: u64 }
+    Each { list_expr: Expr, item_name: str, index_name: Option<str>, body: Vec<Node>, line: u64 }
+    Var { name: str, expr: Expr, line: u64 }
+    Expect { names: Vec<str>, line: u64 }
+    Partial { src: str, props: Vec<PartialProp>, line: u64 }
+}
+
+struct ExprParser {
+    toks: Vec<ExprTok>
+    pos: u64
+    source: str
+    line: u64
+}
+
+priv fn ep_peek(p: ExprParser) -> ExprTok {
+    if p.pos < p.toks.len() {
+        p.toks[p.pos].clone()
+    } else {
+        .Eof
+    }
+}
+
+priv fn ep_bump(mut p: ExprParser) -> ExprTok {
+    let t = ep_peek(p)
+    if p.pos < p.toks.len() {
+        p.pos += 1u64
+    }
+    t
+}
+
+priv fn ep_err(p: ExprParser, msg: str) -> TemplateError {
+    TemplateError { source: p.source.clone(), line: p.line, message: msg.clone() }
+}
+
+priv fn parse_expr_ternary(mut p: ExprParser) -> Expr fails { TemplateError } {
+    let cond = parse_expr_or(mut p)?
+    if ep_peek(p) is .Question {
+        let _ = ep_bump(mut p)
+        let then_e = parse_expr_ternary(mut p)?
+        if !(ep_peek(p) is .Colon) {
+            fail ep_err(p, "expected ':' in ternary expression")
+        }
+        let _ = ep_bump(mut p)
+        let else_e = parse_expr_ternary(mut p)?
+        return .Ternary {
+            cond: Box.new(move cond),
+            then_e: Box.new(move then_e),
+            else_e: Box.new(move else_e),
+        }
+    }
+    cond
+}
+
+priv fn parse_expr_or(mut p: ExprParser) -> Expr fails { TemplateError } {
+    let left = parse_expr_and(mut p)?
+    while ep_peek(p) is .Or {
+        let _ = ep_bump(mut p)
+        let right = parse_expr_and(mut p)?
+        left = .Binary { op: .Or, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_expr_and(mut p: ExprParser) -> Expr fails { TemplateError } {
+    let left = parse_expr_eq(mut p)?
+    while ep_peek(p) is .And {
+        let _ = ep_bump(mut p)
+        let right = parse_expr_eq(mut p)?
+        left = .Binary { op: .And, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_expr_eq(mut p: ExprParser) -> Expr fails { TemplateError } {
+    let left = parse_expr_cmp(mut p)?
+    loop {
+        let op_opt: Option<BinOp> = match ep_peek(p) {
+            .EqEq => .Some(.Eq)
+            .NotEq => .Some(.Ne)
+            _ => .None
+        }
+        let .Some(op) = op_opt else { break }
+        let _ = ep_bump(mut p)
+        let right = parse_expr_cmp(mut p)?
+        left = .Binary { op: op, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_expr_cmp(mut p: ExprParser) -> Expr fails { TemplateError } {
+    let left = parse_expr_pipe(mut p)?
+    loop {
+        let op_opt: Option<BinOp> = match ep_peek(p) {
+            .Lt => .Some(.Lt)
+            .Le => .Some(.Le)
+            .Gt => .Some(.Gt)
+            .Ge => .Some(.Ge)
+            _ => .None
+        }
+        let .Some(op) = op_opt else { break }
+        let _ = ep_bump(mut p)
+        let right = parse_expr_pipe(mut p)?
+        left = .Binary { op: op, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_expr_pipe(mut p: ExprParser) -> Expr fails { TemplateError } {
+    let left = parse_expr_add(mut p)?
+    while ep_peek(p) is .Pipe {
+        let _ = ep_bump(mut p)
+        let name = match ep_bump(mut p) {
+            .Ident { v } => move v
+            _ => fail ep_err(p, "expected filter name after '|'")
+        }
+        let args: Vec<Expr> = []
+        if ep_peek(p) is .LParen {
+            let _ = ep_bump(mut p)
+            if !(ep_peek(p) is .RParen) {
+                loop {
+                    args.push(parse_expr_ternary(mut p)?)
+                    if ep_peek(p) is .Comma {
+                        let _ = ep_bump(mut p)
+                    } else {
+                        break
+                    }
+                }
+            }
+            if !(ep_peek(p) is .RParen) {
+                fail ep_err(p, "expected ')' after filter arguments")
+            }
+            let _ = ep_bump(mut p)
+        }
+        left = .Pipe { input: Box.new(move left), name: move name, args: move args }
+    }
+    left
+}
+
+priv fn parse_expr_add(mut p: ExprParser) -> Expr fails { TemplateError } {
+    let left = parse_expr_mul(mut p)?
+    loop {
+        let op_opt: Option<BinOp> = match ep_peek(p) {
+            .Plus => .Some(.Add)
+            .Minus => .Some(.Sub)
+            _ => .None
+        }
+        let .Some(op) = op_opt else { break }
+        let _ = ep_bump(mut p)
+        let right = parse_expr_mul(mut p)?
+        left = .Binary { op: op, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_expr_mul(mut p: ExprParser) -> Expr fails { TemplateError } {
+    let left = parse_expr_unary(mut p)?
+    loop {
+        let op_opt: Option<BinOp> = match ep_peek(p) {
+            .Star => .Some(.Mul)
+            .Slash => .Some(.Div)
+            .Percent => .Some(.Mod)
+            _ => .None
+        }
+        let .Some(op) = op_opt else { break }
+        let _ = ep_bump(mut p)
+        let right = parse_expr_unary(mut p)?
+        left = .Binary { op: op, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn parse_expr_unary(mut p: ExprParser) -> Expr fails { TemplateError } {
+    match ep_peek(p) {
+        .Bang => {
+            let _ = ep_bump(mut p)
+            let inner = parse_expr_unary(mut p)?
+            .Unary { op: .Not, expr: Box.new(move inner) }
+        }
+        .Minus => {
+            let _ = ep_bump(mut p)
+            let inner = parse_expr_unary(mut p)?
+            .Unary { op: .Neg, expr: Box.new(move inner) }
+        }
+        _ => parse_expr_postfix(mut p)?
+    }
+}
+
+priv fn parse_expr_postfix(mut p: ExprParser) -> Expr fails { TemplateError } {
+    let base = parse_expr_primary(mut p)?
+    loop {
+        if ep_peek(p) is .Dot {
+            let _ = ep_bump(mut p)
+            let field = match ep_bump(mut p) {
+                .Ident { v } => move v
+                .Bool { v } => if v { "true" } else { "false" }
+                .Null => "null"
+                _ => fail ep_err(p, "expected property name after '.'")
+            }
+            base = .Member { base: Box.new(move base), field: move field }
+        } else if ep_peek(p) is .LBracket {
+            let _ = ep_bump(mut p)
+            let idx = parse_expr_ternary(mut p)?
+            if !(ep_peek(p) is .RBracket) {
+                fail ep_err(p, "expected ']' after index expression")
+            }
+            let _ = ep_bump(mut p)
+            base = .Index { base: Box.new(move base), index: Box.new(move idx) }
+        } else {
+            break
+        }
+    }
+    base
+}
+
+priv fn parse_expr_primary(mut p: ExprParser) -> Expr fails { TemplateError } {
+    match ep_bump(mut p) {
+        .Null => .Null
+        .Bool { v } => .Bool { v: v }
+        .Int { v } => .Int { v: v }
+        .Float { v } => .Float { v: v }
+        .Str { v } => .Str { v: move v }
+        .Ident { v } => {
+            if ep_peek(p) is .LParen {
+                let _ = ep_bump(mut p)
+                let args: Vec<Expr> = []
+                if !(ep_peek(p) is .RParen) {
+                    loop {
+                        args.push(parse_expr_ternary(mut p)?)
+                        if ep_peek(p) is .Comma {
+                            let _ = ep_bump(mut p)
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if !(ep_peek(p) is .RParen) {
+                    fail ep_err(p, "expected ')' after call arguments")
+                }
+                let _ = ep_bump(mut p)
+                .Call { name: move v, args: move args }
+            } else {
+                .Ident { name: move v }
+            }
+        }
+        .LParen => {
+            let inner = parse_expr_ternary(mut p)?
+            if !(ep_peek(p) is .RParen) {
+                fail ep_err(p, "expected ')'")
+            }
+            let _ = ep_bump(mut p)
+            inner
+        }
+        .LBracket => {
+            let items: Vec<Expr> = []
+            if !(ep_peek(p) is .RBracket) {
+                loop {
+                    items.push(parse_expr_ternary(mut p)?)
+                    if ep_peek(p) is .Comma {
+                        let _ = ep_bump(mut p)
+                        if ep_peek(p) is .RBracket {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            if !(ep_peek(p) is .RBracket) {
+                fail ep_err(p, "expected ']'")
+            }
+            let _ = ep_bump(mut p)
+            .List { items: move items }
+        }
+        _ => fail ep_err(p, "unexpected token in expression")
+    }
+}
+
+pub fn parse_expr(src: str, source_name: str, line: u64) -> Expr fails { TemplateError } {
+    let toks = lex_expr(src, source_name, line)?
+    let p = ExprParser { toks: move toks, pos: 0u64, source: source_name.clone(), line: line }
+    let e = parse_expr_ternary(mut p)?
+    if !(ep_peek(p) is .Eof) {
+        fail ep_err(p, "unexpected trailing tokens in expression '$src'")
+    }
+    e
+}
+
+priv fn parse_each_header(header: str, source_name: str, line: u64) -> (Expr, str, Option<str>) fails { TemplateError } {
+    let toks = lex_expr(header, source_name, line)?
+    // Find last `as` identifier at paren/bracket depth 0
+    let depth = 0i64
+    let as_idx: Option<u64> = .None
+    for i in 0u64..toks.len() {
+        match toks[i] {
+            .LParen => depth += 1
+            .RParen => depth -= 1
+            .LBracket => depth += 1
+            .RBracket => depth -= 1
+            .Ident { v } => {
+                if depth == 0 && v == "as" {
+                    as_idx = .Some(i)
+                }
+            }
+            _ => {}
+        }
+    }
+    let .Some(split_at) = as_idx else {
+        fail TemplateError { source: source_name.clone(), line: line, message: "expected 'as <item>' in #each directive" }
+    }
+
+    let lhs: Vec<ExprTok> = []
+    for i in 0u64..split_at {
+        lhs.push(toks[i].clone())
+    }
+    lhs.push(.Eof)
+    let lp = ExprParser { toks: move lhs, pos: 0u64, source: source_name.clone(), line: line }
+    let list_expr = parse_expr_ternary(mut lp)?
+    if !(ep_peek(lp) is .Eof) {
+        fail ep_err(lp, "invalid list expression in #each")
+    }
+
+    let rhs_start = split_at + 1u64
+    let rp = ExprParser { toks: move toks, pos: rhs_start, source: source_name.clone(), line: line }
+    let item_name: str = ""
+    let index_name: Option<str> = .None
+
+    if ep_peek(rp) is .LParen {
+        let _ = ep_bump(mut rp)
+        item_name = match ep_bump(mut rp) {
+            .Ident { v } => move v
+            _ => fail ep_err(rp, "expected item identifier in #each binding")
+        }
+        if ep_peek(rp) is .Comma {
+            let _ = ep_bump(mut rp)
+            let idx_id = match ep_bump(mut rp) {
+                .Ident { v } => move v
+                _ => fail ep_err(rp, "expected index identifier in #each binding")
+            }
+            index_name = .Some(move idx_id)
+        }
+        if !(ep_peek(rp) is .RParen) {
+            fail ep_err(rp, "expected ')' in #each binding")
+        }
+        let _ = ep_bump(mut rp)
+    } else {
+        item_name = match ep_bump(mut rp) {
+            .Ident { v } => move v
+            _ => fail ep_err(rp, "expected item identifier after 'as'")
+        }
+    }
+    if !(ep_peek(rp) is .Eof) {
+        fail ep_err(rp, "unexpected tokens after #each binding")
+    }
+    (move list_expr, move item_name, move index_name)
+}
+
+priv fn parse_var_header(header: str, source_name: str, line: u64) -> (str, Expr) fails { TemplateError } {
+    let toks = lex_expr(header, source_name, line)?
+    let p = ExprParser { toks: move toks, pos: 0u64, source: source_name.clone(), line: line }
+    let name = match ep_bump(mut p) {
+        .Ident { v } => move v
+        _ => fail ep_err(p, "expected variable name in #var")
+    }
+    if !(ep_peek(p) is .Assign) {
+        fail ep_err(p, "expected '=' in #var")
+    }
+    let _ = ep_bump(mut p)
+    let expr = parse_expr_ternary(mut p)?
+    if !(ep_peek(p) is .Eof) {
+        fail ep_err(p, "unexpected tokens in #var")
+    }
+    (move name, move expr)
+}
+
+priv fn parse_expect_header(header: str, source_name: str, line: u64) -> Vec<str> fails { TemplateError } {
+    let names: Vec<str> = []
+    for part in header.split(",") {
+        let p = part.trim()
+        if !p.is_empty() {
+            names.push(move p)
+        }
+    }
+    if names.is_empty() {
+        fail TemplateError { source: source_name.clone(), line: line, message: "#expect requires at least one parameter name" }
+    }
+    names
+}
+
+priv fn parse_partial_header(header: str, source_name: str, line: u64) -> (str, Vec<PartialProp>) fails { TemplateError } {
+    let toks = lex_expr(header, source_name, line)?
+    let p = ExprParser { toks: move toks, pos: 0u64, source: source_name.clone(), line: line }
+    let src_name: str = ""
+    let props: Vec<PartialProp> = []
+
+    while !(ep_peek(p) is .Eof) {
+        let key = match ep_bump(mut p) {
+            .Ident { v } => move v
+            _ => fail ep_err(p, "expected attribute name in #partial")
+        }
+        if !(ep_peek(p) is .Assign) {
+            fail ep_err(p, "expected '=' after '$key' in #partial")
+        }
+        let _ = ep_bump(mut p)
+        // Parse value expression (stop before next `ident =`)
+        // Using postfix/primary or parenthesized expression cleanly handles both literals, vars, member access, and (expr)
+        let val_expr = parse_partial_prop_value(mut p)?
+        if key == "src" {
+            match val_expr {
+                .Str { v } => { src_name = move v }
+                _ => fail ep_err(p, "#partial src must be a string literal")
+            }
+        } else {
+            props.push(PartialProp { name: move key, expr: move val_expr })
+        }
+    }
+
+    if src_name.is_empty() {
+        fail TemplateError { source: source_name.clone(), line: line, message: "#partial requires src=\"...\"" }
+    }
+    (move src_name, move props)
+}
+
+priv fn parse_partial_prop_value(mut p: ExprParser) -> Expr fails { TemplateError } {
+    // Allow unary/postfix/primary expressions (and parenthesized complex expressions)
+    parse_expr_unary(mut p)?
+}
+
+struct BlockParser {
+    toks: Vec<TplToken>
+    pos: u64
+    source: str
+}
+
+priv fn parse_nodes(mut bp: BlockParser, stop_mode: u64) -> Vec<Node> fails { TemplateError } {
+    // stop_mode: 0 = EOF, 1 = inside #if (stop on #elif, #else, /if), 2 = inside #each (stop on /each)
+    let out: Vec<Node> = []
+    while bp.pos < bp.toks.len() {
+        let tok = bp.toks[bp.pos].clone()
+        match tok.kind {
+            .Elif { .. } => {
+                if stop_mode == 1u64 {
+                    return out
+                }
+                fail TemplateError { source: bp.source.clone(), line: tok.line, message: "unexpected #elif outside #if" }
+            }
+            .Else => {
+                if stop_mode == 1u64 {
+                    return out
+                }
+                fail TemplateError { source: bp.source.clone(), line: tok.line, message: "unexpected #else outside #if" }
+            }
+            .EndIf => {
+                if stop_mode == 1u64 {
+                    return out
+                }
+                fail TemplateError { source: bp.source.clone(), line: tok.line, message: "unexpected /if without matching #if" }
+            }
+            .EndEach => {
+                if stop_mode == 2u64 {
+                    return out
+                }
+                fail TemplateError { source: bp.source.clone(), line: tok.line, message: "unexpected /each without matching #each" }
+            }
+            .Text { text } => {
+                bp.pos += 1u64
+                out.push(.Text { text: move text })
+            }
+            .Output { expr, raw } => {
+                bp.pos += 1u64
+                let parsed = parse_expr(expr, bp.source, tok.line)?
+                out.push(.Output { expr: move parsed, raw: raw, line: tok.line })
+            }
+            .Var { header } => {
+                bp.pos += 1u64
+                let (name, expr) = parse_var_header(header, bp.source, tok.line)?
+                out.push(.Var { name: move name, expr: move expr, line: tok.line })
+            }
+            .Expect { header } => {
+                bp.pos += 1u64
+                let names = parse_expect_header(header, bp.source, tok.line)?
+                out.push(.Expect { names: move names, line: tok.line })
+            }
+            .Partial { header } => {
+                bp.pos += 1u64
+                let (src, props) = parse_partial_header(header, bp.source, tok.line)?
+                out.push(.Partial { src: move src, props: move props, line: tok.line })
+            }
+            .If { expr } => {
+                let if_line = tok.line
+                bp.pos += 1u64
+                let cond = parse_expr(expr, bp.source, if_line)?
+                let body = parse_nodes(mut bp, 1u64)?
+                let branches: Vec<IfBranch> = [IfBranch { cond: move cond, body: move body }]
+                let else_body: Vec<Node> = []
+                let closed = false
+
+                while bp.pos < bp.toks.len() {
+                    let next_tok = bp.toks[bp.pos].clone()
+                    match next_tok.kind {
+                        .Elif { expr: elif_expr } => {
+                            bp.pos += 1u64
+                            let ec = parse_expr(elif_expr, bp.source, next_tok.line)?
+                            let eb = parse_nodes(mut bp, 1u64)?
+                            branches.push(IfBranch { cond: move ec, body: move eb })
+                        }
+                        .Else => {
+                            bp.pos += 1u64
+                            else_body = parse_nodes(mut bp, 1u64)?
+                        }
+                        .EndIf => {
+                            bp.pos += 1u64
+                            closed = true
+                            break
+                        }
+                        _ => break
+                    }
+                }
+                if !closed {
+                    fail TemplateError { source: bp.source.clone(), line: if_line, message: "unclosed #if block (missing /if)" }
+                }
+                out.push(.If { branches: move branches, else_body: move else_body, line: if_line })
+            }
+            .Each { header } => {
+                let each_line = tok.line
+                bp.pos += 1u64
+                let (list_expr, item_name, index_name) = parse_each_header(header, bp.source, each_line)?
+                let body = parse_nodes(mut bp, 2u64)?
+                if bp.pos >= bp.toks.len() {
+                    fail TemplateError { source: bp.source.clone(), line: each_line, message: "unclosed #each block (missing /each)" }
+                }
+                match bp.toks[bp.pos].kind {
+                    .EndEach => { bp.pos += 1u64 }
+                    _ => fail TemplateError { source: bp.source.clone(), line: each_line, message: "unclosed #each block (missing /each)" }
+                }
+                out.push(.Each {
+                    list_expr: move list_expr,
+                    item_name: move item_name,
+                    index_name: move index_name,
+                    body: move body,
+                    line: each_line,
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_template(src: str, source_name: str) -> Vec<Node> fails { TemplateError } {
+    let toks = lex_template(src, source_name)?
+    let bp = BlockParser { toks: move toks, pos: 0u64, source: source_name.clone() }
+    parse_nodes(mut bp, 0u64)?
+}

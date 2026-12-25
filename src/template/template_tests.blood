@@ -1,0 +1,132 @@
+namespace marrow.template
+
+priv fn make_globals() -> marrow.value.Value {
+    let g = marrow.value.empty_obj()
+    let site = marrow.value.empty_obj()
+    site.set("title", marrow.value.from_str("srcery.computer"))
+    site.set("url", marrow.value.from_str("https://srcery.computer/"))
+    g.set("$$site", move site)
+
+    let page = marrow.value.empty_obj()
+    page.set("title", marrow.value.from_str("Hello <World>"))
+    page.set("content", marrow.value.from_str("<p>Body</p>"))
+    page.set("path", marrow.value.from_str("/design-system/"))
+    g.set("$$page", move page)
+
+    let p1 = marrow.value.empty_obj()
+    p1.set("path", marrow.value.from_str("/musings/old/"))
+    p1.set("title", marrow.value.from_str("Old"))
+    let p1p = marrow.value.empty_obj()
+    p1p.set("date", marrow.value.from_str("2026-10-01"))
+    p1p.set("draft", marrow.value.from_bool(false))
+    p1.set("params", move p1p)
+
+    let p2 = marrow.value.empty_obj()
+    p2.set("path", marrow.value.from_str("/musings/new/"))
+    p2.set("title", marrow.value.from_str("New"))
+    let p2p = marrow.value.empty_obj()
+    p2p.set("date", marrow.value.from_str("2026-12-16"))
+    p2p.set("draft", marrow.value.from_bool(false))
+    p2.set("params", move p2p)
+
+    let p3 = marrow.value.empty_obj()
+    p3.set("path", marrow.value.from_str("/musings/draft/"))
+    p3.set("title", marrow.value.from_str("Draft"))
+    let p3p = marrow.value.empty_obj()
+    p3p.set("date", marrow.value.from_str("2026-12-20"))
+    p3p.set("draft", marrow.value.from_bool(true))
+    p3.set("params", move p3p)
+
+    g.set("$$pages", marrow.value.from_list([move p1, move p2, move p3]))
+
+    let build = marrow.value.empty_obj()
+    build.set("date", marrow.value.from_str("2026-12-24"))
+    g.set("$$build", move build)
+
+    let labels = marrow.value.empty_obj()
+    labels.set("iphone", marrow.value.from_str("iPhone"))
+    labels.set("mac", marrow.value.from_str("Mac"))
+    let proj = marrow.value.empty_obj()
+    proj.set("platformLabels", move labels)
+    proj.set("platforms", marrow.value.from_list([marrow.value.from_str("iphone"), marrow.value.from_str("mac")]))
+    let data = marrow.value.empty_obj()
+    data.set("projects", move proj)
+    g.set("$$data", move data)
+
+    g
+}
+
+test "escaped vs raw output and comments" {
+    let g = make_globals()
+    let out = render("{{! ignore me }}<h1>{{ $$page.title }}</h1>{{{ $$page.content }}}", "t.hbs", g)?
+    assert out.html == "<h1>Hello &lt;World&gt;</h1><p>Body</p>"
+}
+
+test "if, elif, else, ternary, and arithmetic" {
+    let g = make_globals()
+    let tpl = "{{#var n = 12}}{{#if n == 1}}one{{#elif n / 4 == 3}}twelve{{#else}}other{{/if}}:{{ $$page.path === '/design-system/' ? 'yes' : 'no' }}"
+    let out = render(tpl, "t.hbs", g)?
+    assert out.html == "twelve:yes"
+}
+
+test "each with index, pad_start, pipes, and collection filters" {
+    let g = make_globals()
+    let tpl = """
+{{#var posts = $$pages | where_prefix("path", "/musings/") | where("params.date") | where_not("params.draft") | where_lte("params.date", $$build.date) | sort_by("params.date", "desc")}}
+{{#each posts as (post, i)}}[{{ i + 1 | pad_start(2, "0") }}:{{ post.title }}]{{/each}}
+"""
+    let out = render(tpl, "t.hbs", g)?
+    assert out.html.trim() == "[01:New][02:Old]"
+    assert out.stats.used_collections
+}
+
+test "map_lookup, map_lower, and join track data keys" {
+    let g = make_globals()
+    let tpl = "{{ $$data.projects.platforms | map_lookup($$data.projects.platformLabels) | map_lower | join(' ') }}"
+    let out = render(tpl, "t.hbs", g)?
+    assert out.html == "iphone mac"
+    assert out.stats.used_data_keys.len() == 1u64
+    assert out.stats.used_data_keys[0] == "projects"
+}
+
+test "partials with expect and prop passing" {
+    let g = make_globals()
+    let partials: Map<str, str> = Map.new()
+    partials.insert("badge", "{{#expect label, tone}}<span class=\"{{ tone }}\">{{ label | lower }}</span>")
+    let out = render_with_partials("{{#partial src=\"badge\" label=\"Beta\" tone=\"lilac\"}}", "page.hbs", g, partials)?
+    assert out.html == "<span class=\"lilac\">beta</span>"
+    assert out.stats.used_partials.len() == 1u64
+    assert out.stats.used_partials[0] == "badge"
+}
+
+test "expect fails on missing partial prop" {
+    let g = make_globals()
+    let partials: Map<str, str> = Map.new()
+    partials.insert("badge", "{{#expect label, tone}}{{ label }}")
+    let failed = try {
+        let _ = render_with_partials("{{#partial src=\"badge\" label=\"Beta\"}}", "page.hbs", g, partials)?
+        false
+    } catch {
+        TemplateError { message, .. } => message.contains("tone")
+    }
+    assert failed
+}
+
+test "cyclic partial include fails cleanly" {
+    let g = make_globals()
+    let partials: Map<str, str> = Map.new()
+    partials.insert("a", "{{#partial src=\"b\"}}")
+    partials.insert("b", "{{#partial src=\"a\"}}")
+    let failed = try {
+        let _ = render_with_partials("{{#partial src=\"a\"}}", "page.hbs", g, partials)?
+        false
+    } catch {
+        TemplateError { message, .. } => message.contains("cyclic")
+    }
+    assert failed
+}
+
+test "rfc822 and rfc3339 date filters" {
+    assert format_rfc822("2026-12-16") == "Wed, 16 Dec 2026 00:00:00 GMT"
+    assert format_rfc3339("2026-12-16") == "2026-12-16T00:00:00Z"
+}

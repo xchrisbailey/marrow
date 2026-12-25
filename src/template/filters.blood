@@ -1,0 +1,516 @@
+namespace marrow.template
+
+pub fn xml_escape(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch == '&' { b.push_str("&amp;") }
+        else if ch == '<' { b.push_str("&lt;") }
+        else if ch == '>' { b.push_str("&gt;") }
+        else if ch == '"' { b.push_str("&quot;") }
+        else if ch == '\'' { b.push_str("&apos;") }
+        else { b.push_byte(ch) }
+    }
+    b.to_str() ?? ""
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'a' && ch <= 'z' {
+            b.push_byte(ch - 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn parse_ymd(date_str: str) -> Option<(i64, i64, i64)> {
+    let t = date_str.trim()
+    if t.len() < 10u64 {
+        return .None
+    }
+    if t.byte(4u64) != '-' || t.byte(7u64) != '-' {
+        return .None
+    }
+    let yv: view str = t[0..4]
+    let mv: view str = t[5..7]
+    let dv: view str = t[8..10]
+    let y = try { std.num.parse_i64(yv.to_owned())? } catch { _ => return .None }
+    let m = try { std.num.parse_i64(mv.to_owned())? } catch { _ => return .None }
+    let d = try { std.num.parse_i64(dv.to_owned())? } catch { _ => return .None }
+    if m < 1 || m > 12 || d < 1 || d > 31 {
+        return .None
+    }
+    .Some((y, m, d))
+}
+
+/// Sakamoto's algorithm: 0 = Sun, 1 = Mon, ..., 6 = Sat
+priv fn day_of_week(y: i64, m: i64, d: i64) -> i64 {
+    let t = [0i64, 3i64, 2i64, 5i64, 0i64, 3i64, 5i64, 1i64, 4i64, 6i64, 2i64, 4i64]
+    let yr = if m < 3 { y - 1 } else { y }
+    let idx = (m - 1).to_u64()
+    let raw = (yr + yr / 4 - yr / 100 + yr / 400 + t[idx] + d) % 7
+    if raw < 0 { raw + 7 } else { raw }
+}
+
+priv fn pad2(n: i64) -> str {
+    let s: str = ""
+    if n < 10 && n >= 0 {
+        s.push("0")
+    }
+    std.text.push_i64(mut s, n)
+    s
+}
+
+/// Formats an ISO date (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`) as RFC-822 for RSS 2.0.
+pub fn format_rfc822(date_str: str) -> str {
+    let .Some((y, m, d)) = parse_ymd(date_str) else {
+        return date_str.clone()
+    }
+    let dows = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let mons = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let dow = dows[day_of_week(y, m, d).to_u64()]
+    let mon = mons[(m - 1).to_u64()]
+    let dd = pad2(d)
+    let ys: str = ""
+    std.text.push_i64(mut ys, y)
+    "$dow, $dd $mon $ys 00:00:00 GMT"
+}
+
+/// Formats an ISO date (`YYYY-MM-DD`) as RFC-3339 (`YYYY-MM-DDT00:00:00Z`) for Atom 1.0.
+pub fn format_rfc3339(date_str: str) -> str {
+    let t = date_str.trim()
+    if t.contains("T") {
+        return t
+    }
+    let .Some((y, m, d)) = parse_ymd(t) else {
+        return t
+    }
+    let ys: str = ""
+    std.text.push_i64(mut ys, y)
+    let mm = pad2(m)
+    let dd = pad2(d)
+    "$ys-$mm-${dd}T00:00:00Z"
+}
+
+pub fn format_iso_date(date_str: str) -> str {
+    let t = date_str.trim()
+    if t.len() >= 10u64 && t.byte(4u64) == '-' && t.byte(7u64) == '-' {
+        let v: view str = t[0..10]
+        return v.to_owned()
+    }
+    t
+}
+
+priv fn list_contains_val(items: [marrow.value.Value], target: marrow.value.Value) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Value], source: str, line: u64) -> marrow.value.Value fails { TemplateError } {
+    if name == "lower" {
+        return marrow.value.from_str(ascii_lower(input.to_display_str()))
+    }
+    if name == "upper" {
+        return marrow.value.from_str(ascii_upper(input.to_display_str()))
+    }
+    if name == "trim" {
+        return marrow.value.from_str(input.to_display_str().trim())
+    }
+    if name == "str" {
+        return marrow.value.from_str(input.to_display_str())
+    }
+    if name == "html_escape" {
+        return marrow.value.from_str(marrow.highlight.html_escape(input.to_display_str()))
+    }
+    if name == "xml_escape" {
+        return marrow.value.from_str(xml_escape(input.to_display_str()))
+    }
+    if name == "slugify" {
+        return marrow.value.from_str(marrow.markdown.slugify_heading(input.to_display_str()))
+    }
+    if name == "rfc822" {
+        return marrow.value.from_str(format_rfc822(input.to_display_str()))
+    }
+    if name == "rfc3339" {
+        return marrow.value.from_str(format_rfc3339(input.to_display_str()))
+    }
+    if name == "iso_date" {
+        return marrow.value.from_str(format_iso_date(input.to_display_str()))
+    }
+    if name == "replace" {
+        if args.len() < 2u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter 'replace' requires 2 arguments" }
+        }
+        let s = input.to_display_str()
+        let from = args[0].to_display_str()
+        let to = args[1].to_display_str()
+        return marrow.value.from_str(s.replace(from, to))
+    }
+    if name == "pad_start" {
+        if args.len() < 1u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter 'pad_start' requires at least 1 argument" }
+        }
+        let s = input.to_display_str()
+        let target_len = (args[0].as_int() ?? 0).to_u64()
+        let fill = if args.len() >= 2u64 { args[1].to_display_str() } else { " " }
+        if fill.is_empty() || s.len() >= target_len {
+            return marrow.value.from_str(move s)
+        }
+        let b = std.bytes.Bytes.with_capacity(target_len)
+        let needed = target_len - s.len()
+        let added = 0u64
+        while added < needed {
+            let fi = added % fill.len()
+            b.push_byte(fill.byte(fi))
+            added += 1u64
+        }
+        b.push_str(s)
+        return marrow.value.from_str(b.to_str() ?? s)
+    }
+    if name == "starts_with" {
+        if args.len() < 1u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter 'starts_with' requires 1 argument" }
+        }
+        return marrow.value.from_bool(input.to_display_str().starts_with(args[0].to_display_str()))
+    }
+    if name == "ends_with" {
+        if args.len() < 1u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter 'ends_with' requires 1 argument" }
+        }
+        return marrow.value.from_bool(input.to_display_str().ends_with(args[0].to_display_str()))
+    }
+    if name == "split" {
+        let sep = if args.len() >= 1u64 { args[0].to_display_str() } else { " " }
+        let parts = input.to_display_str().split(sep)
+        let items: Vec<marrow.value.Value> = []
+        for p in parts {
+            items.push(marrow.value.from_str(p.clone()))
+        }
+        return marrow.value.from_list(move items)
+    }
+    if name == "default" {
+        let fallback = if args.len() >= 1u64 { args[0].clone() } else { marrow.value.from_str("") }
+        if !input.is_truthy() {
+            return fallback
+        }
+        return input.clone()
+    }
+    if name == "len" {
+        return marrow.value.from_int(input.len().to_i64())
+    }
+    if name == "join" {
+        let sep = if args.len() >= 1u64 { args[0].to_display_str() } else { "" }
+        match input {
+            .List { items } => {
+                let b = std.bytes.Bytes.new()
+                for i in 0u64..items.len() {
+                    if i > 0u64 {
+                        b.push_str(sep)
+                    }
+                    b.push_str(items[i].to_display_str())
+                }
+                return marrow.value.from_str(b.to_str() ?? "")
+            }
+            _ => return marrow.value.from_str(input.to_display_str())
+        }
+    }
+    if name == "first" {
+        return match input {
+            .List { items } => if items.len() > 0u64 { items[0].clone() } else { marrow.value.null() }
+            _ => marrow.value.null()
+        }
+    }
+    if name == "last" {
+        return match input {
+            .List { items } => if items.len() > 0u64 { items[items.len() - 1u64].clone() } else { marrow.value.null() }
+            _ => marrow.value.null()
+        }
+    }
+    if name == "reverse" {
+        return match input {
+            .List { items } => {
+                let out: Vec<marrow.value.Value> = Vec.with_capacity(items.len())
+                let i = items.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    out.push(items[i].clone())
+                }
+                marrow.value.from_list(move out)
+            }
+            _ => input.clone()
+        }
+    }
+    if name == "slice" {
+        return match input {
+            .List { items } => {
+                let n = items.len()
+                let start = if args.len() >= 1u64 {
+                    let s = args[0].as_int() ?? 0
+                    if s < 0 { 0u64 } else if s.to_u64() > n { n } else { s.to_u64() }
+                } else { 0u64 }
+                let end = if args.len() >= 2u64 {
+                    let e = args[1].as_int() ?? n.to_i64()
+                    if e < 0 { 0u64 } else if e.to_u64() > n { n } else { e.to_u64() }
+                } else { n }
+                let out: Vec<marrow.value.Value> = []
+                if start < end {
+                    for i in start..end {
+                        out.push(items[i].clone())
+                    }
+                }
+                marrow.value.from_list(move out)
+            }
+            _ => input.clone()
+        }
+    }
+    if name == "uniq" {
+        return match input {
+            .List { items } => {
+                let out: Vec<marrow.value.Value> = []
+                for it in items {
+                    if !list_contains_val(out.view_of(), it) {
+                        out.push(it.clone())
+                    }
+                }
+                marrow.value.from_list(move out)
+            }
+            _ => input.clone()
+        }
+    }
+    if name == "contains" {
+        if args.len() < 1u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter 'contains' requires 1 argument" }
+        }
+        return match input {
+            .List { items } => marrow.value.from_bool(list_contains_val(items.view_of(), args[0]))
+            .Str { v } => marrow.value.from_bool(v.contains(args[0].to_display_str()))
+            _ => marrow.value.from_bool(false)
+        }
+    }
+    if name == "where" || name == "where_not" {
+        if args.len() < 1u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter '$name' requires a field path argument" }
+        }
+        let field = args[0].to_display_str()
+        let want_truthy = name == "where"
+        return match input {
+            .List { items } => {
+                let out: Vec<marrow.value.Value> = []
+                for it in items {
+                    let fv = it.get_path(field) ?? marrow.value.null()
+                    if fv.is_truthy() == want_truthy {
+                        out.push(it.clone())
+                    }
+                }
+                marrow.value.from_list(move out)
+            }
+            _ => marrow.value.from_list([])
+        }
+    }
+    if name == "where_eq" || name == "where_ne" {
+        if args.len() < 2u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter '$name' requires field and value arguments" }
+        }
+        let field = args[0].to_display_str()
+        let target = args[1].clone()
+        let want_eq = name == "where_eq"
+        return match input {
+            .List { items } => {
+                let out: Vec<marrow.value.Value> = []
+                for it in items {
+                    let fv = it.get_path(field) ?? marrow.value.null()
+                    if (fv == target) == want_eq {
+                        out.push(it.clone())
+                    }
+                }
+                marrow.value.from_list(move out)
+            }
+            _ => marrow.value.from_list([])
+        }
+    }
+    if name == "where_prefix" {
+        if args.len() < 2u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter 'where_prefix' requires field and prefix arguments" }
+        }
+        let field = args[0].to_display_str()
+        let prefix = args[1].to_display_str()
+        return match input {
+            .List { items } => {
+                let out: Vec<marrow.value.Value> = []
+                for it in items {
+                    if it.get_path(field) is .Some(fv) {
+                        if fv.to_display_str().starts_with(prefix) {
+                            out.push(it.clone())
+                        }
+                    }
+                }
+                marrow.value.from_list(move out)
+            }
+            _ => marrow.value.from_list([])
+        }
+    }
+    if name == "where_lte" || name == "where_gte" || name == "where_lt" || name == "where_gt" {
+        if args.len() < 2u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter '$name' requires field and bound arguments" }
+        }
+        let field = args[0].to_display_str()
+        let bound = args[1].clone()
+        return match input {
+            .List { items } => {
+                let out: Vec<marrow.value.Value> = []
+                for it in items {
+                    if it.get_path(field) is .Some(fv) {
+                        let ord = marrow.value.cmp_value(fv, bound)
+                        let ok = if name == "where_lte" {
+                            ord != .Greater
+                        } else if name == "where_gte" {
+                            ord != .Less
+                        } else if name == "where_lt" {
+                            ord == .Less
+                        } else {
+                            ord == .Greater
+                        }
+                        if ok {
+                            out.push(it.clone())
+                        }
+                    }
+                }
+                marrow.value.from_list(move out)
+            }
+            _ => marrow.value.from_list([])
+        }
+    }
+    if name == "where_contains" {
+        if args.len() < 2u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter 'where_contains' requires field and value arguments" }
+        }
+        let field = args[0].to_display_str()
+        let target = args[1].clone()
+        return match input {
+            .List { items } => {
+                let out: Vec<marrow.value.Value> = []
+                for it in items {
+                    if it.get_path(field) is .Some(fv) {
+                        let matched = match fv {
+                            .List { items: sub } => list_contains_val(sub.view_of(), target)
+                            .Str { v } => v.contains(target.to_display_str())
+                            _ => false
+                        }
+                        if matched {
+                            out.push(it.clone())
+                        }
+                    }
+                }
+                marrow.value.from_list(move out)
+            }
+            _ => marrow.value.from_list([])
+        }
+    }
+    if name == "sort_by" {
+        if args.len() < 1u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter 'sort_by' requires a field path argument" }
+        }
+        let field = args[0].to_display_str()
+        let desc = args.len() >= 2u64 && ascii_lower(args[1].to_display_str()) == "desc"
+        return match input {
+            .List { items } => {
+                let out: Vec<marrow.value.Value> = Vec.with_capacity(items.len())
+                for it in items {
+                    out.push(it.clone())
+                }
+                out.sort_by { a, b =>
+                    let av = a.get_path(field) ?? marrow.value.null()
+                    let bv = b.get_path(field) ?? marrow.value.null()
+                    let ord = marrow.value.cmp_value(av, bv)
+                    if desc {
+                        match ord {
+                            .Less => .Greater
+                            .Greater => .Less
+                            .Equal => .Equal
+                        }
+                    } else {
+                        ord
+                    }
+                }
+                marrow.value.from_list(move out)
+            }
+            _ => input.clone()
+        }
+    }
+    if name == "pluck" {
+        if args.len() < 1u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter 'pluck' requires a field path argument" }
+        }
+        let field = args[0].to_display_str()
+        return match input {
+            .List { items } => {
+                let out: Vec<marrow.value.Value> = []
+                for it in items {
+                    out.push(it.get_path(field) ?? marrow.value.null())
+                }
+                marrow.value.from_list(move out)
+            }
+            _ => marrow.value.from_list([])
+        }
+    }
+    if name == "map_lookup" {
+        if args.len() < 1u64 {
+            fail TemplateError { source: source.clone(), line: line, message: "filter 'map_lookup' requires a lookup object argument" }
+        }
+        let table = args[0].clone()
+        return match input {
+            .List { items } => {
+                let out: Vec<marrow.value.Value> = []
+                for it in items {
+                    let k = it.to_display_str()
+                    out.push(table.get(k) ?? it.clone())
+                }
+                marrow.value.from_list(move out)
+            }
+            _ => {
+                let k = input.to_display_str()
+                table.get(k) ?? input.clone()
+            }
+        }
+    }
+    if name == "map_lower" {
+        return match input {
+            .List { items } => {
+                let out: Vec<marrow.value.Value> = []
+                for it in items {
+                    out.push(marrow.value.from_str(ascii_lower(it.to_display_str())))
+                }
+                marrow.value.from_list(move out)
+            }
+            _ => marrow.value.from_str(ascii_lower(input.to_display_str()))
+        }
+    }
+
+    fail TemplateError {
+        source: source.clone(),
+        line: line,
+        message: "unknown filter '$name'",
+    }
+}
