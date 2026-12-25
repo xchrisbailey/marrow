@@ -49,7 +49,7 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
     }
 }
 
-pub fn run_cli(cmd: Cli) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn run_cli(cmd: Cli) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     match cmd {
         .Build { root, out, minify, drafts, clean } => {
             let opts = marrow.builder.BuildOptions {
@@ -71,9 +71,21 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Cloc
             println_out("marrow built ${report.pages_rendered} pages, ${report.feeds_written} feeds, ${report.assets_emitted} assets in ${report.elapsed_ms}ms")
             0u8
         }
-        .Dev { root, host, port, .. } => {
-            println_out("marrow dev ($root) on http://$host:$port/ (server wired in Phase 6)")
-            0u8
+        .Dev { root, host, port, drafts } => {
+            let dopts = marrow.server.DevOptions {
+                root: root.clone(),
+                host: host.clone(),
+                port: port,
+                drafts: drafts || true,
+            }
+            try {
+                marrow.server.serve(dopts)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.format()}")
+                    1u8
+                }
+            }
         }
         .Clean { root } => {
             let ok = try {
@@ -110,7 +122,7 @@ pub fn run_cli(cmd: Cli) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Cloc
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     try {
         let cmd = cli.parse_versioned<marrow.Cli>("marrow", "0.1.0", std.os.args())?
         run_cli(cmd)

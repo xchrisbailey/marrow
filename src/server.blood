@@ -1,0 +1,449 @@
+namespace marrow.server
+
+pub struct DevOptions {
+    pub root: str
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 3000u16
+    pub drafts: bool = true
+}
+
+pub struct ServerError {
+    pub message: str
+}
+
+pub fn ServerError.format(e: ServerError) -> str {
+    "dev server error: ${e.message}"
+}
+
+pub fn parse_ipv4(host: str) -> u32 {
+    if host == "0.0.0.0" || host == "*" {
+        return http.ANY_ADDR
+    }
+    if host == "localhost" || host == "127.0.0.1" || host.is_empty() {
+        return http.LOOPBACK
+    }
+    let parts = host.split(".")
+    if parts.len() != 4u64 {
+        return http.LOOPBACK
+    }
+    let acc = 0u32
+    for i in 0u64..4u64 {
+        let n_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(parts[i])?)
+        } catch {
+            _ => .None
+        }
+        let .Some(n) = n_opt else { return http.LOOPBACK }
+        if n > 255u64 {
+            return http.LOOPBACK
+        }
+        acc = (acc << 8u32) | n.to_u32()
+    }
+    acc
+}
+
+pub fn mime_for_path(path: str) -> str {
+    let (_, ext) = marrow.assets.split_ext(path)
+    let lc = marrow.template.ascii_lower(ext)
+    if lc == "html" || lc == "htm" { "text/html; charset=utf-8" }
+    else if lc == "css" { "text/css; charset=utf-8" }
+    else if lc == "js" || lc == "mjs" { "text/javascript; charset=utf-8" }
+    else if lc == "json" { "application/json; charset=utf-8" }
+    else if lc == "xml" { "application/xml; charset=utf-8" }
+    else if lc == "txt" { "text/plain; charset=utf-8" }
+    else if lc == "svg" { "image/svg+xml" }
+    else if lc == "png" { "image/png" }
+    else if lc == "jpg" || lc == "jpeg" { "image/jpeg" }
+    else if lc == "webp" { "image/webp" }
+    else if lc == "gif" { "image/gif" }
+    else if lc == "ico" { "image/x-icon" }
+    else if lc == "woff2" { "font/woff2" }
+    else if lc == "woff" { "font/woff" }
+    else if lc == "ttf" { "font/ttf" }
+    else { "application/octet-stream" }
+}
+
+priv fn has_path_traversal(path: str) -> bool {
+    if path.contains("..") || path.contains("\\") {
+        return true
+    }
+    false
+}
+
+/// Resolves a URL request path against an in-memory `files` map (keyed by relative path in `out_dir`).
+/// Returns `(rel_key, is_redirect_to)` where `is_redirect_to` is non-empty if a trailing slash redirect is preferred.
+pub fn resolve_request_key(req_path: str, files: Map<str, Vec<u8>>) -> Option<str> {
+    if has_path_traversal(req_path) {
+        return .None
+    }
+    let clean = if req_path.starts_with("/") {
+        let v: view str = req_path[1..req_path.len()]
+        v.to_owned()
+    } else {
+        req_path.clone()
+    }
+
+    if clean.is_empty() {
+        if files.contains("index.html") {
+            return .Some("index.html")
+        }
+        return .None
+    }
+
+    // Exact match
+    if files.contains(clean) {
+        return .Some(move clean)
+    }
+
+    // Directory index match (`/musings/` -> `musings/index.html`, `/musings` -> `musings/index.html`)
+    let trimmed = if clean.ends_with("/") {
+        let v: view str = clean[0..(clean.len() - 1u64)]
+        v.to_owned()
+    } else {
+        clean.clone()
+    }
+    let idx_key = "$trimmed/index.html"
+    if files.contains(idx_key) {
+        return .Some(move idx_key)
+    }
+
+    let html_key = "$trimmed.html"
+    if files.contains(html_key) {
+        return .Some(move html_key)
+    }
+
+    .None
+}
+
+priv fn load_dir_snapshot_rec(dir: str, rel_prefix: str, mut out: Map<str, Vec<u8>>) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        _ => return
+    }
+    for ent in entries {
+        if ent.name.is_empty() || ent.name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join(dir, ent.name)
+        let rel = if rel_prefix.is_empty() { ent.name.clone() } else { "$rel_prefix/${ent.name}" }
+        if ent.kind == .Dir {
+            load_dir_snapshot_rec(full, rel, mut out)
+        } else {
+            let data_opt: Option<Vec<u8>> = try {
+                .Some(std.sys.Fs.read(full)?)
+            } catch {
+                _ => .None
+            }
+            if data_opt is .Some(bytes) {
+                out.insert(move rel, move bytes)
+            }
+        }
+    }
+}
+
+pub fn load_output_snapshot(out_dir: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } {
+    let map: Map<str, Vec<u8>> = Map.new()
+    load_dir_snapshot_rec(out_dir, "", mut map)
+    map
+}
+
+pub struct DevHandler {
+    pub files: Map<str, Vec<u8>>
+    pub sse_clients: Vec<http.ConnId>
+    pub last_error: Option<str>
+}
+
+pub fn DevHandler.new(move files: Map<str, Vec<u8>>) -> DevHandler {
+    DevHandler {
+        files: move files,
+        sse_clients: [],
+        last_error: .None,
+    }
+}
+
+priv fn write_status_response(mut tx: std.bytes.Bytes, status: u16, content_type: str, body: [u8], date: [u8], close: bool, head_only: bool) {
+    let r = http.begin_response(mut tx, status, date)
+    tx.push_str("Content-Type: ")
+    tx.push_str(content_type)
+    tx.push_str("\r\nCache-Control: no-store\r\n")
+    if close {
+        tx.push_str("Connection: close\r\n")
+    }
+    tx.push_str("Content-Length: ")
+    tx.push_u64(body.len())
+    tx.push_str("\r\n")
+    http.finish_headers(mut tx, move r)
+    if !head_only && body.len() > 0u64 {
+        tx.push_bytes(body)
+    }
+}
+
+impl http.StreamHandler for DevHandler {
+    pub fn check_head(mut h: DevHandler, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        let _ = h
+        let _ = head
+        let _ = rx
+        let _ = date
+        let _ = tx
+        true
+    }
+
+    pub fn handle(mut h: DevHandler, id: http.ConnId, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let off = req.head.target.off.to_u64()
+        let plen = req.head.path_len.to_u64()
+        let path = if off + plen <= rx.len() {
+            std.text.from_utf8_slice(rx[off..(off + plen)]) ?? "/"
+        } else {
+            "/"
+        }
+
+        // SSE live-reload endpoint
+        if path == "/__marrow/events" {
+            h.sse_clients.push(id)
+            return .StartSse {
+                config: http.SseConfig {
+                    max_queue_bytes: http.DEFAULT_SSE_MAX_QUEUE_BYTES,
+                    heartbeat_ms: 15_000u64,
+                    write_timeout_ms: 10_000u64,
+                },
+            }
+        }
+
+        let is_head = req.head.method == .Head
+        let is_get = req.head.method == .Get
+        if !is_get && !is_head {
+            let msg = std.bytes.of_str("405 Method Not Allowed\n")
+            write_status_response(mut tx, 405u16, "text/plain; charset=utf-8", msg.view_of(), date, close, false)
+            return .Respond
+        }
+
+        match resolve_request_key(path, h.files) {
+            .Some(key) => {
+                let mime = mime_for_path(key)
+                match h.files.get_view(key) {
+                    .Some(body_vec) => {
+                        write_status_response(mut tx, 200u16, mime, body_vec.view_of(), date, close, is_head)
+                    }
+                    .None => {
+                        let nf = std.bytes.of_str("404 Not Found\n")
+                        write_status_response(mut tx, 404u16, "text/plain; charset=utf-8", nf.view_of(), date, close, is_head)
+                    }
+                }
+            }
+            .None => {
+                // Check custom 404.html if present
+                match h.files.get_view("404.html") {
+                    .Some(custom_404) => {
+                        write_status_response(mut tx, 404u16, "text/html; charset=utf-8", custom_404.view_of(), date, close, is_head)
+                    }
+                    .None => {
+                        let body = std.bytes.of_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>404 Not Found</title></head><body><h1>404 Not Found</h1><p>No route matches this path.</p>${marrow.builder.DEV_RELOAD_SCRIPT}</body></html>")
+                        write_status_response(mut tx, 404u16, "text/html; charset=utf-8", body.view_of(), date, close, is_head)
+                    }
+                }
+            }
+        }
+        .Respond
+    }
+
+    pub fn on_stream_close(mut h: DevHandler, id: http.ConnId, reason: http.StreamCloseReason) {
+        let _ = reason
+        let kept: Vec<http.ConnId> = []
+        for cid in h.sse_clients {
+            if cid != id {
+                kept.push(cid)
+            }
+        }
+        h.sse_clients = move kept
+    }
+
+    pub fn on_upgrade_detach(mut h: DevHandler, move detached: http.DetachedConn) {
+        let _ = h
+        let (_, _, _) = http.DetachedConn.into_raw(move detached)
+    }
+}
+
+pub fn broadcast_sse(
+    mut reactor: http.Reactor,
+    transport: http.SocketTransport,
+    mut handler: DevHandler,
+    event: str,
+    event_id: str,
+    data: str,
+    now_ms: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let sent = 0u64
+    let alive: Vec<http.ConnId> = []
+    for cid in handler.sse_clients {
+        let res = reactor.push_sse_sockets(transport, cid, event, event_id, data, now_ms)
+        match res {
+            .Sent => {
+                alive.push(cid)
+                sent += 1u64
+            }
+            .Queued => {
+                alive.push(cid)
+                sent += 1u64
+            }
+            _ => {}
+        }
+    }
+    handler.sse_clients = move alive
+    sent
+}
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$s\n")
+    let _ = try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn make_now() -> http.Now needs { std.sys.Clock } {
+    http.Now {
+        ms: std.sys.Clock.now() / 1_000_000u64,
+        date: http.date_header(std.sys.Clock.wall()),
+    }
+}
+
+pub fn serve(opts: DevOptions) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { ServerError } {
+    let cfg = try {
+        marrow.config.load(opts.root)?
+    } catch {
+        e => fail ServerError { message: e.format() }
+    }
+    let out_dir = std.path.join(opts.root, cfg.out_dir)
+
+    let build_opts = marrow.builder.BuildOptions {
+        root: opts.root.clone(),
+        drafts_override: .Some(opts.drafts),
+        dev_mode: true,
+    }
+
+    let initial = try {
+        marrow.builder.build_site(build_opts)?
+    } catch {
+        e => fail ServerError { message: "initial build failed: ${e.format()}" }
+    }
+    let last_manifest = initial.manifest
+    println_out("marrow built ${initial.pages_rendered} pages, ${initial.feeds_written} feeds, ${initial.assets_emitted} assets in ${initial.elapsed_ms}ms")
+
+    let addr = parse_ipv4(opts.host)
+    let listener = try {
+        http.listen_on(addr, opts.port)?
+    } catch {
+        std.sys.IoError { .. } => fail ServerError { message: "failed to listen on ${opts.host}:${opts.port}" }
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let raw_fd = std.os.into_raw(move listener)
+    defer {
+        let fd = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+    if !nb_ok {
+        fail ServerError { message: "failed to set non-blocking mode on listener" }
+    }
+
+    let reactor = try {
+        http.Reactor.open(http.Config {}, raw_fd, 256u64)?
+    } catch {
+        std.sys.IoError { .. } => fail ServerError { message: "failed to open HTTP reactor" }
+    }
+    let transport = http.SocketTransport { listener: raw_fd }
+    defer {
+        reactor.close_sockets(transport)
+    }
+
+    let wcfg = watch.Config {
+        ignore: [cfg.out_dir.clone(), ".marrow", ".git", "node_modules"],
+        coalesce_ms: 50u64,
+        gitignore: true,
+    }
+    let watcher = try {
+        watch.Watch.open(move wcfg)?
+    } catch {
+        std.sys.IoError { .. } => fail ServerError { message: "failed to open file watcher" }
+    }
+    defer {
+        watcher.close()
+    }
+    let _ = watcher.attach(opts.root)
+
+    let snapshot = load_output_snapshot(out_dir)
+    let handler = DevHandler.new(move snapshot)
+
+    println_out("marrow dev server listening at http://${opts.host}:${opts.port}/ (watching ${opts.root})")
+
+    let events: Vec<watch.Event> = []
+    let event_seq = 0u64
+
+    while true {
+        let now = make_now()
+        let _ = try {
+            reactor.wait_capped(now.ms, 50u64)?
+            reactor.dispatch_stream_sockets(transport, mut handler, make_now())?
+            true
+        } catch {
+            _ => false
+        }
+
+        events.clear()
+        let count = try {
+            watcher.next_batch(mut events, 0u64)?
+        } catch {
+            _ => 0u64
+        }
+
+        if count > 0u64 {
+            let changed: Vec<str> = []
+            let seen: Set<str> = Set.new()
+            for ev in events {
+                if !seen.contains(ev.path) {
+                    seen.insert(ev.path.clone())
+                    changed.push(ev.path.clone())
+                }
+            }
+            if !changed.is_empty() {
+                event_seq += 1u64
+                let eid: str = ""
+                std.text.push_u64(mut eid, event_seq)
+                let rebuild_res: Result<marrow.builder.BuildReport, marrow.builder.BuildError> = try {
+                    .Ok(marrow.builder.build_incremental(build_opts, last_manifest, changed.view_of())?)
+                } catch {
+                    be => .Err(be)
+                }
+                match move rebuild_res {
+                    .Ok(rep) => {
+                        last_manifest = move rep.manifest
+                        handler.files = load_output_snapshot(out_dir)
+                        handler.last_error = .None
+                        let kind = if rep.css_only { "css" } else { "full" }
+                        let payload = "{\"kind\":\"$kind\",\"rendered\":${rep.pages_rendered}}"
+                        let pushed = broadcast_sse(mut reactor, transport, mut handler, "reload", eid, payload, make_now().ms)
+                        println_out("marrow rebuilt ${rep.pages_rendered} pages (skipped ${rep.pages_skipped}) in ${rep.elapsed_ms}ms -> notified $pushed client(s)")
+                    }
+                    .Err(be) => {
+                        let msg = be.format()
+                        std.sys.Stdio.eprintln("rebuild error: $msg")
+                        handler.last_error = .Some(msg.clone())
+                        let err_obj = marrow.value.empty_obj()
+                        err_obj.set("message", marrow.value.from_str(move msg))
+                        let payload = marrow.value.to_json(err_obj)
+                        let _ = broadcast_sse(mut reactor, transport, mut handler, "error", eid, payload, make_now().ms)
+                    }
+                }
+            }
+        }
+    }
+
+    0u8
+}

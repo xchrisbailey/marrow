@@ -1,0 +1,125 @@
+namespace marrow.server
+
+test "resolve_request_key handles clean urls, root, exact assets, and rejects path traversal" {
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert("index.html", std.bytes.of_str("<h1>home</h1>"))
+    files.insert("musings/index.html", std.bytes.of_str("<h1>musings</h1>"))
+    files.insert("robots.txt", std.bytes.of_str("User-agent: *"))
+
+    assert resolve_request_key("/", files) == .Some("index.html")
+    assert resolve_request_key("/musings/", files) == .Some("musings/index.html")
+    assert resolve_request_key("/musings", files) == .Some("musings/index.html")
+    assert resolve_request_key("/robots.txt", files) == .Some("robots.txt")
+    assert resolve_request_key("/missing", files) is .None
+    assert resolve_request_key("/../etc/passwd", files) is .None
+}
+
+test "mime_for_path and parse_ipv4 map standard types and hosts" {
+    assert mime_for_path("index.html") == "text/html; charset=utf-8"
+    assert mime_for_path("app.1234abcd.css") == "text/css; charset=utf-8"
+    assert mime_for_path("site.1234abcd.js") == "text/javascript; charset=utf-8"
+    assert mime_for_path("hero-400.abcd1234.webp") == "image/webp"
+    assert mime_for_path("font.woff2") == "font/woff2"
+    assert mime_for_path("feed.xml") == "application/xml; charset=utf-8"
+    assert parse_ipv4("127.0.0.1") == http.LOOPBACK
+    assert parse_ipv4("0.0.0.0") == http.ANY_ADDR
+}
+
+priv fn recv_available(fd: std.os.Fd, mut buf: std.bytes.Bytes, mut reactor: http.Reactor, transport: http.SocketTransport, mut handler: DevHandler) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0u64..20u64 {
+        let now = http.Now {
+            ms: std.sys.Clock.now() / 1_000_000u64,
+            date: http.date_header(std.sys.Clock.wall()),
+        }
+        let _ = try {
+            reactor.wait_capped(now.ms, 10u64)?
+            reactor.dispatch_stream_sockets(transport, mut handler, now)?
+            true
+        } catch {
+            _ => false
+        }
+        let n_opt: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut buf, 4096u64)?)
+        } catch {
+            _ => .None
+        }
+        if n_opt is .Some(n) {
+            if n > 0u64 {
+                break
+            }
+        }
+    }
+}
+
+test "loopback http serving and live sse broadcast over real reactor" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let files: Map<str, Vec<u8>> = Map.new()
+        files.insert("index.html", std.bytes.of_str("<!doctype html><html><body><h1>Marrow</h1>${marrow.builder.DEV_RELOAD_SCRIPT}</body></html>"))
+        files.insert("robots.txt", std.bytes.of_str("User-agent: *\n"))
+
+        // Pick an ephemeral port (0)
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        let setup_res: Result<u16, std.sys.IoError> = try {
+            std.sys.Net.set_nonblocking(listener, true)?
+            .Ok(std.sys.Net.local_port(listener)?)
+        } catch {
+            e => .Err(e)
+        }
+        let raw_fd = std.os.into_raw(move listener)
+        defer {
+            let fd = std.os.from_raw(raw_fd)
+            std.sys.Net.close_quiet(move fd)
+        }
+        let bound_port = match setup_res {
+            .Ok(p) => p
+            .Err(e) => fail e
+        }
+
+        let reactor = http.Reactor.open(http.Config {}, raw_fd, 64u64)?
+        let transport = http.SocketTransport { listener: raw_fd }
+        defer {
+            reactor.close_sockets(transport)
+        }
+        let handler = DevHandler.new(move files)
+
+        // 1. Client 1 requests GET /
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound_port), .None)?
+        defer { std.sys.Net.close_quiet(move c1) }
+        std.sys.Net.set_nonblocking(c1, true)?
+        let req1 = std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        std.sys.Net.send(c1, req1.view_of())?
+
+        let resp1 = std.bytes.Bytes.new()
+        recv_available(c1, mut resp1, mut reactor, transport, mut handler)
+        let r1_str = resp1.to_str() ?? ""
+        assert r1_str.contains("200 OK")
+        assert r1_str.contains("text/html")
+        assert r1_str.contains("<h1>Marrow</h1>")
+        assert r1_str.contains("/__marrow/events")
+
+        // 2. Client 2 opens SSE stream GET /__marrow/events
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound_port), .None)?
+        defer { std.sys.Net.close_quiet(move c2) }
+        std.sys.Net.set_nonblocking(c2, true)?
+        let req2 = std.bytes.of_str("GET /__marrow/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n")
+        std.sys.Net.send(c2, req2.view_of())?
+
+        let sse_head = std.bytes.Bytes.new()
+        recv_available(c2, mut sse_head, mut reactor, transport, mut handler)
+        let sh_str = sse_head.to_str() ?? ""
+        assert sh_str.contains("200 OK")
+        assert sh_str.contains("text/event-stream")
+        assert handler.sse_clients.len() == 1u64
+
+        // 3. Broadcast live reload event and verify SSE frame arrives on c2
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        let pushed = broadcast_sse(mut reactor, transport, mut handler, "reload", "1", "{\"kind\":\"full\"}", now_ms)
+        assert pushed == 1u64
+
+        let sse_ev = std.bytes.Bytes.new()
+        recv_available(c2, mut sse_ev, mut reactor, transport, mut handler)
+        let ev_str = sse_ev.to_str() ?? ""
+        assert ev_str.contains("event: reload")
+        assert ev_str.contains("{\"kind\":\"full\"}")
+    }
+}
