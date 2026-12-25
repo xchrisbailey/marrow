@@ -1,0 +1,112 @@
+namespace marrow.frontmatter
+
+pub struct FrontmatterResult {
+    pub has_frontmatter: bool
+    pub meta: marrow.value.Value
+    pub body: str
+    pub body_start_line: u64
+    pub raw_frontmatter: str
+}
+
+pub enum FrontmatterError {
+    Unterminated { delimiter: str }
+    ParseFailed { format: str, message: str }
+}
+
+pub fn FrontmatterError.format(e: FrontmatterError) -> str {
+    match e {
+        .Unterminated { delimiter } => "unterminated frontmatter block (missing closing '$delimiter')"
+        .ParseFailed { format, message } => "invalid $format frontmatter: $message"
+    }
+}
+
+priv fn strip_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 0xEFu8 && s.byte(1) == 0xBBu8 && s.byte(2) == 0xBFu8 {
+        let rest: view str = s[3..s.len()]
+        return rest.to_owned()
+    }
+    s.clone()
+}
+
+priv fn find_line_end(s: str, from: u64) -> (u64, u64) {
+    let n = s.len()
+    let i = from
+    while i < n {
+        let b = s.byte(i)
+        if b == '\n' {
+            let line_end = if i > from && s.byte(i - 1) == '\r' { i - 1 } else { i }
+            return (line_end, i + 1)
+        }
+        i += 1
+    }
+    (n, n)
+}
+
+pub fn split(input: str) -> FrontmatterResult fails { FrontmatterError } {
+    let src = strip_bom(input)
+    let n = src.len()
+    let (first_end, next_pos) = find_line_end(src, 0u64)
+    let first_line: view str = src[0..first_end]
+
+    let is_yaml = first_line == "---"
+    let is_toml = first_line == "+++"
+    if !is_yaml && !is_toml {
+        return FrontmatterResult {
+            has_frontmatter: false,
+            meta: marrow.value.empty_obj(),
+            body: move src,
+            body_start_line: 1u64,
+            raw_frontmatter: "",
+        }
+    }
+
+    let delim = if is_yaml { "---" } else { "+++" }
+    let fm_start = next_pos
+    let pos = next_pos
+    let line_no = 2u64
+
+    loop {
+        if pos >= n {
+            fail .Unterminated { delimiter: delim }
+        }
+        let (lend, npos) = find_line_end(src, pos)
+        let cur_line: view str = src[pos..lend]
+        let is_close = cur_line == delim || (is_yaml && cur_line == "...")
+        if is_close {
+            let fm_view: view str = src[fm_start..pos]
+            let raw_fm = fm_view.to_owned()
+            let body_view: view str = src[npos..n]
+            let body = body_view.to_owned()
+
+            let parsed = try {
+                if is_yaml {
+                    marrow.value.parse_yaml(raw_fm)?
+                } else {
+                    marrow.value.parse_toml(raw_fm)?
+                }
+            } catch {
+                marrow.value.ParseError { format, message } => fail .ParseFailed {
+                    format: move format,
+                    message: move message,
+                }
+            }
+
+            let meta = match parsed {
+                .Obj { .. } => move parsed
+                _ => marrow.value.empty_obj()
+            }
+
+            return FrontmatterResult {
+                has_frontmatter: true,
+                meta: move meta,
+                body: move body,
+                body_start_line: line_no + 1u64,
+                raw_frontmatter: move raw_fm,
+            }
+        }
+        pos = npos
+        line_no += 1u64
+    }
+
+    fail .Unterminated { delimiter: delim }
+}

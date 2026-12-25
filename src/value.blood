@@ -1,0 +1,563 @@
+namespace marrow.value
+
+pub struct ParseError {
+    pub format: str
+    pub message: str
+}
+
+pub struct Entry {
+    pub key: str
+    pub value: Value
+}
+
+pub enum Value {
+    Null
+    Bool { v: bool }
+    Int { v: i64 }
+    Float { v: f64 }
+    Str { v: str }
+    List { items: Vec<Value> }
+    Obj { entries: Vec<Entry> }
+}
+
+impl std.Eq for Entry {
+    pub fn eq(a: Entry, b: Entry) -> bool {
+        a.key == b.key && a.value == b.value
+    }
+}
+
+impl std.Eq for Value {
+    pub fn eq(a: Value, b: Value) -> bool {
+        match a {
+            .Null => b is .Null
+            .Bool { v: av } => match b {
+                .Bool { v: bv } => av == bv
+                _ => false
+            }
+            .Int { v: av } => match b {
+                .Int { v: bv } => av == bv
+                .Float { v: bv } => av.to_f64() == bv
+                _ => false
+            }
+            .Float { v: av } => match b {
+                .Float { v: bv } => av == bv
+                .Int { v: bv } => av == bv.to_f64()
+                _ => false
+            }
+            .Str { v: av } => match b {
+                .Str { v: bv } => av == bv
+                _ => false
+            }
+            .List { items: aitems } => match b {
+                .List { items: bitems } => {
+                    if aitems.len() != bitems.len() {
+                        return false
+                    }
+                    for i in 0u64..aitems.len() {
+                        if aitems[i] != bitems[i] {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+            .Obj { entries: aentries } => match b {
+                .Obj { entries: bentries } => {
+                    if aentries.len() != bentries.len() {
+                        return false
+                    }
+                    for i in 0u64..aentries.len() {
+                        if aentries[i] != bentries[i] {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+    }
+}
+
+pub fn null() -> Value {
+    .Null
+}
+
+pub fn from_bool(v: bool) -> Value {
+    .Bool { v: v }
+}
+
+pub fn from_int(v: i64) -> Value {
+    .Int { v: v }
+}
+
+pub fn from_float(v: f64) -> Value {
+    .Float { v: v }
+}
+
+pub fn from_str(move v: str) -> Value {
+    .Str { v: move v }
+}
+
+pub fn from_list(move items: Vec<Value>) -> Value {
+    .List { items: move items }
+}
+
+pub fn empty_obj() -> Value {
+    .Obj { entries: [] }
+}
+
+pub fn from_obj(move entries: Vec<Entry>) -> Value {
+    .Obj { entries: move entries }
+}
+
+pub fn entries_set(mut entries: Vec<Entry>, move key: str, move val: Value) {
+    for i in 0u64..entries.len() {
+        if entries[i].key == key {
+            entries[i] = Entry { key: move key, value: move val }
+            return
+        }
+    }
+    entries.push(Entry { key: move key, value: move val })
+}
+
+pub fn Value.set(mut v: Value, move key: str, move val: Value) {
+    let cur = std.mem.replace(mut v, .Null)
+    v = match move cur {
+        .Obj { entries } => {
+            entries_set(mut entries, move key, move val)
+            .Obj { entries: move entries }
+        }
+        other => move other
+    }
+}
+
+pub fn Value.get_view(v: Value, key: str) -> Option<view Value> from { v } {
+    match v {
+        .Obj { entries } => {
+            for i in 0u64..entries.len() {
+                if entries[i].key == key {
+                    return .Some(entries[i].value)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    match v {
+        .Obj { entries } => {
+            for i in 0u64..entries.len() {
+                if entries[i].key == key {
+                    return .Some(entries[i].value.clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn Value.get_path(v: Value, path: str) -> Option<Value> {
+    if path.is_empty() {
+        return .Some(v.clone())
+    }
+    let parts = path.split(".")
+    let cur = v.clone()
+    for part in parts {
+        match cur.get(part) {
+            .Some(next) => {
+                cur = move next
+            }
+            .None => return .None
+        }
+    }
+    .Some(move cur)
+}
+
+pub fn Value.index_at(v: Value, idx: i64) -> Option<Value> {
+    match v {
+        .List { items } => {
+            if idx < 0 {
+                return .None
+            }
+            let u = idx.to_u64()
+            if u >= items.len() {
+                return .None
+            }
+            .Some(items[u].clone())
+        }
+        _ => .None
+    }
+}
+
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Str { v: s } => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn Value.as_int(v: Value) -> Option<i64> {
+    match v {
+        .Int { v: n } => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool { v: b } => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn Value.as_float(v: Value) -> Option<f64> {
+    match v {
+        .Float { v: f } => .Some(f)
+        .Int { v: n } => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+pub fn Value.is_truthy(v: Value) -> bool {
+    match v {
+        .Null => false
+        .Bool { v: b } => b
+        .Int { v: n } => n != 0
+        .Float { v: f } => f != 0.0
+        .Str { v: s } => !s.is_empty()
+        .List { items } => !items.is_empty()
+        .Obj { entries } => !entries.is_empty()
+    }
+}
+
+pub fn Value.len(v: Value) -> u64 {
+    match v {
+        .Str { v: s } => s.len()
+        .List { items } => items.len()
+        .Obj { entries } => entries.len()
+        _ => 0u64
+    }
+}
+
+pub fn Value.to_display_str(v: Value) -> str {
+    match v {
+        .Null => ""
+        .Bool { v: b } => if b { "true" } else { "false" }
+        .Int { v: n } => {
+            let s: str = ""
+            std.text.push_i64(mut s, n)
+            s
+        }
+        .Float { v: f } => format_f64(f)
+        .Str { v: s } => s.clone()
+        .List { items } => {
+            let b = std.bytes.Bytes.new()
+            for i in 0u64..items.len() {
+                if i > 0 {
+                    b.push_str(",")
+                }
+                b.push_str(items[i].to_display_str())
+            }
+            b.to_str() ?? ""
+        }
+        .Obj { .. } => "[object]"
+    }
+}
+
+pub fn cmp_value(a: Value, b: Value) -> Ordering {
+    match a {
+        .Null => match b {
+            .Null => .Equal
+            _ => .Less
+        }
+        .Int { v: av } => match b {
+            .Int { v: bv } => {
+                if av < bv { .Less } else if av > bv { .Greater } else { .Equal }
+            }
+            .Float { v: bv } => {
+                let af = av.to_f64()
+                if af < bv { .Less } else if af > bv { .Greater } else { .Equal }
+            }
+            _ => cmp_str(a.to_display_str(), b.to_display_str())
+        }
+        .Float { v: av } => match b {
+            .Float { v: bv } => {
+                if av < bv { .Less } else if av > bv { .Greater } else { .Equal }
+            }
+            .Int { v: bv } => {
+                let bf = bv.to_f64()
+                if av < bf { .Less } else if av > bf { .Greater } else { .Equal }
+            }
+            _ => cmp_str(a.to_display_str(), b.to_display_str())
+        }
+        .Str { v: av } => match b {
+            .Str { v: bv } => cmp_str(av, bv)
+            _ => cmp_str(av, b.to_display_str())
+        }
+        .Bool { v: av } => match b {
+            .Bool { v: bv } => {
+                if av == bv { .Equal } else if !av && bv { .Less } else { .Greater }
+            }
+            _ => cmp_str(a.to_display_str(), b.to_display_str())
+        }
+        _ => cmp_str(a.to_display_str(), b.to_display_str())
+    }
+}
+
+pub fn cmp_str(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0u64..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return .Less
+        }
+        if ab > bb {
+            return .Greater
+        }
+    }
+    if al < bl { .Less } else if al > bl { .Greater } else { .Equal }
+}
+
+priv fn format_f64(v: f64) -> str {
+    let iv = v.to_i64()
+    if iv.to_f64() == v {
+        let s: str = ""
+        std.text.push_i64(mut s, iv)
+        return s
+    }
+    std.text.show(v)
+}
+
+pub fn from_toml(v: toml.Value) -> Value {
+    match v {
+        .Str { v: s } => .Str { v: s.clone() }
+        .Int { v: n } => .Int { v: n }
+        .Float { v: f } => .Float { v: f }
+        .Bool { v: b } => .Bool { v: b }
+        .DateTime { raw, .. } => .Str { v: raw.clone() }
+        .Array { items } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for item in items {
+                out.push(from_toml(item))
+            }
+            .List { items: move out }
+        }
+        .Table { entries } => {
+            let out: Vec<Entry> = Vec.with_capacity(entries.len())
+            for e in entries {
+                out.push(Entry { key: e.key.clone(), value: from_toml(e.value) })
+            }
+            .Obj { entries: move out }
+        }
+    }
+}
+
+pub fn parse_toml(src: str) -> Value fails { ParseError } {
+    let tv = try {
+        toml.parse(src)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail ParseError {
+            format: "toml",
+            message: "line $line:$col: $msg",
+        }
+    }
+    from_toml(tv)
+}
+
+priv fn from_yaml_node(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Value {
+    if depth > 64 {
+        return .Null
+    }
+    let resolved = match doc.kind(id) {
+        .Alias => doc.resolve(id) ?? id
+        _ => id
+    }
+    match doc.kind(resolved) {
+        .Doc => match doc.first_child(resolved) {
+            .Some(ch) => from_yaml_node(doc, ch, depth + 1)
+            .None => .Null
+        }
+        .Seq => {
+            let items: Vec<Value> = []
+            let cur = doc.first_child(resolved)
+            loop {
+                let .Some(cid) = cur else { break }
+                items.push(from_yaml_node(doc, cid, depth + 1))
+                cur = doc.next_child(resolved, cid)
+            }
+            .List { items: move items }
+        }
+        .Map => {
+            let entries: Vec<Entry> = []
+            let cur = doc.first_child(resolved)
+            loop {
+                let .Some(kid) = cur else { break }
+                let val_opt = doc.next_child(resolved, kid)
+                let .Some(vid) = val_opt else { break }
+                let key_val = from_yaml_node(doc, kid, depth + 1)
+                let key = key_val.to_display_str()
+                let val = from_yaml_node(doc, vid, depth + 1)
+                entries_set(mut entries, move key, move val)
+                cur = doc.next_child(resolved, vid)
+            }
+            .Obj { entries: move entries }
+        }
+        .Scalar => {
+            let style = doc.scalar_style(resolved)
+            if style == .Plain {
+                if doc.is_null(resolved) {
+                    return .Null
+                }
+                if doc.as_bool(resolved) is .Some(b) {
+                    return .Bool { v: b }
+                }
+                if doc.as_i64(resolved) is .Some(n) {
+                    return .Int { v: n }
+                }
+                if doc.as_f64(resolved) is .Some(f) {
+                    return .Float { v: f }
+                }
+            }
+            match doc.as_str(resolved) {
+                .Some(s) => .Str { v: move s }
+                .None => .Null
+            }
+        }
+        .Alias => .Null
+    }
+}
+
+pub fn parse_yaml(src: str) -> Value fails { ParseError } {
+    if src.trim().is_empty() {
+        return empty_obj()
+    }
+    let doc = try {
+        yaml.parse(src)?
+    } catch {
+        e => fail ParseError {
+            format: "yaml",
+            message: "line ${e.line}:${e.col}: invalid YAML",
+        }
+    }
+    match doc.root_id() {
+        .Some(root) => from_yaml_node(doc, root, 0)
+        .None => empty_obj()
+    }
+}
+
+priv fn from_json_cursor(c: std.json.Cursor, depth: u64) -> Value fails { std.json.Bad } {
+    if depth > 64 {
+        return .Null
+    }
+    match c.kind()? {
+        .Null => {
+            c.as_null()?
+            .Null
+        }
+        .Bool => .Bool { v: c.as_bool()? }
+        .Number => {
+            let raw = c.raw()?
+            let is_float = false
+            for i in 0u64..raw.len() {
+                let ch = raw[i]
+                if ch == '.' || ch == 'e' || ch == 'E' {
+                    is_float = true
+                    break
+                }
+            }
+            if is_float {
+                .Float { v: c.as_f64()? }
+            } else {
+                .Int { v: c.as_i64()? }
+            }
+        }
+        .Str => .Str { v: c.as_str()? }
+        .Array => {
+            let items: Vec<Value> = []
+            let iter = c
+            loop {
+                match iter.next_elem()? {
+                    .Some(elem) => items.push(from_json_cursor(elem, depth + 1)?)
+                    .None => break
+                }
+            }
+            .List { items: move items }
+        }
+        .Object => {
+            let entries: Vec<Entry> = []
+            let iter = c
+            loop {
+                match iter.next_field()? {
+                    .Some(f) => {
+                        let key = f.key_str()?
+                        let val = from_json_cursor(f.value, depth + 1)?
+                        entries_set(mut entries, move key, move val)
+                    }
+                    .None => break
+                }
+            }
+            .Obj { entries: move entries }
+        }
+    }
+}
+
+pub fn parse_json(src: str) -> Value fails { ParseError } {
+    let bytes = std.bytes.of_str(src)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    try {
+        from_json_cursor(cur, 0)?
+    } catch {
+        e => fail ParseError {
+            format: "json",
+            message: e.format_in(bytes.view_of()),
+        }
+    }
+}
+
+pub fn push_json_into(val: Value, mut out: std.bytes.Bytes) {
+    match val {
+        .Null => out.push_str("null")
+        .Bool { v } => if v { out.push_str("true") } else { out.push_str("false") }
+        .Int { v } => out.push_i64(v)
+        .Float { v } => out.push_str(format_f64(v))
+        .Str { v } => {
+            std.json.push_str_with(mut out, v, std.json.PutStrOptions {})
+        }
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                push_json_into(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Obj { entries } => {
+            out.push_byte('{')
+            for i in 0u64..entries.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                std.json.push_str_with(mut out, entries[i].key, std.json.PutStrOptions {})
+                out.push_byte(':')
+                push_json_into(entries[i].value, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn to_json(val: Value) -> str {
+    let b = std.bytes.Bytes.new()
+    push_json_into(val, mut b)
+    b.to_str() ?? "null"
+}

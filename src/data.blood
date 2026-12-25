@@ -1,0 +1,110 @@
+namespace marrow.data
+
+pub struct DataResult {
+    pub root: marrow.value.Value
+    pub files: Vec<str>
+}
+
+pub enum DataError {
+    ReadFailed { path: str, message: str }
+    ParseFailed { path: str, message: str }
+}
+
+pub fn DataError.format(e: DataError) -> str {
+    match e {
+        .ReadFailed { path, message } => "failed to read data file $path: $message"
+        .ParseFailed { path, message } => "failed to parse data file $path: $message"
+    }
+}
+
+priv fn should_skip_name(name: str) -> bool {
+    name.is_empty() || name.starts_with(".") || name.starts_with("_")
+}
+
+priv fn split_ext(name: str) -> (str, str) {
+    let n = name.len()
+    let i = n
+    loop {
+        if i == 0 {
+            return (name.clone(), "")
+        }
+        i -= 1
+        if name.byte(i) == '.' {
+            let stem: view str = name[0..i]
+            let ext: view str = name[(i + 1)..n]
+            return (stem.to_owned(), ext.to_owned())
+        }
+    }
+    (name.clone(), "")
+}
+
+priv fn load_dir_rec(dir: str, mut files: Vec<str>) -> marrow.value.Value needs { std.sys.Fs } fails { DataError } {
+    let raw_entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail .ReadFailed { path: dir.clone(), message: "failed to list directory" }
+    }
+
+    // Sort entry names deterministically
+    let names: Vec<str> = []
+    let is_dirs: Map<str, bool> = Map.new()
+    for ent in raw_entries {
+        if should_skip_name(ent.name) {
+            continue
+        }
+        let is_d = ent.kind == .Dir
+        is_dirs.insert(ent.name.clone(), is_d)
+        names.push(ent.name.clone())
+    }
+    names.sort_by { a, b => marrow.value.cmp_str(a, b) }
+
+    let out_entries: Vec<marrow.value.Entry> = []
+    for name in names {
+        let full = std.path.join(dir, name)
+        let is_d = is_dirs.lookup(name) ?? false
+        if is_d {
+            let child = load_dir_rec(full, mut files)?
+            marrow.value.entries_set(mut out_entries, name.clone(), move child)
+        } else {
+            let (stem, ext) = split_ext(name)
+            if ext == "json" || ext == "yaml" || ext == "yml" || ext == "toml" {
+                let text = try {
+                    std.sys.Fs.read_text(full)?
+                } catch {
+                    std.sys.IoError { .. } => fail .ReadFailed { path: full.clone(), message: "I/O error" }
+                    std.Malformed { .. } => fail .ReadFailed { path: full.clone(), message: "invalid UTF-8" }
+                }
+                let parsed = try {
+                    if ext == "json" {
+                        marrow.value.parse_json(text)?
+                    } else if ext == "toml" {
+                        marrow.value.parse_toml(text)?
+                    } else {
+                        marrow.value.parse_yaml(text)?
+                    }
+                } catch {
+                    marrow.value.ParseError { message, .. } => fail .ParseFailed { path: full.clone(), message: move message }
+                }
+                files.push(move full)
+                marrow.value.entries_set(mut out_entries, move stem, move parsed)
+            }
+        }
+    }
+
+    marrow.value.from_obj(move out_entries)
+}
+
+pub fn load_dir(root: str) -> DataResult needs { std.sys.Fs } fails { DataError } {
+    let data_dir = std.path.join(root, "data")
+    let exists = try {
+        std.sys.Fs.exists(data_dir)?
+    } catch {
+        _ => false
+    }
+    if !exists {
+        return DataResult { root: marrow.value.empty_obj(), files: [] }
+    }
+    let files: Vec<str> = []
+    let val = load_dir_rec(data_dir, mut files)?
+    DataResult { root: move val, files: move files }
+}

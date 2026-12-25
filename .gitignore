@@ -1,0 +1,8 @@
+.blood/
+.marrow/
+marrow
+fixtures/workshop/public/
+fixtures/workshop/.marrow/
+*.o
+*.dSYM/
+.DS_Store

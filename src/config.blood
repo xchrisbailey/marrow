@@ -1,0 +1,307 @@
+namespace marrow.config
+
+@derive(Copy, Eq)
+pub enum FeedFormat {
+    Rss
+    Atom
+}
+
+@derive(Copy, Eq)
+pub enum JsBundler {
+    Auto
+    Esbuild
+    Bun
+    Native
+}
+
+pub struct SiteConfig {
+    pub title: str = ""
+    pub url: str = ""
+    pub lang: str = "en"
+    pub description: str = ""
+    pub extra: Vec<marrow.value.Entry> = []
+}
+
+pub struct FeedConfig {
+    pub path: str = "/feed.xml"
+    pub format: FeedFormat = .Rss
+    pub title: str = ""
+    pub description: str = ""
+    pub section: str = ""
+    pub tag: str = ""
+    pub exclude_drafts: bool = true
+    pub exclude_future: bool = true
+    pub limit: u64 = 50u64
+}
+
+pub struct Config {
+    pub site: SiteConfig = SiteConfig {}
+    pub out_dir: str = "public"
+    pub minify: bool = false
+    pub drafts: bool = false
+    pub heading_ids: bool = true
+    pub unsafe_html: bool = true
+    pub highlight: bool = true
+    pub mermaid: bool = true
+    pub image_widths: Vec<u32> = [400u32, 800u32, 1200u32]
+    pub image_formats: Vec<str> = ["webp", "original"]
+    pub jpeg_quality: u32 = 82u32
+    pub js_bundler: JsBundler = .Auto
+    pub feeds: Vec<FeedConfig> = []
+}
+
+pub enum ConfigError {
+    ReadFailed { path: str, message: str }
+    ParseFailed { path: str, message: str }
+    InvalidValue { field: str, message: str }
+}
+
+pub fn ConfigError.format(e: ConfigError) -> str {
+    match e {
+        .ReadFailed { path, message } => "failed to read config $path: $message"
+        .ParseFailed { path, message } => "failed to parse config $path: $message"
+        .InvalidValue { field, message } => "invalid config value for '$field': $message"
+    }
+}
+
+pub fn default_config() -> Config {
+    Config {}
+}
+
+pub fn normalize_site_url(url: str) -> str {
+    if url.is_empty() {
+        return ""
+    }
+    if url.ends_with("/") {
+        url.clone()
+    } else {
+        "$url/"
+    }
+}
+
+pub fn Config.site_value(cfg: Config) -> marrow.value.Value {
+    let entries: Vec<marrow.value.Entry> = []
+    marrow.value.entries_set(mut entries, "title", marrow.value.from_str(cfg.site.title.clone()))
+    marrow.value.entries_set(mut entries, "url", marrow.value.from_str(normalize_site_url(cfg.site.url)))
+    marrow.value.entries_set(mut entries, "lang", marrow.value.from_str(cfg.site.lang.clone()))
+    marrow.value.entries_set(mut entries, "description", marrow.value.from_str(cfg.site.description.clone()))
+    for e in cfg.site.extra {
+        marrow.value.entries_set(mut entries, e.key.clone(), e.value.clone())
+    }
+    marrow.value.from_obj(move entries)
+}
+
+pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
+    let root = try {
+        marrow.value.parse_toml(src)?
+    } catch {
+        marrow.value.ParseError { message, .. } => fail .ParseFailed { path: path.clone(), message: move message }
+    }
+
+    let cfg = Config {}
+
+    if root.get("site") is .Some(site_val) {
+        match site_val {
+            .Obj { entries } => {
+                for e in entries {
+                    if e.key == "title" {
+                        cfg.site.title = e.value.as_str() ?? ""
+                    } else if e.key == "url" {
+                        cfg.site.url = normalize_site_url(e.value.as_str() ?? "")
+                    } else if e.key == "lang" {
+                        cfg.site.lang = e.value.as_str() ?? "en"
+                    } else if e.key == "description" {
+                        cfg.site.description = e.value.as_str() ?? ""
+                    } else {
+                        cfg.site.extra.push(e.clone())
+                    }
+                }
+            }
+            _ => fail .InvalidValue { field: "site", message: "expected table" }
+        }
+    }
+
+    if root.get("build") is .Some(build_val) {
+        if build_val.get("out_dir") is .Some(v) {
+            if v.as_str() is .Some(s) {
+                cfg.out_dir = move s
+            }
+        }
+        if build_val.get("minify") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.minify = b
+            }
+        }
+        if build_val.get("drafts") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.drafts = b
+            }
+        }
+    }
+
+    if root.get("markdown") is .Some(md_val) {
+        if md_val.get("heading_ids") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.heading_ids = b
+            }
+        }
+        if md_val.get("unsafe_html") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.unsafe_html = b
+            }
+        }
+        if md_val.get("highlight") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.highlight = b
+            }
+        }
+        if md_val.get("mermaid") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                cfg.mermaid = b
+            }
+        }
+    }
+
+    if root.get("images") is .Some(img_val) {
+        if img_val.get("widths") is .Some(w_val) {
+            match w_val {
+                .List { items } => {
+                    let widths: Vec<u32> = []
+                    for item in items {
+                        match item.as_int() {
+                            .Some(n) => {
+                                if n <= 0 || n > 65535 {
+                                    fail .InvalidValue { field: "images.widths", message: "width must be between 1 and 65535" }
+                                }
+                                widths.push(n.to_u32())
+                            }
+                            .None => fail .InvalidValue { field: "images.widths", message: "expected integer widths" }
+                        }
+                    }
+                    cfg.image_widths = move widths
+                }
+                _ => fail .InvalidValue { field: "images.widths", message: "expected array" }
+            }
+        }
+        if img_val.get("formats") is .Some(f_val) {
+            match f_val {
+                .List { items } => {
+                    let fmts: Vec<str> = []
+                    for item in items {
+                        match item.as_str() {
+                            .Some(s) => fmts.push(move s)
+                            .None => fail .InvalidValue { field: "images.formats", message: "expected string formats" }
+                        }
+                    }
+                    cfg.image_formats = move fmts
+                }
+                _ => fail .InvalidValue { field: "images.formats", message: "expected array" }
+            }
+        }
+        if img_val.get("jpeg_quality") is .Some(q_val) {
+            match q_val.as_int() {
+                .Some(n) => {
+                    if n < 1 || n > 100 {
+                        fail .InvalidValue { field: "images.jpeg_quality", message: "quality must be 1..100" }
+                    }
+                    cfg.jpeg_quality = n.to_u32()
+                }
+                .None => fail .InvalidValue { field: "images.jpeg_quality", message: "expected integer" }
+            }
+        }
+    }
+
+    if root.get("assets") is .Some(assets_val) {
+        if assets_val.get("js") is .Some(js_val) {
+            if js_val.get("bundler") is .Some(b_val) {
+                match b_val.as_str() {
+                    .Some(s) => {
+                        if s == "auto" {
+                            cfg.js_bundler = .Auto
+                        } else if s == "esbuild" {
+                            cfg.js_bundler = .Esbuild
+                        } else if s == "bun" {
+                            cfg.js_bundler = .Bun
+                        } else if s == "native" {
+                            cfg.js_bundler = .Native
+                        } else {
+                            fail .InvalidValue { field: "assets.js.bundler", message: "unknown bundler '$s' (expected auto, esbuild, bun, or native)" }
+                        }
+                    }
+                    .None => fail .InvalidValue { field: "assets.js.bundler", message: "expected string" }
+                }
+            }
+        }
+    }
+
+    if root.get("feeds") is .Some(feeds_val) {
+        match feeds_val {
+            .List { items } => {
+                for item in items {
+                    let fc = FeedConfig {}
+                    if item.get("path") is .Some(v) {
+                        fc.path = v.as_str() ?? "/feed.xml"
+                    }
+                    if item.get("format") is .Some(v) {
+                        let fs = v.as_str() ?? "rss"
+                        if fs == "rss" {
+                            fc.format = .Rss
+                        } else if fs == "atom" {
+                            fc.format = .Atom
+                        } else {
+                            fail .InvalidValue { field: "feeds.format", message: "unknown feed format '$fs' (expected rss or atom)" }
+                        }
+                    }
+                    if item.get("title") is .Some(v) {
+                        fc.title = v.as_str() ?? ""
+                    }
+                    if item.get("description") is .Some(v) {
+                        fc.description = v.as_str() ?? ""
+                    }
+                    if item.get("section") is .Some(v) {
+                        fc.section = v.as_str() ?? ""
+                    }
+                    if item.get("tag") is .Some(v) {
+                        fc.tag = v.as_str() ?? ""
+                    }
+                    if item.get("exclude_drafts") is .Some(v) {
+                        fc.exclude_drafts = v.as_bool() ?? true
+                    }
+                    if item.get("exclude_future") is .Some(v) {
+                        fc.exclude_future = v.as_bool() ?? true
+                    }
+                    if item.get("limit") is .Some(v) {
+                        if v.as_int() is .Some(n) {
+                            if n >= 0 {
+                                fc.limit = n.to_u64()
+                            }
+                        }
+                    }
+                    cfg.feeds.push(move fc)
+                }
+            }
+            _ => fail .InvalidValue { field: "feeds", message: "expected array of tables" }
+        }
+    }
+
+    cfg
+}
+
+pub fn load(root: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let path = std.path.join(root, "marrow.toml")
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false
+    }
+    if !exists {
+        return Config {}
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .ReadFailed { path: move path, message: "I/O error" }
+        std.Malformed { .. } => fail .ReadFailed { path: move path, message: "invalid UTF-8" }
+    }
+    parse(text, path)?
+}

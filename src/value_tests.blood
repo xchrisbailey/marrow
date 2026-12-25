@@ -1,0 +1,62 @@
+namespace marrow.value
+
+test "parse json primitives and nested objects" {
+    let v = try {
+        parse_json("{\"title\": \"Marrow\", \"count\": 42, \"ratio\": 1.5, \"ok\": true, \"empty\": null, \"tags\": [\"a\", \"b\"]}")?
+    } catch {
+        _ => null()
+    }
+    assert v.get("title") == .Some(from_str("Marrow"))
+    assert v.get("count") == .Some(from_int(42))
+    assert v.get("ok") == .Some(from_bool(true))
+    assert v.get("empty") == .Some(null())
+    let tags = v.get("tags") ?? null()
+    assert tags.len() == 2u64
+    assert tags.index_at(1) == .Some(from_str("b"))
+}
+
+test "parse yaml preserves quoted strings vs plain scalars" {
+    let src = "title: \"true\"\ndraft: false\ncount: 7\ndate: 2026-12-16\ntags:\n  - blood\n  - ssg\n"
+    let v = try {
+        parse_yaml(src)?
+    } catch {
+        _ => null()
+    }
+    assert v.get("title") == .Some(from_str("true"))
+    assert v.get("draft") == .Some(from_bool(false))
+    assert v.get("count") == .Some(from_int(7))
+    assert v.get("date") == .Some(from_str("2026-12-16"))
+    let tags = v.get("tags") ?? null()
+    assert tags.len() == 2u64
+    assert tags.index_at(0) == .Some(from_str("blood"))
+}
+
+test "parse toml tables and arrays" {
+    let src = "[site]\ntitle = \"srcery.computer\"\nwidths = [400, 800]\n"
+    let v = try {
+        parse_toml(src)?
+    } catch {
+        _ => null()
+    }
+    assert v.get_path("site.title") == .Some(from_str("srcery.computer"))
+    let widths = v.get_path("site.widths") ?? null()
+    assert widths.index_at(1) == .Some(from_int(800))
+}
+
+test "to_json roundtrip and truthiness" {
+    let obj = empty_obj()
+    obj.set("name", from_str("marrow"))
+    obj.set("n", from_int(3))
+    let js = to_json(obj)
+    let back = try {
+        parse_json(js)?
+    } catch {
+        _ => null()
+    }
+    assert back == obj
+    assert from_str("hi").is_truthy()
+    assert !from_str("").is_truthy()
+    assert !from_int(0).is_truthy()
+    assert from_int(1).is_truthy()
+    assert !null().is_truthy()
+}

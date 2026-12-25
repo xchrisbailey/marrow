@@ -1,0 +1,86 @@
+namespace marrow.config
+
+test "parse full marrow.toml config" {
+    let src = """
+[site]
+title = "srcery.computer"
+url = "https://srcery.computer"
+lang = "en"
+description = "My software workshop."
+author = "Chris"
+
+[build]
+out_dir = "dist"
+minify = true
+drafts = false
+
+[markdown]
+heading_ids = true
+unsafe_html = false
+highlight = true
+mermaid = true
+
+[images]
+widths = [400, 800, 1200]
+formats = ["webp", "original"]
+jpeg_quality = 85
+
+[assets.js]
+bundler = "esbuild"
+
+[[feeds]]
+path = "/musings/feed.xml"
+format = "rss"
+title = "Musings"
+section = "musings"
+limit = 20
+
+[[feeds]]
+path = "/musings/atom.xml"
+format = "atom"
+title = "Musings Atom"
+section = "musings"
+"""
+    let cfg = try {
+        parse(src, "marrow.toml")?
+    } catch {
+        _ => default_config()
+    }
+    assert cfg.site.title == "srcery.computer"
+    assert cfg.site.url == "https://srcery.computer/"
+    assert cfg.out_dir == "dist"
+    assert cfg.minify
+    assert !cfg.unsafe_html
+    assert cfg.image_widths.len() == 3u64
+    assert cfg.image_widths[1] == 800u32
+    assert cfg.jpeg_quality == 85u32
+    assert cfg.js_bundler == .Esbuild
+    assert cfg.feeds.len() == 2u64
+    assert cfg.feeds[0].format == .Rss
+    assert cfg.feeds[1].format == .Atom
+    assert cfg.feeds[0].limit == 20u64
+
+    let sv = cfg.site_value()
+    assert sv.get("author") == .Some(marrow.value.from_str("Chris"))
+}
+
+test "load falls back to defaults when marrow.toml absent" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site")?
+        let cfg = load("/site")?
+        assert cfg.out_dir == "public"
+        assert cfg.site.lang == "en"
+        assert cfg.js_bundler == .Auto
+    }
+}
+
+test "invalid bundler fails with ConfigError" {
+    let bad = try {
+        let _ = parse("[assets.js]\nbundler = \"webpack\"\n", "marrow.toml")?
+        false
+    } catch {
+        ConfigError.InvalidValue { field, .. } => field == "assets.js.bundler"
+        _ => false
+    }
+    assert bad
+}

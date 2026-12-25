@@ -1,0 +1,30 @@
+namespace marrow.data
+
+test "load_dir loads json, yaml, toml and nested directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/data/nested")?
+        std.sys.write_text("/site/data/guide.json", "{\"steps\": [4, 8, 12]}")?
+        std.sys.write_text("/site/data/projects.yaml", "title: Workshop\ncount: 2\n")?
+        std.sys.write_text("/site/data/nested/meta.toml", "version = \"1.0\"\n")?
+        std.sys.write_text("/site/data/_ignored.json", "{\"skip\": true}")?
+        std.sys.write_text("/site/data/.hidden.yaml", "skip: true\n")?
+
+        let res = load_dir("/site")?
+        assert res.files.len() == 3u64
+        assert res.root.get_path("projects.title") == .Some(marrow.value.from_str("Workshop"))
+        assert res.root.get_path("nested.meta.version") == .Some(marrow.value.from_str("1.0"))
+        let steps = res.root.get_path("guide.steps") ?? marrow.value.null()
+        assert steps.len() == 3u64
+        assert res.root.get("_ignored") is .None
+        assert res.root.get(".hidden") is .None
+    }
+}
+
+test "load_dir handles missing data directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/empty")?
+        let res = load_dir("/empty")?
+        assert res.files.len() == 0u64
+        assert res.root.len() == 0u64
+    }
+}
