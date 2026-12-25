@@ -1080,3 +1080,58 @@ title: Links
         assert http.ClientStubCtrl.request_count() == reqs_after_1
     }
 }
+
+priv fn setup_and_build_par_write() -> (Vec<str>, Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, BuildError } {
+    std.sys.Fs.make_dir_all("/pw/content/posts")?
+    std.sys.Fs.make_dir_all("/pw/layouts")?
+    std.sys.Fs.make_dir_all("/pw/assets/styles")?
+    std.sys.write_text("/pw/marrow.toml", "[site]\ntitle = \"ParWrite\"\nurl = \"https://pw.test/\"\n")?
+    std.sys.write_text("/pw/assets/styles/app.css", "body { color: #222; }\n")?
+    std.sys.write_text("/pw/layouts/html.hbs", "<!doctype html><html><head><title>{{ $$page.title }}</title></head><body>{{{ $$page.content }}}</body></html>")?
+    for i in 0u64..24u64 {
+        let ns: str = ""
+        std.text.push_u64(mut ns, i)
+        if i % 2u64 == 0u64 {
+            std.sys.write_text("/pw/content/posts/p-$ns.md", "---\ntitle: Post $ns\ndate: 2026-12-01\n---\n\n<marrow:style src=\"styles/app.css\" />\n\nBody $ns.\n")?
+        } else {
+            std.sys.write_text("/pw/content/posts/p-$ns.md", "---\ntitle: Post $ns\ndate: 2026-12-01\n---\n\nPlain body $ns.\n")?
+        }
+    }
+    let opts = BuildOptions { root: "/pw", minify_override: .Some(true), today_override: "2026-12-25" }
+    let r1 = build_site(opts)?
+    assert r1.pages_rendered == 24u64
+    let r2 = build_site(opts)?
+    assert r2.pages_rendered == 24u64
+    let htmls: Vec<str> = []
+    for i in 0u64..24u64 {
+        let ns: str = ""
+        std.text.push_u64(mut ns, i)
+        htmls.push(std.sys.Fs.read_text("/pw/public/posts/p-$ns/index.html")?)
+    }
+    let urls: Vec<str> = []
+    for rec in r1.manifest.pages {
+        urls.push(rec.url_path.clone())
+    }
+    (move htmls, move urls, r1.manifest.outputs)
+}
+
+test "phase 1: parallel output writes with and without directives are deterministic and skip unchanged" {
+    let (h_pool, u_pool, o_pool) = provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        setup_and_build_par_write()?
+    }
+    let (h_det, u_det, o_det) = provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        setup_and_build_par_write()?
+    }
+    assert h_pool.len() == h_det.len()
+    for i in 0u64..h_pool.len() {
+        assert h_pool[i] == h_det[i]
+    }
+    assert u_pool.len() == u_det.len()
+    for i in 0u64..u_pool.len() {
+        assert u_pool[i] == u_det[i]
+    }
+    assert o_pool.len() == o_det.len()
+    for i in 0u64..o_pool.len() {
+        assert o_pool[i] == o_det[i]
+    }
+}

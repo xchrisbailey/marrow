@@ -36,6 +36,34 @@ struct PageRenderWork {
     cached_md: Option<marrow.markdown.MarkdownResult>
 }
 
+struct PageWriteCtx {
+    out_dir: str
+    minify: bool
+    dev_mode: bool
+    search_enabled: bool
+    prev_records_by_url: Map<str, marrow.graph.PageRecord>
+}
+
+struct PendingWrite {
+    slot_idx: u64
+    page_idx: u64
+    body_hash: str
+    html: str
+    checked_layouts: Vec<str>
+    used_partials: Vec<str>
+    used_data_keys: Vec<str>
+    used_collections: bool
+    asset_deps: Vec<str>
+}
+
+struct PendingWriteOut {
+    slot_idx: u64
+    record: Option<marrow.graph.PageRecord>
+    search_url: str
+    search_html: str
+    err: Option<BuildError>
+}
+
 struct RenderedPageOut {
     page_idx: u64
     body_hash: str
@@ -45,10 +73,107 @@ struct RenderedPageOut {
     used_partials: Vec<str>
     used_data_keys: Vec<str>
     used_collections: bool
+    written_record: Option<marrow.graph.PageRecord>
     err: Option<BuildError>
 }
 
 const PAR_PAGE_THRESHOLD: u64 = 16u64
+
+priv fn precreate_parent_dirs(
+    out_dir: str,
+    pages: [marrow.router.PageEntry],
+    work_items: [PageRenderWork],
+) needs { std.sys.Fs } fails { BuildError } {
+    let seen: Set<str> = Set.new()
+    for w in work_items {
+        let dir = marrow.util.dirname_of(pages[w.page_idx].out_rel)
+        if dir.is_empty() {
+            continue
+        }
+        let gp = marrow.util.dirname_of(dir)
+        if gp.is_empty() || seen.contains(gp) {
+            continue
+        }
+        seen.insert(gp.clone())
+        let abs_gp = std.path.join(out_dir, gp)
+        try {
+            std.sys.Fs.make_dir_all(abs_gp)?
+        } catch {
+            std.sys.IoError { .. } => fail BuildError { stage: "write", message: "failed to create output directory '$abs_gp'" }
+        }
+    }
+}
+
+priv fn finalize_and_write_page(
+    page: marrow.router.PageEntry,
+    write_ctx: PageWriteCtx,
+    move html: str,
+    move body_hash: str,
+    move checked_layouts: Vec<str>,
+    move used_partials: Vec<str>,
+    move used_data_keys: Vec<str>,
+    used_collections: bool,
+    move asset_deps: Vec<str>,
+) -> (marrow.graph.PageRecord, str) needs { std.sys.Fs } fails { BuildError } {
+    let final_html = move html
+    if write_ctx.minify && page.is_html {
+        final_html = marrow.emit.minify_html(final_html)
+    }
+    if write_ctx.dev_mode && page.is_html {
+        final_html = inject_dev_reload(final_html)
+    }
+    let keep_search = write_ctx.search_enabled && page.is_html
+    let out_hash = marrow.util.hash_str_hex8(final_html)
+
+    // Skip rewriting unchanged output file when content hash matches previous manifest & file exists
+    let full_out = std.path.join(write_ctx.out_dir, page.out_rel)
+    let skip_write = match write_ctx.prev_records_by_url.get_view(page.url_path) {
+        .Some(prev_rec) => {
+            if prev_rec.output_hash == out_hash && !out_hash.is_empty() && prev_rec.out_rel == page.out_rel {
+                try {
+                    std.sys.Fs.exists(full_out)?
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+    if !skip_write {
+        let parent = marrow.util.dirname_of(full_out)
+        if !parent.is_empty() && parent != write_ctx.out_dir {
+            try {
+                marrow.util.ensure_leaf_dir(parent)?
+            } catch {
+                std.sys.IoError { .. } => fail BuildError { stage: "write", message: "failed to create output directory '$parent'" }
+            }
+        }
+        try {
+            marrow.util.write_fast_str(full_out, final_html)?
+        } catch {
+            std.sys.IoError { .. } => fail BuildError { stage: "write", message: "failed to write output file '$full_out'" }
+        }
+    }
+
+    let fm_hash = marrow.util.hash_str_hex8(page.raw_frontmatter)
+    let rec = marrow.graph.PageRecord {
+        source_path: page.source_path.clone(),
+        out_rel: page.out_rel.clone(),
+        url_path: page.url_path.clone(),
+        frontmatter_hash: move fm_hash,
+        body_hash: move body_hash,
+        output_hash: move out_hash,
+        checked_layouts: move checked_layouts,
+        used_partials: move used_partials,
+        used_data_keys: move used_data_keys,
+        used_collections: used_collections,
+        asset_deps: move asset_deps,
+    }
+    let search_out = if keep_search { move final_html } else { "" }
+    (move rec, move search_out)
+}
 
 priv fn normalize_bundle_rel(raw: str) -> Option<str> {
     let t = raw.trim()
@@ -177,7 +302,8 @@ priv fn render_page_pure(
     shared_globals: marrow.value.Value,
     tpl_store: marrow.layouts.TemplateStore,
     md_opts: marrow.markdown.MarkdownOptions,
-) -> RenderedPageOut {
+    write_ctx: PageWriteCtx,
+) -> RenderedPageOut needs { std.sys.Fs } {
     let used_partials: Vec<str> = []
     let used_partials_seen: Set<str> = Set.new()
     let used_data_keys: Vec<str> = []
@@ -298,6 +424,7 @@ priv fn render_page_pure(
             used_partials: [],
             used_data_keys: [],
             used_collections: false,
+            written_record: .None,
             err: .Some(move be),
         }
     }
@@ -342,6 +469,7 @@ priv fn render_page_pure(
                 used_partials: [],
                 used_data_keys: [],
                 used_collections: false,
+                written_record: .None,
                 err: .Some(move be),
             }
         }
@@ -358,6 +486,52 @@ priv fn render_page_pure(
         current_html = move lout.html
     }
 
+    // Fast path: pages with no <marrow:*> directives, no bundle assets, and not needing search indexing
+    // are minified, hashed, and written immediately inside the parallel worker so HTML strings don't accumulate in RAM.
+    if !current_html.contains("<marrow:") && page.bundle_assets.is_empty() && !(write_ctx.search_enabled && page.is_html) {
+        let write_res: Result<(marrow.graph.PageRecord, str), BuildError> = try {
+            .Ok(finalize_and_write_page(
+                page,
+                write_ctx,
+                move current_html,
+                work.body_hash.clone(),
+                move layout_res.checked,
+                move used_partials,
+                move used_data_keys,
+                used_collections,
+                [],
+            )?)
+        } catch {
+            be => .Err(be)
+        }
+        return match move write_res {
+            .Ok((rec, _)) => RenderedPageOut {
+                page_idx: work.page_idx,
+                body_hash: work.body_hash.clone(),
+                html: "",
+                md_to_cache: move md_to_cache,
+                checked_layouts: [],
+                used_partials: [],
+                used_data_keys: [],
+                used_collections: false,
+                written_record: .Some(move rec),
+                err: .None,
+            }
+            .Err(be) => RenderedPageOut {
+                page_idx: work.page_idx,
+                body_hash: work.body_hash.clone(),
+                html: "",
+                md_to_cache: .None,
+                checked_layouts: [],
+                used_partials: [],
+                used_data_keys: [],
+                used_collections: false,
+                written_record: .None,
+                err: .Some(move be),
+            }
+        }
+    }
+
     RenderedPageOut {
         page_idx: work.page_idx,
         body_hash: work.body_hash.clone(),
@@ -367,6 +541,7 @@ priv fn render_page_pure(
         used_partials: move used_partials,
         used_data_keys: move used_data_keys,
         used_collections: used_collections,
+        written_record: .None,
         err: .None,
     }
 }
@@ -378,7 +553,7 @@ priv fn precollect_page_directives(
 ) {
     let seen_scripts: Set<str> = Set.new()
     for rp in rendered_pages {
-        if !rp.html.contains("<marrow:") {
+        if rp.written_record.is_some() || !rp.html.contains("<marrow:") {
             continue
         }
         let _ = marrow.directives.expand(rp.html) { d =>
