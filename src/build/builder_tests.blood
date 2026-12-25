@@ -1360,6 +1360,21 @@ test "qol phase 1: init templates (blog, docs), non-empty guard, new flags, and 
         let nd_text = std.sys.Fs.read_text("/my-blog/content/posts/no-draft.md")?
         assert nd_text.contains("draft: false")
         assert nd_text.contains("Keep body verbatim.\n")
+
+        // Publishing a leaf bundle resolves <bundle>/index.md rather than the directory
+        let _ = marrow.scaffold.new_content_detailed(marrow.scaffold.NewOptions {
+            root: "/my-blog",
+            target: "posts/bundle-draft",
+            bundle: true,
+            today_override: "2026-12-25",
+        })?
+        let bp = marrow.scaffold.publish_content(marrow.scaffold.PublishOptions {
+            root: "/my-blog",
+            target: "posts/bundle-draft",
+            today_override: "2026-12-25",
+        })?
+        assert bp == "/my-blog/content/posts/bundle-draft/index.md"
+        assert (std.sys.Fs.read_text(bp)?).contains("draft: false")
     }
 }
 

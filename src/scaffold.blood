@@ -917,12 +917,13 @@ priv fn resolve_content_target(root: str, target: str) -> str needs { std.sys.Fs
         std.path.join(content_dir, "$raw/index.md"),
     ]
     for cand in candidates {
-        let ok = try {
-            std.sys.Fs.exists(cand)?
+        let is_file = try {
+            let st = std.sys.Fs.stat(cand)?
+            st.kind != .Dir
         } catch {
             std.sys.IoError { .. } => false
         }
-        if ok {
+        if is_file {
             return cand.clone()
         }
     }
