@@ -112,6 +112,23 @@ pub fn parse_widths_attr(raw: str) -> Vec<u32> {
 }
 
 pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<u32>, formats_override: Vec<str>) -> ProcessedImage needs { std.sys.Fs } fails { AssetError } {
+    let key_b = std.bytes.Bytes.new()
+    key_b.push_str(src_rel)
+    key_b.push_byte('|')
+    for w in widths_override {
+        key_b.push_u64(w.to_u64())
+        key_b.push_byte(',')
+    }
+    key_b.push_byte('|')
+    for f in formats_override {
+        key_b.push_str(f)
+        key_b.push_byte(',')
+    }
+    let memo_key = key_b.to_str() ?? src_rel.clone()
+    if reg.processed_images.lookup(memo_key) is .Some(existing) {
+        return existing
+    }
+
     let abs = std.path.join(std.path.join(reg.root, "assets"), src_rel)
     let raw_bytes = try {
         std.sys.Fs.read(abs)?
@@ -226,13 +243,15 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
         }
     }
 
-    ProcessedImage {
+    let result = ProcessedImage {
         orig_width: orig_w,
         orig_height: orig_h,
         orig_format: move orig_ext,
         variants: move variants,
         deps: [move abs],
     }
+    reg.processed_images.insert(move memo_key, result.clone())
+    result
 }
 
 priv fn build_srcset(variants: [ImageVariant], fmt: str) -> str {

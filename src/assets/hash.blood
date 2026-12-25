@@ -27,6 +27,7 @@ pub struct AssetRegistry {
     pub default_formats: Vec<str>
     pub jpeg_quality: u32
     pub emitted: Map<str, EmittedAsset>
+    pub processed_images: Map<str, ProcessedImage>
     pub outputs: Set<str>
     pub cache_hits: u64
     pub cache_misses: u64
@@ -45,6 +46,7 @@ pub fn new_registry(root: str, cfg: marrow.config.Config) -> AssetRegistry {
         default_formats: cfg.image_formats.clone(),
         jpeg_quality: cfg.jpeg_quality,
         emitted: Map.new(),
+        processed_images: Map.new(),
         outputs: Set.new(),
         cache_hits: 0u64,
         cache_misses: 0u64,

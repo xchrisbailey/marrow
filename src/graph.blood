@@ -155,9 +155,38 @@ priv fn strip_root_prefix(root: str, p: str) -> str {
     } else {
         root.clone()
     }
-    if p.starts_with("$norm_root/") {
-        let v: view str = p[(norm_root.len() + 1u64)..p.len()]
-        return v.to_owned()
+    if !norm_root.is_empty() && norm_root != "." {
+        if p.starts_with("$norm_root/") {
+            let v: view str = p[(norm_root.len() + 1u64)..p.len()]
+            return v.to_owned()
+        }
+        let needle = "/$norm_root/"
+        let found_opt: Option<u64> = try {
+            .Some(p.find(needle)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if found_opt is .Some(at) {
+            let start = at + needle.len()
+            let v: view str = p[start..p.len()]
+            return v.to_owned()
+        }
+    }
+    // Fallback for root == "." with absolute watcher paths: locate known project subdirs
+    for marker in ["/content/", "/layouts/", "/partials/", "/data/", "/assets/", "/static/"] {
+        let m_opt: Option<u64> = try {
+            .Some(p.find(marker)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if m_opt is .Some(at) {
+            let start = at + 1u64
+            let v: view str = p[start..p.len()]
+            return v.to_owned()
+        }
+    }
+    if p.ends_with("/marrow.toml") {
+        return "marrow.toml"
     }
     if p.starts_with("./") {
         let v: view str = p[2..p.len()]
@@ -220,14 +249,14 @@ pub fn plan_incremental(
         }
     }
 
-    // Index previous records by source_path and url_path
-    let prev_by_src: Map<str, PageRecord> = Map.new()
+    // Index previous records by normalized relative source path
+    let prev_by_rel: Map<str, PageRecord> = Map.new()
     for rec in prev.pages {
-        prev_by_src.insert(rec.source_path.clone(), rec.clone())
+        prev_by_rel.insert(strip_root_prefix(root, rec.source_path), rec.clone())
     }
-    let cur_by_src: Map<str, marrow.router.PageEntry> = Map.new()
+    let cur_by_rel: Map<str, marrow.router.PageEntry> = Map.new()
     for p in current_pages {
-        cur_by_src.insert(p.source_path.clone(), p.clone())
+        cur_by_rel.insert(strip_root_prefix(root, p.source_path), p.clone())
     }
 
     let collections_dirty = false
@@ -236,7 +265,8 @@ pub fn plan_incremental(
 
     // Check for added or removed pages
     for p in current_pages {
-        if !prev_by_src.contains(p.source_path) {
+        let pr = strip_root_prefix(root, p.source_path)
+        if !prev_by_rel.contains(pr) {
             dirty_urls.insert(p.url_path.clone())
             collections_dirty = true
             rebuild_feeds = true
@@ -244,7 +274,8 @@ pub fn plan_incremental(
         }
     }
     for rec in prev.pages {
-        if !cur_by_src.contains(rec.source_path) {
+        let rr = strip_root_prefix(root, rec.source_path)
+        if !cur_by_rel.contains(rr) {
             collections_dirty = true
             rebuild_feeds = true
             all_css = false
@@ -253,7 +284,6 @@ pub fn plan_incremental(
 
     for raw_p in changed_paths {
         let rel = strip_root_prefix(root, raw_p)
-        let abs = if raw_p.starts_with("/") { raw_p.clone() } else { std.path.join(root, rel) }
 
         if rel == "marrow.toml" {
             return InvalidationPlan {
@@ -293,10 +323,10 @@ pub fn plan_incremental(
             }
         } else if rel.starts_with("content/") {
             all_css = false
-            if cur_by_src.lookup(abs) is .Some(cur_page) {
+            if cur_by_rel.lookup(rel) is .Some(cur_page) {
                 dirty_urls.insert(cur_page.url_path.clone())
                 let cur_fm_hash = marrow.assets.hash_str_hex8(cur_page.raw_frontmatter)
-                match prev_by_src.lookup(abs) {
+                match prev_by_rel.lookup(rel) {
                     .Some(prev_rec) => {
                         if prev_rec.frontmatter_hash != cur_fm_hash {
                             collections_dirty = true
@@ -318,8 +348,11 @@ pub fn plan_incremental(
                 all_css = false
             }
             for rec in prev.pages {
-                if vec_contains_str(rec.asset_deps.view_of(), abs) || vec_contains_str(rec.asset_deps.view_of(), rel) {
-                    dirty_urls.insert(rec.url_path.clone())
+                for dep in rec.asset_deps {
+                    if strip_root_prefix(root, dep) == rel {
+                        dirty_urls.insert(rec.url_path.clone())
+                        break
+                    }
                 }
             }
         } else {

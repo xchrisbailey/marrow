@@ -109,13 +109,14 @@ pub fn bundle_js(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { s
         fail AssetError { asset: src_rel.clone(), message: "script not found at '$abs'" }
     }
 
+    let rel_entry = std.path.join("assets", src_rel)
     let is_ts = is_ts_file(src_rel)
     let bundled_code: str = ""
     let deps: Vec<str> = []
 
     match reg.js_bundler {
         .Esbuild => {
-            match try_esbuild(abs, reg.root, reg.minify) {
+            match try_esbuild(rel_entry, reg.root, reg.minify) {
                 .Some(.Ok(code)) => {
                     bundled_code = move code
                     deps.push(abs.clone())
@@ -125,7 +126,7 @@ pub fn bundle_js(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { s
             }
         }
         .Bun => {
-            match try_bun(abs, reg.root, reg.minify) {
+            match try_bun(rel_entry, reg.root, reg.minify) {
                 .Some(.Ok(code)) => {
                     bundled_code = move code
                     deps.push(abs.clone())
@@ -154,7 +155,7 @@ pub fn bundle_js(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { s
             let used_external = false
 
             if needs_external {
-                match try_esbuild(abs, reg.root, reg.minify) {
+                match try_esbuild(rel_entry, reg.root, reg.minify) {
                     .Some(.Ok(code)) => {
                         bundled_code = move code
                         deps.push(abs.clone())
@@ -162,7 +163,7 @@ pub fn bundle_js(mut reg: AssetRegistry, src_rel: str) -> EmittedAsset needs { s
                     }
                     .Some(.Err(msg)) => fail AssetError { asset: src_rel.clone(), message: move msg }
                     .None => {
-                        match try_bun(abs, reg.root, reg.minify) {
+                        match try_bun(rel_entry, reg.root, reg.minify) {
                             .Some(.Ok(code)) => {
                                 bundled_code = move code
                                 deps.push(abs.clone())
