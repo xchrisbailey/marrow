@@ -1,0 +1,134 @@
+name: Deploy Site
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "site/**"
+      - "src/**"
+      - "package.lock"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Site
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Install Blood CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood_ver="$(grep -E 'ref: "refs/tags/v[0-9]+\.[0-9]+\.[0-9]+"' package.lock | head -n 1 | sed -E 's/.*refs\/tags\/v([^"]+)".*/\1/')"
+          if [ -z "$blood_ver" ]; then
+            echo "error: could not determine pinned Blood version from package.lock" >&2
+            exit 1
+          fi
+          archive_name="blood-${blood_ver}-linux-x86_64.tar.gz"
+          base_url="https://github.com/anomalyco/blood/releases/download/v${blood_ver}"
+          archive="$RUNNER_TEMP/$archive_name"
+          sums="$RUNNER_TEMP/SHA256SUMS.txt"
+          echo "Installing Blood v${blood_ver} (linux-x86_64)..."
+          curl -fsSL "${base_url}/${archive_name}" -o "$archive"
+          curl -fsSL "${base_url}/SHA256SUMS.txt" -o "$sums"
+          expected_sha="$(awk -v fname="$archive_name" '$2 == fname { print $1; exit }' "$sums")"
+          if [ -z "$expected_sha" ]; then
+            echo "error: checksum entry for '$archive_name' not found in SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          actual_sha="$(sha256sum "$archive" | awk '{print $1}')"
+          if [ "$actual_sha" != "$expected_sha" ]; then
+            echo "error: Blood checksum mismatch (expected $expected_sha, got $actual_sha)" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          blood_bin="$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -n 1)"
+          if [ -z "$blood_bin" ]; then
+            echo "error: could not locate blood binary in archive" >&2
+            exit 1
+          fi
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+          "$blood_bin" --version
+
+      - name: Build Marrow binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood build --release -o marrow
+
+      - name: Configure site URL and base_path for Pages
+        shell: bash
+        env:
+          PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          PAGES_ORIGIN: ${{ steps.pages.outputs.origin }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          base_path = (os.environ.get("PAGES_BASE_PATH") or "").rstrip("/")
+          origin = (os.environ.get("PAGES_ORIGIN") or "https://marrow.dev").rstrip("/")
+          site_url = f"{origin}{base_path}/"
+
+          cfg_path = Path("site/marrow.toml")
+          text = cfg_path.read_text(encoding="utf-8")
+
+          # Set top-level base_path
+          text = re.sub(r'^base_path\s*=.*\n?', '', text, flags=re.M)
+          text = f'base_path = "{base_path}"\n' + text
+
+          # Update url under [site]
+          text = re.sub(
+              r'(\[site\][^\[]*?^url\s*=\s*)"[^"]*"',
+              lambda m: f'{m.group(1)}"{site_url}"',
+              text,
+              count=1,
+              flags=re.M | re.S,
+          )
+          cfg_path.write_text(text, encoding="utf-8")
+          print(f"Configured base_path={base_path!r} url={site_url!r}")
+          PY
+
+      - name: Build and verify site
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./marrow build -r site --clean --minify --strict --stats
+          ./marrow check -r site --strict
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/public
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

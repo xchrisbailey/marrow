@@ -32,7 +32,7 @@ body_class: "surface-dark"
       <p class="hero-lead">A single-binary static site generator with zero JavaScript runtime. Markdown, syntax highlighting, Mermaid diagrams, LaTeX math, responsive images, and SSE live reload — natively compiled.</p>
 
       <div class="hero-actions">
-        <a class="btn-primary" href="/docs/getting-started/">Get Started &rarr;</a>
+        <a class="btn-primary" href="{{ $site.base_path }}/docs/getting-started/">Get Started &rarr;</a>
         <a class="btn-ghost" href="#benchmarks">Read Benchmarks</a>
       </div>
 
@@ -136,7 +136,7 @@ body_class: "surface-dark"
         {{/each}}
       </div>
 
-      <p class="bench-footnote">Apple Silicon · <code>blood build --release --opt 3 --lto full</code> · 2 warmups + 9 runs · vs Zola 0.23.6 &amp; Hugo 0.172.3. Lower is better. <a href="/docs/benchmarks/">Full methodology &rarr;</a></p>
+      <p class="bench-footnote">Apple Silicon · <code>blood build --release --opt 3 --lto full</code> · 2 warmups + 9 runs · vs Zola 0.23.6 &amp; Hugo 0.172.3. Lower is better. <a href="{{ $site.base_path }}/docs/benchmarks/">Full methodology &rarr;</a></p>
     </section>
 
     <section class="split-plate" aria-labelledby="plate-cap">
@@ -214,7 +214,7 @@ math      = <span class="k">true</span>
       <p>Install the single native binary and scaffold your first project with <code>marrow init</code>.</p>
     </div>
     <div class="hero-actions">
-      <a class="btn-primary" href="/docs/getting-started/">Read the Handbook &rarr;</a>
+      <a class="btn-primary" href="{{ $site.base_path }}/docs/getting-started/">Read the Handbook &rarr;</a>
     </div>
   </div>
 </section>

@@ -1,15 +1,15 @@
 <header class="site-nav {{#if surface == 'bone'}}site-nav-bone{{#else}}site-nav-dark{{/if}}">
   <div class="site-nav-inner">
-    <a class="brand" href="/">
+    <a class="brand" href="{{ $site.base_path }}/">
       <span class="brand-mark">{{#if surface == 'bone'}}<marrow:inline src="icons/logo-light.svg" />{{#else}}<marrow:inline src="icons/logo-dark.svg" />{{/if}}</span>
       <span class="brand-word">MARROW</span>
     </a>
 
     <nav class="site-nav-links" aria-label="Primary">
-      <a href="/docs/getting-started/">Guide</a>
-      <a href="/docs/templates-and-directives/">Directives</a>
-      <a href="/docs/benchmarks/">Benchmarks</a>
-      <a href="/docs/cli/">CLI</a>
+      <a href="{{ $site.base_path }}/docs/getting-started/">Guide</a>
+      <a href="{{ $site.base_path }}/docs/templates-and-directives/">Directives</a>
+      <a href="{{ $site.base_path }}/docs/benchmarks/">Benchmarks</a>
+      <a href="{{ $site.base_path }}/docs/cli/">CLI</a>
     </nav>
 
     <div class="site-nav-meta">
