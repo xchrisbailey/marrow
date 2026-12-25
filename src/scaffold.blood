@@ -30,119 +30,32 @@ pub fn clean_site(root: str) needs { std.sys.Fs } fails { ScaffoldError } {
     }
 }
 
-pub fn init_site(dir: str) needs { std.sys.Fs } fails { ScaffoldError } {
-    let dirs = [
-        dir.clone(),
-        std.path.join(dir, "content/posts"),
-        std.path.join(dir, "layouts/posts"),
-        std.path.join(dir, "partials"),
-        std.path.join(dir, "data"),
-        std.path.join(dir, "assets/styles"),
-        std.path.join(dir, "assets/scripts"),
-    ]
-    for d in dirs {
-        try {
-            std.sys.Fs.make_dir_all(d)?
-        } catch {
-            std.sys.IoError { .. } => fail ScaffoldError { stage: "init", message: "failed to create $d" }
-        }
-    }
+@derive(Copy, Eq)
+pub enum InitTemplate {
+    Minimal
+    Blog
+    Docs
+}
 
-    let toml_src = """
-[site]
-title = "My Marrow Site"
-url = "https://example.com/"
-lang = "en"
-description = "Built with Marrow in Blood."
-
-[build]
-out_dir = "public"
-
-[[feeds]]
-path = "/posts/feed.xml"
-format = "rss"
-title = "Posts"
-section = "posts"
-"""
-
-    let layout_html = """
-<!doctype html>
-<html lang="{{ $$site.lang }}">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>{{ $$page.title }}</title>
-<marrow:style src="styles/app.css" />
-<marrow:feed-link path="/posts/feed.xml" />
-</head>
-<body>
-{{#partial src="header"}}
-<main>{{{ $$page.content }}}</main>
-<marrow:script src="scripts/app.js" />
-</body>
-</html>
-"""
-
-    let layout_single = """
-<article>
-<h1>{{ $$page.title }}</h1>
-<p><time datetime="{{ $$page.date }}">{{ $$page.date }}</time></p>
-{{{ $$page.content }}}
-</article>
-"""
-
-    let partial_header = """
-<header><a href="/">{{ $$site.title }}</a></header>
-"""
-
-    let index_hbs = """
----
-title: Home
----
-<h1>{{ $$site.title }}</h1>
-<p>{{ $$site.description }}</p>
-"""
-
-    let post_md = """
----
-title: Hello Marrow
-summary: First post built natively in Blood.
-date: 2026-12-24
----
-
-Welcome to **Marrow**!
-"""
-
-    let app_css = "body { font-family: system-ui, sans-serif; max-width: 68ch; margin: 2rem auto; padding: 0 1rem; }\n"
-    let app_js = "console.log('marrow ready');\n"
-
-    let files = [
-        (std.path.join(dir, "marrow.toml"), toml_src),
-        (std.path.join(dir, "layouts/html.hbs"), layout_html),
-        (std.path.join(dir, "layouts/posts/single.hbs"), layout_single),
-        (std.path.join(dir, "partials/header.hbs"), partial_header),
-        (std.path.join(dir, "content/index.hbs"), index_hbs),
-        (std.path.join(dir, "content/posts/hello.md"), post_md),
-        (std.path.join(dir, "assets/styles/app.css"), app_css),
-        (std.path.join(dir, "assets/scripts/app.js"), app_js),
-    ]
-
-    for pair in files {
-        let path = pair.0.clone()
-        let content = pair.1.clone()
-        try {
-            std.sys.write_text(path, content)?
-        } catch {
-            std.sys.IoError { .. } => fail ScaffoldError { stage: "init", message: "failed to write $path" }
-        }
+pub fn parse_init_template(raw: str) -> InitTemplate fails { ScaffoldError } {
+    let lc = marrow.util.ascii_lower(raw.trim())
+    if lc.is_empty() || lc == "minimal" || lc == "default" {
+        .Minimal
+    } else if lc == "blog" {
+        .Blog
+    } else if lc == "docs" || lc == "doc" {
+        .Docs
+    } else {
+        fail ScaffoldError { stage: "init", message: "unknown template '$raw' (expected minimal, blog, or docs)" }
     }
 }
 
-pub struct NewOptions {
-    pub root: str
-    pub target: str
+pub struct InitOptions {
+    pub dir: str
+    pub template: InitTemplate = .Minimal
     pub title: str = ""
     pub force: bool = false
+    pub git_init: bool = false
     pub today_override: str = ""
 }
 
@@ -162,7 +75,627 @@ priv fn humanize_slug(slug: str) -> str {
             cap_next = false
         }
     }
-    out.to_str() ?? slug.clone()
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn derive_site_title(dir: str, explicit: str) -> str {
+    let t = explicit.trim()
+    if !t.is_empty() {
+        return t
+    }
+    let norm = dir.trim()
+    while norm.ends_with("/") && norm.len() > 1u64 {
+        let v: view str = norm[0..(norm.len() - 1u64)]
+        norm = v.to_owned()
+    }
+    if norm.is_empty() || norm == "." || norm == "./" || norm == "/" {
+        return "My Marrow Site"
+    }
+    let base = marrow.util.basename_of(norm)
+    if base.is_empty() || base == "." {
+        "My Marrow Site"
+    } else {
+        humanize_slug(base)
+    }
+}
+
+priv fn check_dir_safe_for_init(dir: str, force: bool) needs { std.sys.Fs } fails { ScaffoldError } {
+    if force {
+        return
+    }
+    let exists = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    for ent in entries {
+        if !ent.name.starts_with(".") {
+            fail ScaffoldError {
+                stage: "init",
+                message: "directory '$dir' is not empty (pass --force to overwrite)",
+            }
+        }
+    }
+}
+
+priv fn write_scaffold_files(dir: str, dirs: [str], files: [(str, str)]) -> Vec<str> needs { std.sys.Fs } fails { ScaffoldError } {
+    for d in dirs {
+        try {
+            std.sys.Fs.make_dir_all(d)?
+        } catch {
+            std.sys.IoError { .. } => fail ScaffoldError { stage: "init", message: "failed to create $d" }
+        }
+    }
+    let created: Vec<str> = Vec.with_capacity(files.len())
+    for pair in files {
+        let path = pair.0.clone()
+        let content = pair.1.clone()
+        try {
+            std.sys.write_text(path, content)?
+        } catch {
+            std.sys.IoError { .. } => fail ScaffoldError { stage: "init", message: "failed to write $path" }
+        }
+        created.push(move path)
+    }
+    let _ = dir
+    created
+}
+
+priv fn init_minimal_files(dir: str, title: str, today: str) -> (Vec<str>, Vec<(str, str)>) {
+    let dirs: Vec<str> = [
+        dir.clone(),
+        std.path.join(dir, "content/posts"),
+        std.path.join(dir, "layouts/posts"),
+        std.path.join(dir, "partials"),
+        std.path.join(dir, "archetypes"),
+        std.path.join(dir, "data"),
+        std.path.join(dir, "assets/styles"),
+        std.path.join(dir, "assets/scripts"),
+    ]
+    let toml_src = """
+[site]
+title = "$title"
+url = "https://example.com/"
+lang = "en"
+description = "Built with Marrow in Blood."
+
+[build]
+out_dir = "public"
+
+[[feeds]]
+path = "/posts/feed.xml"
+format = "rss"
+title = "Posts"
+section = "posts"
+"""
+    let layout_html = """
+<!doctype html>
+<html lang="{{ $$site.lang }}">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{{ $$page.title }} — {{ $$site.title }}</title>
+<marrow:style src="styles/app.css" />
+<marrow:feed-link path="/posts/feed.xml" />
+</head>
+<body>
+{{#partial src="header"}}
+<main>{{{ $$page.content }}}</main>
+<marrow:script src="scripts/app.js" />
+</body>
+</html>
+"""
+    let layout_single = """
+<article>
+<h1>{{ $$page.title }}</h1>
+<p><time datetime="{{ $$page.date }}">{{ $$page.date }}</time></p>
+{{{ $$page.content }}}
+</article>
+"""
+    let partial_header = "<header><a href=\"/\">{{ $$site.title }}</a></header>\n"
+    let index_hbs = """
+---
+title: Home
+---
+<h1>{{ $$site.title }}</h1>
+<p>{{ $$site.description }}</p>
+<h2>Posts</h2>
+<ul>
+{{#each $$sections.posts | sort_by("date", "desc") as p}}
+  <li><a href="{{ p.path }}">{{ p.title }}</a> <time>{{ p.date }}</time></li>
+{{/each}}
+</ul>
+"""
+    let post_md = """
+---
+title: Hello Marrow
+summary: First post built natively in Blood.
+date: $today
+---
+
+Welcome to **Marrow**! Edit `content/posts/hello.md` or run `marrow new posts/my-post`.
+"""
+    let arch_posts = """
+---
+title: "{{ title }}"
+date: {{ date }}
+draft: {{ draft }}
+summary: ""
+tags: {{ tags }}
+---
+
+Write your post here.
+"""
+    let gitignore = "public/\n.marrow/\n"
+    let app_css = "body { font-family: system-ui, sans-serif; max-width: 68ch; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }\nheader { margin-bottom: 2rem; font-weight: 600; }\nheader a { text-decoration: none; color: inherit; }\ntime { color: #666; font-size: 0.9em; }\n"
+    let app_js = "console.log('marrow ready');\n"
+
+    let files: Vec<(str, str)> = [
+        (std.path.join(dir, ".gitignore"), gitignore),
+        (std.path.join(dir, "marrow.toml"), toml_src),
+        (std.path.join(dir, "layouts/html.hbs"), layout_html),
+        (std.path.join(dir, "layouts/posts/single.hbs"), layout_single),
+        (std.path.join(dir, "partials/header.hbs"), partial_header),
+        (std.path.join(dir, "archetypes/posts.md"), arch_posts),
+        (std.path.join(dir, "content/index.hbs"), index_hbs),
+        (std.path.join(dir, "content/posts/hello.md"), post_md),
+        (std.path.join(dir, "assets/styles/app.css"), app_css),
+        (std.path.join(dir, "assets/scripts/app.js"), app_js),
+    ]
+    (move dirs, move files)
+}
+
+priv fn init_blog_files(dir: str, title: str, today: str) -> (Vec<str>, Vec<(str, str)>) {
+    let dirs: Vec<str> = [
+        dir.clone(),
+        std.path.join(dir, "content/posts"),
+        std.path.join(dir, "layouts/posts"),
+        std.path.join(dir, "layouts/tags"),
+        std.path.join(dir, "partials"),
+        std.path.join(dir, "archetypes"),
+        std.path.join(dir, "data"),
+        std.path.join(dir, "assets/styles"),
+        std.path.join(dir, "assets/scripts"),
+    ]
+    let toml_src = """
+[site]
+title = "$title"
+url = "https://example.com/"
+lang = "en"
+description = "Notes, essays, and projects built with Marrow."
+
+[build]
+out_dir = "public"
+
+[markdown]
+highlight = true
+anchor_links = "right"
+
+[taxonomies]
+tags = true
+
+[[feeds]]
+path = "/posts/feed.xml"
+format = "rss"
+title = "$title"
+section = "posts"
+"""
+    let layout_html = """
+<!doctype html>
+<html lang="{{ $$site.lang }}">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{{ $$page.title }} — {{ $$site.title }}</title>
+<meta name="description" content="{{ $$page.summary }}" />
+<marrow:style src="styles/app.css" />
+<marrow:feed-link path="/posts/feed.xml" />
+</head>
+<body>
+{{#partial src="header"}}
+<main>{{{ $$page.content }}}</main>
+{{#partial src="footer"}}
+<marrow:script src="scripts/app.js" />
+</body>
+</html>
+"""
+    let layout_single = """
+<article class="post">
+  <header class="post-head">
+    <h1>{{ $$page.title }}</h1>
+    <p class="meta">
+      <time datetime="{{ $$page.date }}">{{ $$page.date }}</time>
+      {{#if $$page.reading_time > 0}} · {{ $$page.reading_time }} min read{{/if}}
+    </p>
+    {{#if $$page.tags}}
+    <p class="tags">
+      {{#each $$page.tags as t}}<a class="tag" href="/tags/{{ t }}/">#{{ t }}</a> {{/each}}
+    </p>
+    {{/if}}
+  </header>
+  {{#if $$page.toc}}
+  <nav class="toc" aria-label="Table of contents">
+    <strong>On this page</strong>
+    <ul>{{#each $$page.toc as h}}<li><a href="#{{ h.id }}">{{ h.text }}</a></li>{{/each}}</ul>
+  </nav>
+  {{/if}}
+  <div class="prose">{{{ $$page.content }}}</div>
+  <nav class="post-nav">
+    {{#if $$page.prev}}<a href="{{ $$page.prev.path }}">&larr; {{ $$page.prev.title }}</a>{{/if}}
+    {{#if $$page.next}}<a class="next" href="{{ $$page.next.path }}">{{ $$page.next.title }} &rarr;</a>{{/if}}
+  </nav>
+</article>
+"""
+    let layout_tags_list = """
+<section>
+  <h1>Tags</h1>
+  <ul class="tag-list">
+    {{#each $$terms as t}}
+    <li><a href="{{ t.path }}">#{{ t.name }}</a> <span class="muted">({{ t.count }})</span></li>
+    {{/each}}
+  </ul>
+</section>
+"""
+    let layout_tags_single = """
+<section>
+  <h1>Tag: #{{ $$term.name }}</h1>
+  <ul class="post-list">
+    {{#each $$term.pages as p}}
+    <li><a href="{{ p.path }}">{{ p.title }}</a> <time>{{ p.date }}</time></li>
+    {{/each}}
+  </ul>
+</section>
+"""
+    let partial_header = """
+<header class="site-header">
+  <a class="brand" href="/">{{ $$site.title }}</a>
+  <nav><a href="/">Home</a> <a href="/tags/">Tags</a> <a href="/posts/feed.xml">RSS</a></nav>
+</header>
+"""
+    let partial_footer = "<footer class=\"site-footer\">Built with Marrow</footer>\n"
+    let index_hbs = """
+---
+title: Home
+---
+<section class="intro">
+  <h1>{{ $$site.title }}</h1>
+  <p>{{ $$site.description }}</p>
+</section>
+<ul class="post-list">
+{{#each $$sections.posts | sort_by("date", "desc") as p}}
+  <li>
+    <a href="{{ p.path }}">{{ p.title }}</a>
+    <time datetime="{{ p.date }}">{{ p.date }}</time>
+    {{#if p.summary}}<p class="summary">{{ p.summary }}</p>{{/if}}
+  </li>
+{{/each}}
+</ul>
+"""
+    let post1 = """
+---
+title: Hello Marrow
+summary: Welcome to your new Marrow blog.
+date: $today
+tags: [marrow, welcome]
+---
+
+Welcome to your new **Marrow** blog!
+
+## Next steps
+
+- Create a post: `marrow new posts/my-first-post --tags "notes"`
+- Create a page bundle with images: `marrow new posts/photo-essay --bundle`
+- Publish a draft: `marrow publish posts/my-first-post --bump-date`
+"""
+    let post2 = """
+---
+title: Writing with Marrow
+summary: Markdown features, syntax highlighting, and tags out of the box.
+date: $today
+tags: [marrow, guide]
+---
+
+Marrow compiles Markdown natively in Blood with syntax highlighting, tables of contents, callouts, and math.
+
+## Code highlighting
+
+```rust
+fn main() {
+    println!("Hello from Marrow!");
+}
+```
+"""
+    let arch_posts = """
+---
+title: "{{ title }}"
+summary: ""
+date: {{ date }}
+draft: {{ draft }}
+tags: {{ tags }}
+---
+
+Write your post here.
+"""
+    let app_css = """
+:root { --bg: #fafaf9; --fg: #1c1917; --muted: #57534e; --accent: #b45309; --border: #e7e5e4; --code-bg: #f5f5f4; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #111110; --fg: #f5f5f4; --muted: #a8a29e; --accent: #f59e0b; --border: #292524; --code-bg: #1c1917; }
+}
+* { box-sizing: border-box; }
+body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); max-width: 72ch; margin: 0 auto; padding: 2rem 1.25rem; line-height: 1.65; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.site-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 2rem; }
+.brand { font-weight: 700; color: var(--fg); }
+.site-header nav a { margin-left: 1rem; color: var(--muted); }
+.post-list { list-style: none; padding: 0; }
+.post-list li { margin-bottom: 1.5rem; }
+.post-list time, .meta, .muted { color: var(--muted); font-size: 0.9rem; }
+.summary { margin: 0.25rem 0 0; color: var(--muted); }
+.tag { font-size: 0.85rem; margin-right: 0.4rem; }
+.toc { background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: 0.75rem 1rem; margin: 1.5rem 0; }
+.toc ul { margin: 0.5rem 0 0; padding-left: 1.25rem; }
+pre { background: var(--code-bg); padding: 1rem; border-radius: 6px; overflow-x: auto; }
+.tok-keyword { color: #9333ea; } .tok-string { color: #16a34a; } .tok-comment { color: var(--muted); }
+.post-nav { display: flex; justify-content: space-between; margin-top: 2.5rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+.post-nav .next { margin-left: auto; }
+.site-footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.85rem; }
+"""
+    let gitignore = "public/\n.marrow/\n"
+    let app_js = "console.log('marrow blog ready');\n"
+
+    let files: Vec<(str, str)> = [
+        (std.path.join(dir, ".gitignore"), gitignore),
+        (std.path.join(dir, "marrow.toml"), toml_src),
+        (std.path.join(dir, "layouts/html.hbs"), layout_html),
+        (std.path.join(dir, "layouts/posts/single.hbs"), layout_single),
+        (std.path.join(dir, "layouts/tags/list.hbs"), layout_tags_list),
+        (std.path.join(dir, "layouts/tags/single.hbs"), layout_tags_single),
+        (std.path.join(dir, "partials/header.hbs"), partial_header),
+        (std.path.join(dir, "partials/footer.hbs"), partial_footer),
+        (std.path.join(dir, "archetypes/posts.md"), arch_posts),
+        (std.path.join(dir, "content/index.hbs"), index_hbs),
+        (std.path.join(dir, "content/posts/hello.md"), post1),
+        (std.path.join(dir, "content/posts/writing-with-marrow.md"), post2),
+        (std.path.join(dir, "assets/styles/app.css"), app_css),
+        (std.path.join(dir, "assets/scripts/app.js"), app_js),
+    ]
+    (move dirs, move files)
+}
+
+priv fn init_docs_files(dir: str, title: str, today: str) -> (Vec<str>, Vec<(str, str)>) {
+    let dirs: Vec<str> = [
+        dir.clone(),
+        std.path.join(dir, "content/docs"),
+        std.path.join(dir, "layouts/docs"),
+        std.path.join(dir, "partials"),
+        std.path.join(dir, "archetypes"),
+        std.path.join(dir, "data"),
+        std.path.join(dir, "assets/styles"),
+        std.path.join(dir, "assets/scripts"),
+    ]
+    let toml_src = """
+[site]
+title = "$title"
+url = "https://example.com/"
+lang = "en"
+description = "Documentation built with Marrow."
+
+[build]
+out_dir = "public"
+
+[markdown]
+highlight = true
+anchor_links = "right"
+
+[search]
+enabled = true
+path = "/search-index.json"
+"""
+    let layout_html = """
+<!doctype html>
+<html lang="{{ $$site.lang }}">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{{ $$page.title }} — {{ $$site.title }}</title>
+<marrow:style src="styles/app.css" />
+</head>
+<body>
+<div class="docs-shell">
+  {{#partial src="sidebar"}}
+  <main class="docs-main">{{{ $$page.content }}}</main>
+</div>
+<marrow:script src="scripts/app.js" />
+</body>
+</html>
+"""
+    let layout_docs = """
+<div class="docs-article">
+  <article>
+    <h1>{{ $$page.title }}</h1>
+    {{{ $$page.content }}}
+  </article>
+  {{#if $$page.toc}}
+  <aside class="docs-toc">
+    <strong>On this page</strong>
+    <ul>{{#each $$page.toc as h}}<li><a href="#{{ h.id }}">{{ h.text }}</a></li>{{/each}}</ul>
+  </aside>
+  {{/if}}
+</div>
+"""
+    let partial_sidebar = """
+<aside class="docs-sidebar">
+  <a class="brand" href="/">{{ $$site.title }}</a>
+  <marrow:search placeholder="Search docs..." />
+  <nav>
+    <ul>
+      {{#each $$sections.docs | sort_by("params.order", "asc") as d}}
+      <li><a href="{{ d.path }}">{{ d.title }}</a></li>
+      {{/each}}
+    </ul>
+  </nav>
+</aside>
+"""
+    let index_hbs = """
+---
+title: Overview
+---
+<h1>{{ $$site.title }}</h1>
+<p>{{ $$site.description }}</p>
+<p><a class="cta" href="/docs/getting-started/">Get started &rarr;</a></p>
+"""
+    let doc1 = """
+---
+title: Getting Started
+order: 1
+date: $today
+---
+
+Welcome to **{{ $$site.title }}** documentation.
+
+## Install
+
+Start the dev server from your project root:
+
+```sh
+marrow dev --open
+```
+
+## Add a doc page
+
+```sh
+marrow new docs/deployment --publish
+```
+"""
+    let doc2 = """
+---
+title: Configuration
+order: 2
+date: $today
+---
+
+Configure your site in `marrow.toml`.
+
+## Example
+
+```toml
+[site]
+title = "$title"
+url = "https://example.com/"
+
+[markdown]
+highlight = true
+anchor_links = "right"
+```
+"""
+    let arch_docs = """
+---
+title: "{{ title }}"
+order: 10
+date: {{ date }}
+draft: {{ draft }}
+---
+
+Write documentation here.
+"""
+    let app_css = """
+:root { --bg: #ffffff; --fg: #18181b; --muted: #52525b; --accent: #2563eb; --border: #e4e4e7; --panel: #f4f4f5; }
+* { box-sizing: border-box; }
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: var(--fg); background: var(--bg); line-height: 1.6; }
+.docs-shell { display: grid; grid-template-columns: 260px 1fr; min-height: 100vh; }
+.docs-sidebar { background: var(--panel); border-right: 1px solid var(--border); padding: 1.5rem 1rem; }
+.docs-sidebar .brand { font-weight: 700; display: block; margin-bottom: 1rem; color: var(--fg); text-decoration: none; }
+.docs-sidebar nav ul { list-style: none; padding: 0; margin: 1rem 0 0; }
+.docs-sidebar nav li { margin: 0.4rem 0; }
+.docs-sidebar a { color: var(--fg); text-decoration: none; }
+.docs-main { padding: 2rem 3rem; max-width: 1000px; }
+.docs-article { display: grid; grid-template-columns: minmax(0, 1fr) 200px; gap: 2rem; }
+.docs-toc { font-size: 0.9rem; color: var(--muted); }
+.docs-toc ul { list-style: none; padding: 0; }
+pre { background: var(--panel); border: 1px solid var(--border); padding: 1rem; border-radius: 6px; overflow-x: auto; }
+.heading-anchor { margin-left: 0.35rem; color: var(--muted); text-decoration: none; opacity: 0.4; }
+.tok-keyword { color: #7c3aed; } .tok-string { color: #15803d; } .tok-comment { color: var(--muted); }
+.cta { display: inline-block; background: var(--accent); color: #fff; padding: 0.5rem 1rem; border-radius: 6px; text-decoration: none; }
+"""
+    let gitignore = "public/\n.marrow/\n"
+    let app_js = "console.log('marrow docs ready');\n"
+
+    let files: Vec<(str, str)> = [
+        (std.path.join(dir, ".gitignore"), gitignore),
+        (std.path.join(dir, "marrow.toml"), toml_src),
+        (std.path.join(dir, "layouts/html.hbs"), layout_html),
+        (std.path.join(dir, "layouts/docs/single.hbs"), layout_docs),
+        (std.path.join(dir, "partials/sidebar.hbs"), partial_sidebar),
+        (std.path.join(dir, "archetypes/docs.md"), arch_docs),
+        (std.path.join(dir, "content/index.hbs"), index_hbs),
+        (std.path.join(dir, "content/docs/getting-started.md"), doc1),
+        (std.path.join(dir, "content/docs/configuration.md"), doc2),
+        (std.path.join(dir, "assets/styles/app.css"), app_css),
+        (std.path.join(dir, "assets/scripts/app.js"), app_js),
+    ]
+    (move dirs, move files)
+}
+
+priv fn init_site_files(opts: InitOptions, today: str) -> Vec<str> needs { std.sys.Fs } fails { ScaffoldError } {
+    check_dir_safe_for_init(opts.dir, opts.force)?
+    let title = derive_site_title(opts.dir, opts.title)
+    let (dirs, files) = match opts.template {
+        .Minimal => init_minimal_files(opts.dir, title, today)
+        .Blog => init_blog_files(opts.dir, title, today)
+        .Docs => init_docs_files(opts.dir, title, today)
+    }
+    write_scaffold_files(opts.dir, dirs.view_of(), files.view_of())?
+}
+
+pub fn init_site_with_opts(opts: InitOptions) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { ScaffoldError } {
+    let today = marrow.util.today_utc_iso(opts.today_override)
+    let created = init_site_files(opts, today)?
+    if opts.git_init {
+        let cmd = std.sys.Command {
+            program: "git",
+            args: ["init"],
+            cwd: opts.dir.clone(),
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 10_000_000_000u64,
+        }
+        let ok = try {
+            let st = std.sys.Process.run_status(cmd)?
+            st.status is .Code { code: 0u8 }
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok {
+            fail ScaffoldError { stage: "init", message: "failed to run 'git init' in '${opts.dir}'" }
+        }
+    }
+    created
+}
+
+pub struct NewOptions {
+    pub root: str
+    pub target: str
+    pub title: str = ""
+    pub force: bool = false
+    pub bundle: bool = false
+    pub publish: bool = false
+    pub tags: str = ""
+    pub archetype: str = ""
+    pub today_override: str = ""
+}
+
+pub struct NewResult {
+    pub file_path: str
+    pub url_path: str
 }
 
 struct ArchetypeVars {
@@ -170,6 +703,31 @@ struct ArchetypeVars {
     slug: str
     date: str
     section: str
+    draft: str
+    tags: str
+}
+
+priv fn format_tags_yaml(raw: str) -> str {
+    let items: Vec<str> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            items.push(move t)
+        }
+    }
+    if items.is_empty() {
+        return "[]"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_str(items[i])
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 priv fn apply_archetype_vars(tpl: str, vars: ArchetypeVars) -> str {
@@ -181,12 +739,16 @@ priv fn apply_archetype_vars(tpl: str, vars: ArchetypeVars) -> str {
     s = s.replace("{{date}}", vars.date)
     s = s.replace("{{ section }}", vars.section)
     s = s.replace("{{section}}", vars.section)
+    s = s.replace("{{ draft }}", vars.draft)
+    s = s.replace("{{draft}}", vars.draft)
+    s = s.replace("{{ tags }}", vars.tags)
+    s = s.replace("{{tags}}", vars.tags)
     s
 }
 
-/// Scaffolds a new content file from `archetypes/<section>.md` (or `archetypes/default.md`
-/// or a built-in fallback), substituting `{{ title }}`, `{{ slug }}`, and `{{ date }}`.
-pub fn new_content(opts: NewOptions) -> str needs { std.sys.Fs, std.sys.Clock } fails { ScaffoldError } {
+/// Scaffolds a new content file from `archetypes/` (or built-in fallback),
+/// returning both the created filesystem path and its resolved URL path.
+pub fn new_content_detailed(opts: NewOptions) -> NewResult needs { std.sys.Fs, std.sys.Clock } fails { ScaffoldError } {
     let raw = opts.target.trim()
     while raw.starts_with("/") {
         let v: view str = raw[1..raw.len()]
@@ -200,12 +762,33 @@ pub fn new_content(opts: NewOptions) -> str needs { std.sys.Fs, std.sys.Clock } 
         fail ScaffoldError { stage: "new", message: "invalid target path '${opts.target}'" }
     }
 
-    let (rel_file, slug_src) = if raw.ends_with(".md") || raw.ends_with(".markdown") || raw.ends_with(".hbs") || raw.ends_with(".html") {
+    let has_ext = raw.ends_with(".md") || raw.ends_with(".markdown") || raw.ends_with(".hbs") || raw.ends_with(".html")
+    let (base_rel, base_slug, ext) = if has_ext {
         let base = marrow.util.basename_of(raw)
-        let (stem, _) = marrow.util.split_ext(base)
-        (raw.clone(), move stem)
+        let (stem, e) = marrow.util.split_ext(base)
+        (raw.clone(), move stem, move e)
     } else {
-        ("$raw.md", marrow.util.basename_of(raw))
+        ("$raw.md", marrow.util.basename_of(raw), "md")
+    }
+
+    let (rel_file, slug_src, url_path) = if opts.bundle && base_slug != "index" {
+        let dir_only = if has_ext {
+            let dp = marrow.util.dirname_of(base_rel)
+            if dp.is_empty() { base_slug.clone() } else { "$dp/$base_slug" }
+        } else {
+            raw.clone()
+        }
+        ("$dir_only/index.$ext", base_slug.clone(), "/$dir_only/")
+    } else {
+        let dp = marrow.util.dirname_of(base_rel)
+        let u = if base_slug == "index" {
+            if dp.is_empty() { "/" } else { "/$dp/" }
+        } else if dp.is_empty() {
+            "/$base_slug/"
+        } else {
+            "/$dp/$base_slug/"
+        }
+        (move base_rel, move base_slug, move u)
     }
 
     let dir_part = marrow.util.dirname_of(rel_file)
@@ -238,13 +821,28 @@ pub fn new_content(opts: NewOptions) -> str needs { std.sys.Fs, std.sys.Clock } 
         humanize_slug(slug_src)
     }
     let today = marrow.util.today_utc_iso(opts.today_override)
+    let draft_s = if opts.publish { "false" } else { "true" }
+    let tags_yaml = format_tags_yaml(opts.tags)
 
-    // Archetype resolution: archetypes/<section>.md -> archetypes/default.md -> built-in fallback
+    // Archetype resolution: explicit --archetype -> <section> -> default (checking target extension first, then .md)
     let archetype_tpl: str = ""
     let arch_dir = std.path.join(opts.root, "archetypes")
     let candidates: Vec<str> = []
+    let explicit_arch = opts.archetype.trim()
+    if !explicit_arch.is_empty() {
+        if ext != "md" {
+            candidates.push(std.path.join(arch_dir, "$explicit_arch.$ext"))
+        }
+        candidates.push(std.path.join(arch_dir, "$explicit_arch.md"))
+    }
     if !section.is_empty() {
+        if ext != "md" {
+            candidates.push(std.path.join(arch_dir, "$section.$ext"))
+        }
         candidates.push(std.path.join(arch_dir, "$section.md"))
+    }
+    if ext != "md" {
+        candidates.push(std.path.join(arch_dir, "default.$ext"))
     }
     candidates.push(std.path.join(arch_dir, "default.md"))
 
@@ -265,7 +863,9 @@ pub fn new_content(opts: NewOptions) -> str needs { std.sys.Fs, std.sys.Clock } 
         }
     }
     if archetype_tpl.is_empty() {
-        archetype_tpl = "---\ntitle: \"{{ title }}\"\ndate: {{ date }}\ndraft: true\nsummary: \"\"\ntags: []\n---\n\nWrite your content here.\n"
+        let has_custom_tags = tags_yaml != "[]"
+        let tags_line = if has_custom_tags { "tags: $tags_yaml\n" } else { "tags: []\n" }
+        archetype_tpl = "---\ntitle: \"{{ title }}\"\ndate: {{ date }}\ndraft: {{ draft }}\nsummary: \"\"\n$tags_line---\n\nWrite your content here.\n"
     }
 
     let vars = ArchetypeVars {
@@ -273,6 +873,8 @@ pub fn new_content(opts: NewOptions) -> str needs { std.sys.Fs, std.sys.Clock } 
         slug: move slug_src,
         date: move today,
         section: move section,
+        draft: move draft_s,
+        tags: move tags_yaml,
     }
     let rendered = apply_archetype_vars(archetype_tpl, vars)
     let parent = marrow.util.dirname_of(out_path)
@@ -288,5 +890,114 @@ pub fn new_content(opts: NewOptions) -> str needs { std.sys.Fs, std.sys.Clock } 
     } catch {
         std.sys.IoError { .. } => fail ScaffoldError { stage: "new", message: "failed to write '$out_path'" }
     }
-    out_path
+    NewResult {
+        file_path: move out_path,
+        url_path: move url_path,
+    }
+}
+
+pub struct PublishOptions {
+    pub root: str
+    pub target: str
+    pub unpublish: bool = false
+    pub bump_date: bool = false
+    pub today_override: str = ""
+}
+
+priv fn resolve_content_target(root: str, target: str) -> str needs { std.sys.Fs } fails { ScaffoldError } {
+    let raw = target.trim()
+    if raw.is_empty() || raw.contains("..") {
+        fail ScaffoldError { stage: "publish", message: "invalid target path '$target'" }
+    }
+    let content_dir = std.path.join(root, "content")
+    let candidates = [
+        raw.clone(),
+        std.path.join(content_dir, raw),
+        std.path.join(content_dir, "$raw.md"),
+        std.path.join(content_dir, "$raw/index.md"),
+    ]
+    for cand in candidates {
+        let ok = try {
+            std.sys.Fs.exists(cand)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            return cand.clone()
+        }
+    }
+    fail ScaffoldError { stage: "publish", message: "could not find content file for '$target'" }
+}
+
+priv fn update_frontmatter_key(lines: [str], key: str, value: str) -> Vec<str> {
+    let prefix = "$key:"
+    let replaced = false
+    let out: Vec<str> = Vec.with_capacity(lines.len() + 1u64)
+    for line in lines {
+        let trimmed = line.trim_start()
+        if !replaced && trimmed.starts_with(prefix) {
+            out.push("$key: $value")
+            replaced = true
+        } else {
+            out.push(line.clone())
+        }
+    }
+    if !replaced {
+        out.push("$key: $value")
+    }
+    out
+}
+
+/// Flips `draft: true` -> `draft: false` (or back with `unpublish = true`) and optionally
+/// updates `date:` to today while preserving the Markdown/HTML body verbatim.
+pub fn publish_content(opts: PublishOptions) -> str needs { std.sys.Fs, std.sys.Clock } fails { ScaffoldError } {
+    let path = resolve_content_target(opts.root, opts.target)?
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ScaffoldError { stage: "publish", message: "failed to read '$path'" }
+        std.Malformed { .. } => fail ScaffoldError { stage: "publish", message: "file '$path' is not valid UTF-8" }
+    }
+
+    let draft_val = if opts.unpublish { "true" } else { "false" }
+    let today = if opts.bump_date { marrow.util.today_utc_iso(opts.today_override) } else { "" }
+
+    if !text.starts_with("---\n") && !text.starts_with("---\r\n") {
+        fail ScaffoldError { stage: "publish", message: "'$path' has no YAML frontmatter block" }
+    }
+    let fm_start = if text.starts_with("---\r\n") { 5u64 } else { 4u64 }
+    let close_opt: Option<u64> = try {
+        .Some(text.find_from("\n---", fm_start)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    let .Some(close_at) = close_opt else {
+        fail ScaffoldError { stage: "publish", message: "unclosed YAML frontmatter block in '$path'" }
+    }
+
+    let fm_v: view str = text[fm_start..close_at]
+    let rest_v: view str = text[close_at..text.len()]
+    let fm_str = fm_v.to_owned()
+    let raw_lines = fm_str.lines()
+    let updated = update_frontmatter_key(raw_lines.view_of(), "draft", draft_val)
+    if opts.bump_date && !today.is_empty() {
+        updated = update_frontmatter_key(updated.view_of(), "date", today)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(text.len() + 32u64)
+    out.push_str(if text.starts_with("---\r\n") { "---\r\n" } else { "---\n" })
+    for i in 0u64..updated.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        out.push_str(updated[i])
+    }
+    out.push_str(rest_v)
+
+    try {
+        marrow.util.write_fast_bytes(path, out.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail ScaffoldError { stage: "publish", message: "failed to write '$path'" }
+    }
+    path
 }
