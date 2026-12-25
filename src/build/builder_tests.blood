@@ -1172,3 +1172,41 @@ test "phase 2: gated markdown disk cache skips plain posts and caches expensive 
         assert entries2.len() == 1u64
     }
 }
+
+test "phase 4: demand-driven related, collections, and index-based taxonomies preserve exact output" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/p4/content/posts")?
+        std.sys.Fs.make_dir_all("/p4/layouts/posts")?
+        std.sys.Fs.make_dir_all("/p4/layouts/tags")?
+        std.sys.write_text("/p4/marrow.toml", """
+[site]
+title = "Phase4"
+url = "https://p4.test/"
+
+[taxonomies]
+tags = true
+""")?
+        std.sys.write_text("/p4/layouts/html.hbs", "<!doctype html><html><body>{{{ $$page.content }}}</body></html>")?
+        std.sys.write_text("/p4/layouts/tags/list.hbs", "<h1>{{ $$taxonomy.name }}</h1><ul>{{#each $$terms as t}}<li><a href=\"{{ t.path }}\">{{ t.name }} ({{ t.count }})</a></li>{{/each}}</ul>")?
+        std.sys.write_text("/p4/layouts/tags/single.hbs", "<h1>{{ $$term.name }}</h1><ul>{{#each $$term.pages as p}}<li>{{ p.title }}</li>{{/each}}</ul>")?
+        std.sys.write_text("/p4/layouts/posts/single.hbs", "<article>{{{ $$page.content }}}{{#if $$page.related}}<aside>{{#each $$page.related as r}}<span>{{ r.title }}</span>{{/each}}</aside>{{/if}}</article>")?
+        std.sys.write_text("/p4/content/posts/a.md", "---\ntitle: Post A\ndate: 2026-12-01\ntags: [rust, ssg]\n---\nAlpha")?
+        std.sys.write_text("/p4/content/posts/b.md", "---\ntitle: Post B\ndate: 2026-12-02\ntags: [rust]\n---\nBeta")?
+        std.sys.write_text("/p4/content/posts/c.md", "---\ntitle: Post C\ndate: 2026-12-03\ntags: [ssg]\n---\nGamma")?
+
+        let rep = build_site(BuildOptions { root: "/p4", today_override: "2026-12-25" })?
+        assert rep.pages_rendered == 6u64 // 3 posts + /tags/ + /tags/rust/ + /tags/ssg/
+
+        let tag_list = std.sys.Fs.read_text("/p4/public/tags/index.html")?
+        assert tag_list.contains("<h1>tags</h1>")
+        assert tag_list.contains("<a href=\"/tags/rust/\">rust (2)</a>")
+        assert tag_list.contains("<a href=\"/tags/ssg/\">ssg (2)</a>")
+
+        let tag_rust = std.sys.Fs.read_text("/p4/public/tags/rust/index.html")?
+        assert tag_rust.contains("<li>Post B</li><li>Post A</li>")
+
+        let post_a = std.sys.Fs.read_text("/p4/public/posts/a/index.html")?
+        assert post_a.contains("<span>Post C</span>")
+        assert post_a.contains("<span>Post B</span>")
+    }
+}
