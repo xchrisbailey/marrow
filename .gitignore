@@ -3,6 +3,8 @@
 marrow
 fixtures/workshop/public/
 fixtures/workshop/.marrow/
+site/public/
+site/.marrow/
 *.o
 *.dSYM/
 .DS_Store

@@ -1,0 +1,113 @@
+[[workloads]]
+name = "100 Posts (cold)"
+throughput = "7,706 p/s"
+marrow_ms = "13.0 ms"
+zola_ms = "22.1 ms"
+hugo_ms = "57.9 ms"
+marrow_rss = "8.6 MB"
+zola_rss = "18.9 MB"
+hugo_rss = "72.1 MB"
+time_marrow_pct = 4
+time_zola_pct = 7
+time_hugo_pct = 18
+rss_marrow_pct = 5
+rss_zola_pct = 10
+rss_hugo_pct = 38
+note_time = "4.5x faster vs Hugo"
+note_rss = "8.4x less RAM vs Hugo"
+has_zola = true
+
+[[workloads]]
+name = "500 Posts (cold)"
+throughput = "14,309 p/s"
+marrow_ms = "34.9 ms"
+zola_ms = "48.2 ms"
+hugo_ms = "92.5 ms"
+marrow_rss = "10.8 MB"
+zola_rss = "27.0 MB"
+hugo_rss = "83.5 MB"
+time_marrow_pct = 11
+time_zola_pct = 15
+time_hugo_pct = 29
+rss_marrow_pct = 6
+rss_zola_pct = 14
+rss_hugo_pct = 44
+note_time = "2.7x faster vs Hugo"
+note_rss = "7.7x less RAM vs Hugo"
+has_zola = true
+
+[[workloads]]
+name = "1,000 Posts (cold)"
+throughput = "15,341 p/s"
+marrow_ms = "65.2 ms"
+zola_ms = "87.8 ms"
+hugo_ms = "140.8 ms"
+marrow_rss = "13.2 MB"
+zola_rss = "36.2 MB"
+hugo_rss = "97.2 MB"
+time_marrow_pct = 21
+time_zola_pct = 28
+time_hugo_pct = 45
+rss_marrow_pct = 7
+rss_zola_pct = 19
+rss_hugo_pct = 51
+note_time = "2.2x faster vs Hugo"
+note_rss = "7.4x less RAM vs Hugo"
+has_zola = true
+
+[[workloads]]
+name = "2,500 Posts (cold)"
+throughput = "13,068 p/s"
+marrow_ms = "191.3 ms"
+zola_ms = "222.8 ms"
+hugo_ms = "313.9 ms"
+marrow_rss = "24.3 MB"
+zola_rss = "60.8 MB"
+hugo_rss = "138.6 MB"
+time_marrow_pct = 61
+time_zola_pct = 71
+time_hugo_pct = 100
+rss_marrow_pct = 13
+rss_zola_pct = 32
+rss_hugo_pct = 73
+note_time = "1.6x faster vs Hugo"
+note_rss = "5.7x less RAM vs Hugo"
+has_zola = true
+
+[[workloads]]
+name = "Rich Blog 500"
+throughput = "9,669 p/s"
+marrow_ms = "51.7 ms"
+zola_ms = "66.3 ms"
+hugo_ms = "150.6 ms"
+marrow_rss = "27.7 MB"
+zola_rss = "28.9 MB"
+hugo_rss = "189.8 MB"
+time_marrow_pct = 16
+time_zola_pct = 21
+time_hugo_pct = 48
+rss_marrow_pct = 15
+rss_zola_pct = 15
+rss_hugo_pct = 100
+note_time = "2.9x faster vs Hugo"
+note_rss = "6.9x less RAM vs Hugo"
+has_zola = true
+
+[[workloads]]
+name = "Incremental 1,000 (1 edit)"
+throughput = "dep graph"
+marrow_ms = "18.0 ms"
+zola_ms = "—"
+hugo_ms = "118.7 ms"
+marrow_rss = "14.8 MB"
+zola_rss = "—"
+hugo_rss = "98.2 MB"
+time_marrow_pct = 6
+time_zola_pct = 0
+time_hugo_pct = 38
+rss_marrow_pct = 8
+rss_zola_pct = 0
+rss_hugo_pct = 52
+note_time = "6.6x faster vs Hugo"
+note_rss = "6.6x less RAM vs Hugo"
+has_zola = false

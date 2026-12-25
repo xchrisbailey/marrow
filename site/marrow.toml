@@ -1,0 +1,56 @@
+[site]
+title = "Marrow"
+url = "https://marrow.dev/"
+lang = "en"
+description = "Born in Blood. Built for raw speed. A fast, single-binary static site generator with zero JavaScript runtime."
+version = "0.3.0"
+repo = "https://github.com/xchrisbailey/marrow"
+blood_url = "https://blood-lang.org"
+install_cmd = "curl -fsSL https://raw.githubusercontent.com/xchrisbailey/marrow/main/install.sh | sh"
+
+[build]
+out_dir = "public"
+minify = false
+drafts = false
+
+[markdown]
+heading_ids = true
+unsafe_html = true
+highlight = true
+mermaid = true
+math = true
+anchor_links = "right"
+
+[images]
+widths = [640, 1200]
+formats = ["webp", "original"]
+jpeg_quality = 84
+webp_quality = 82
+encoder = "native"
+
+[collections.docs]
+required = ["title", "order"]
+[collections.docs.fields]
+title = "string"
+order = "int"
+summary = "string?"
+chapter = "string?"
+prev_path = "string?"
+prev_title = "string?"
+next_path = "string?"
+next_title = "string?"
+
+[search]
+enabled = true
+path = "/search-index.json"
+excerpt_len = 240
+
+[sitemap]
+enabled = true
+path = "/sitemap.xml"
+
+[robots]
+enabled = true
+sitemap = true
+allow = ["/"]
+disallow = []
