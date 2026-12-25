@@ -1,5 +1,62 @@
 namespace marrow.markdown
 
+pub const MD_CACHE_SIZE_THRESHOLD: u64 = 32768u64
+
+priv fn has_math_candidate(body: str) -> bool {
+    if !body.contains("$") {
+        return false
+    }
+    let n = body.len()
+    let i = 0u64
+    while i < n {
+        if body.byte(i) == '$' {
+            let escaped = i > 0u64 && body.byte(i - 1u64) == '\\'
+            if !escaped {
+                if i + 1u64 < n && body.byte(i + 1u64) == '$' {
+                    return true
+                }
+                if i + 2u64 < n {
+                    let next_b = body.byte(i + 1u64)
+                    let is_currency_or_space = next_b == ' ' || next_b == '\t' || next_b == '\n' || next_b == '\r' || (next_b >= '0' && next_b <= '9')
+                    if !is_currency_or_space {
+                        let j = i + 1u64
+                        while j < n && body.byte(j) != '\n' {
+                            if body.byte(j) == '$' && body.byte(j - 1u64) != '\\' {
+                                let prev_b = body.byte(j - 1u64)
+                                if prev_b != ' ' && prev_b != '\t' {
+                                    return true
+                                }
+                                break
+                            }
+                            j += 1u64
+                        }
+                        i = j
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Only persist per-page Markdown disk cache entries for genuinely expensive documents
+/// (mermaid diagrams, LaTeX math when enabled, or bodies >= 32 KB).
+/// Plain Markdown + native syntax highlighting renders faster in parallel than disk cache I/O.
+pub fn should_disk_cache(body: str, opts: MarkdownOptions) -> bool {
+    if body.len() >= MD_CACHE_SIZE_THRESHOLD {
+        return true
+    }
+    if opts.mermaid && (body.contains("```mermaid") || body.contains("```MERMAID")) {
+        return true
+    }
+    if opts.math && has_math_candidate(body) {
+        return true
+    }
+    false
+}
+
 priv fn serialize_md_cache(res: MarkdownResult) -> str {
     let meta = marrow.value.empty_obj()
     meta.set("wc", marrow.value.from_int(res.word_count.to_i64()))
@@ -92,10 +149,10 @@ pub fn save_md_cache(cache_dir: str, body_hash: str, opts: MarkdownOptions, res:
     let opt_key = options_hash(opts)
     let cache_path = std.path.join(md_dir, "$body_hash-$opt_key.cache")
     let serialized = serialize_md_cache(res)
-    let bytes = std.bytes.of_str(serialized)
+    let raw: [u8] = serialized
     let _ = try {
         std.sys.Fs.make_dir_all(md_dir)?
-        marrow.util.write_fast_bytes(cache_path, bytes.view_of())?
+        marrow.util.write_fast_bytes(cache_path, raw)?
         true
     } catch {
         std.sys.IoError { .. } => false
