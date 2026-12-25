@@ -666,12 +666,12 @@ pub fn link_translations(mut pages: Vec<PageEntry>, i18n: marrow.config.I18nConf
 priv fn page_link_to_value(link: Option<PageLink>) -> marrow.value.Value {
     match link {
         .Some(l) => {
-            let entries: Vec<marrow.value.Entry> = []
-            marrow.value.entries_set(mut entries, "title", marrow.value.from_str(l.title.clone()))
-            marrow.value.entries_set(mut entries, "path", marrow.value.from_str(l.path.clone()))
-            marrow.value.entries_set(mut entries, "url", marrow.value.from_str(l.url.clone()))
-            marrow.value.entries_set(mut entries, "date", marrow.value.from_str(l.date.clone()))
-            marrow.value.entries_set(mut entries, "slug", marrow.value.from_str(l.slug.clone()))
+            let entries: Vec<marrow.value.Entry> = Vec.with_capacity(5u64)
+            entries.push(marrow.value.Entry { key: "title", value: marrow.value.from_str(l.title.clone()) })
+            entries.push(marrow.value.Entry { key: "path", value: marrow.value.from_str(l.path.clone()) })
+            entries.push(marrow.value.Entry { key: "url", value: marrow.value.from_str(l.url.clone()) })
+            entries.push(marrow.value.Entry { key: "date", value: marrow.value.from_str(l.date.clone()) })
+            entries.push(marrow.value.Entry { key: "slug", value: marrow.value.from_str(l.slug.clone()) })
             marrow.value.from_obj(move entries)
         }
         .None => marrow.value.null()
@@ -769,57 +769,63 @@ pub fn permalink_to_paths(site_url: str, raw_perm: str) -> (str, str, str) {
 
 pub fn page_to_value(p: PageEntry, content_html: str) -> marrow.value.Value {
     let eff_summary = if !p.summary.is_empty() { p.summary.clone() } else { p.excerpt.clone() }
-    let entries: Vec<marrow.value.Entry> = []
-    marrow.value.entries_set(mut entries, "title", marrow.value.from_str(p.title.clone()))
-    marrow.value.entries_set(mut entries, "summary", marrow.value.from_str(eff_summary.clone()))
-    marrow.value.entries_set(mut entries, "description", marrow.value.from_str(move eff_summary))
-    marrow.value.entries_set(mut entries, "excerpt", marrow.value.from_str(p.excerpt.clone()))
-    marrow.value.entries_set(mut entries, "date", marrow.value.from_str(p.date.clone()))
-    marrow.value.entries_set(mut entries, "draft", marrow.value.from_bool(p.draft))
-    marrow.value.entries_set(mut entries, "path", marrow.value.from_str(p.url_path.clone()))
-    marrow.value.entries_set(mut entries, "url", marrow.value.from_str(p.url.clone()))
-    marrow.value.entries_set(mut entries, "section", marrow.value.from_str(p.section.clone()))
-    marrow.value.entries_set(mut entries, "slug", marrow.value.from_str(p.slug.clone()))
-    marrow.value.entries_set(mut entries, "content", marrow.value.from_str(content_html.clone()))
-    marrow.value.entries_set(mut entries, "toc", marrow.markdown.toc_to_value(p.toc.view_of()))
-    marrow.value.entries_set(mut entries, "word_count", marrow.value.from_int(p.word_count.to_i64()))
-    marrow.value.entries_set(mut entries, "reading_time", marrow.value.from_int(p.reading_time.to_i64()))
-    marrow.value.entries_set(mut entries, "prev", page_link_to_value(p.prev))
-    marrow.value.entries_set(mut entries, "next", page_link_to_value(p.next))
-    marrow.value.entries_set(mut entries, "series_name", marrow.value.from_str(p.series_name.clone()))
-    marrow.value.entries_set(mut entries, "series_prev", page_link_to_value(p.series_prev))
-    marrow.value.entries_set(mut entries, "series_next", page_link_to_value(p.series_next))
-
-    let s_items: Vec<marrow.value.Value> = Vec.with_capacity(p.series_items.len())
-    for si in p.series_items {
-        s_items.push(page_link_to_value(.Some(si.clone())))
+    let entries: Vec<marrow.value.Entry> = Vec.with_capacity(24u64)
+    entries.push(marrow.value.Entry { key: "title", value: marrow.value.from_str(p.title.clone()) })
+    entries.push(marrow.value.Entry { key: "summary", value: marrow.value.from_str(eff_summary.clone()) })
+    entries.push(marrow.value.Entry { key: "description", value: marrow.value.from_str(move eff_summary) })
+    entries.push(marrow.value.Entry { key: "excerpt", value: marrow.value.from_str(p.excerpt.clone()) })
+    entries.push(marrow.value.Entry { key: "date", value: marrow.value.from_str(p.date.clone()) })
+    entries.push(marrow.value.Entry { key: "draft", value: marrow.value.from_bool(p.draft) })
+    entries.push(marrow.value.Entry { key: "path", value: marrow.value.from_str(p.url_path.clone()) })
+    entries.push(marrow.value.Entry { key: "url", value: marrow.value.from_str(p.url.clone()) })
+    entries.push(marrow.value.Entry { key: "section", value: marrow.value.from_str(p.section.clone()) })
+    entries.push(marrow.value.Entry { key: "slug", value: marrow.value.from_str(p.slug.clone()) })
+    entries.push(marrow.value.Entry { key: "content", value: marrow.value.from_str(content_html.clone()) })
+    entries.push(marrow.value.Entry { key: "toc", value: marrow.markdown.toc_to_value(p.toc.view_of()) })
+    entries.push(marrow.value.Entry { key: "word_count", value: marrow.value.from_int(p.word_count.to_i64()) })
+    entries.push(marrow.value.Entry { key: "reading_time", value: marrow.value.from_int(p.reading_time.to_i64()) })
+    entries.push(marrow.value.Entry { key: "prev", value: page_link_to_value(p.prev) })
+    entries.push(marrow.value.Entry { key: "next", value: page_link_to_value(p.next) })
+    if !p.series_name.is_empty() {
+        entries.push(marrow.value.Entry { key: "series_name", value: marrow.value.from_str(p.series_name.clone()) })
+        entries.push(marrow.value.Entry { key: "series_prev", value: page_link_to_value(p.series_prev) })
+        entries.push(marrow.value.Entry { key: "series_next", value: page_link_to_value(p.series_next) })
+        let s_items: Vec<marrow.value.Value> = Vec.with_capacity(p.series_items.len())
+        for si in p.series_items {
+            s_items.push(page_link_to_value(.Some(si.clone())))
+        }
+        entries.push(marrow.value.Entry { key: "series_items", value: marrow.value.from_list(move s_items) })
     }
-    marrow.value.entries_set(mut entries, "series_items", marrow.value.from_list(move s_items))
-
-    let rel_items: Vec<marrow.value.Value> = Vec.with_capacity(p.related.len())
-    for ri in p.related {
-        rel_items.push(page_link_to_value(.Some(ri.clone())))
+    if !p.related.is_empty() {
+        let rel_items: Vec<marrow.value.Value> = Vec.with_capacity(p.related.len())
+        for ri in p.related {
+            rel_items.push(page_link_to_value(.Some(ri.clone())))
+        }
+        entries.push(marrow.value.Entry { key: "related", value: marrow.value.from_list(move rel_items) })
     }
-    marrow.value.entries_set(mut entries, "related", marrow.value.from_list(move rel_items))
-    marrow.value.entries_set(mut entries, "lang", marrow.value.from_str(p.lang.clone()))
-    let trans_items: Vec<marrow.value.Value> = Vec.with_capacity(p.translations.len())
-    for tr in p.translations {
-        let te: Vec<marrow.value.Entry> = []
-        marrow.value.entries_set(mut te, "lang", marrow.value.from_str(tr.lang.clone()))
-        marrow.value.entries_set(mut te, "title", marrow.value.from_str(tr.title.clone()))
-        marrow.value.entries_set(mut te, "path", marrow.value.from_str(tr.path.clone()))
-        marrow.value.entries_set(mut te, "url", marrow.value.from_str(tr.url.clone()))
-        marrow.value.entries_set(mut te, "is_default", marrow.value.from_bool(tr.is_default))
-        trans_items.push(marrow.value.from_obj(move te))
+    if !p.lang.is_empty() {
+        entries.push(marrow.value.Entry { key: "lang", value: marrow.value.from_str(p.lang.clone()) })
     }
-    marrow.value.entries_set(mut entries, "translations", marrow.value.from_list(move trans_items))
+    if !p.translations.is_empty() {
+        let trans_items: Vec<marrow.value.Value> = Vec.with_capacity(p.translations.len())
+        for tr in p.translations {
+            let te: Vec<marrow.value.Entry> = Vec.with_capacity(5u64)
+            te.push(marrow.value.Entry { key: "lang", value: marrow.value.from_str(tr.lang.clone()) })
+            te.push(marrow.value.Entry { key: "title", value: marrow.value.from_str(tr.title.clone()) })
+            te.push(marrow.value.Entry { key: "path", value: marrow.value.from_str(tr.path.clone()) })
+            te.push(marrow.value.Entry { key: "url", value: marrow.value.from_str(tr.url.clone()) })
+            te.push(marrow.value.Entry { key: "is_default", value: marrow.value.from_bool(tr.is_default) })
+            trans_items.push(marrow.value.from_obj(move te))
+        }
+        entries.push(marrow.value.Entry { key: "translations", value: marrow.value.from_list(move trans_items) })
+    }
 
-    let tag_vals: Vec<marrow.value.Value> = []
+    let tag_vals: Vec<marrow.value.Value> = Vec.with_capacity(p.tags.len())
     for t in p.tags {
         tag_vals.push(marrow.value.from_str(t.clone()))
     }
-    marrow.value.entries_set(mut entries, "tags", marrow.value.from_list(move tag_vals))
-    marrow.value.entries_set(mut entries, "params", p.params.clone())
+    entries.push(marrow.value.Entry { key: "tags", value: marrow.value.from_list(move tag_vals) })
+    entries.push(marrow.value.Entry { key: "params", value: p.params.clone() })
     marrow.value.from_obj(move entries)
 }
 
