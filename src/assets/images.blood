@@ -52,12 +52,12 @@ priv fn compute_target_widths(requested: [u32], orig_w: u32) -> Vec<u32> {
     let filtered: Vec<u32> = []
     for w in requested {
         if w > 0u32 && w <= orig_w {
-            let dup = false
-            for ex in filtered {
+            let dup = for ex in filtered {
                 if ex == w {
-                    dup = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !dup {
                 filtered.push(w)
@@ -144,6 +144,8 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
     let orig_h = 0u32
     let orig_ext: str = ""
     let decoded_source: Option<image.Image> = .None
+    let variant_hashes: Map<str, str> = Map.new()
+    let meta_dirty = false
 
     let cached_meta_opt: Option<str> = try {
         if std.sys.Fs.exists(meta_path)? {
@@ -158,15 +160,32 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
 
     let meta_loaded = false
     if cached_meta_opt is .Some(ms) {
-        let parts = ms.trim().split("|")
-        if parts.len() == 3u64 {
-            let w_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[0])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
-            let h_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[1])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
-            if w_opt is .Some(wv) && h_opt is .Some(hv) && wv > 0u64 && hv > 0u64 {
-                orig_w = wv.to_u32()
-                orig_h = hv.to_u32()
-                orig_ext = parts[2].clone()
-                meta_loaded = true
+        let lines = ms.lines()
+        if !lines.is_empty() {
+            let hdr_parts = lines[0].trim().split("|")
+            let off = if hdr_parts.len() == 4u64 && hdr_parts[0] == "v2" { 1u64 } else { 0u64 }
+            if hdr_parts.len() == off + 3u64 {
+                let w_opt: Option<u64> = try { .Some(std.num.parse_u64(hdr_parts[off])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                let h_opt: Option<u64> = try { .Some(std.num.parse_u64(hdr_parts[off + 1u64])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                if w_opt is .Some(wv) && h_opt is .Some(hv) && wv > 0u64 && hv > 0u64 {
+                    orig_w = wv.to_u32()
+                    orig_h = hv.to_u32()
+                    orig_ext = hdr_parts[off + 2u64].clone()
+                    meta_loaded = true
+                    if off == 0u64 {
+                        meta_dirty = true
+                    }
+                    for li in 1u64..lines.len() {
+                        let ln = lines[li].trim()
+                        if ln.starts_with("v|") {
+                            let vp = ln.split("|")
+                            if vp.len() == 5u64 {
+                                let vk = "${vp[1]}|${vp[2]}|${vp[3]}"
+                                variant_hashes.insert(move vk, vp[4].clone())
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -182,15 +201,7 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
         orig_h = hdr.h
         orig_ext = format_to_ext(hdr.format)
         decoded_source = .Some(image.Image { w: orig_w, h: orig_h, pixels: move pixels })
-        let meta_text = "$orig_w|$orig_h|$orig_ext"
-        let meta_bytes = std.bytes.of_str(meta_text)
-        let _ = try {
-            std.sys.Fs.make_dir_all(img_cache_dir)?
-            write_fast_bytes(meta_path, meta_bytes.view_of())?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
+        meta_dirty = true
     }
 
     let req_widths = if !widths_override.is_empty() { widths_override } else { reg.default_widths.clone() }
@@ -200,12 +211,12 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
     let norm_formats: Vec<str> = []
     for rf in req_formats {
         let nf = normalize_format(rf, orig_ext)
-        let dup = false
-        for ex in norm_formats {
+        let dup = for ex in norm_formats {
             if ex == nf {
-                dup = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !dup {
             norm_formats.push(move nf)
@@ -217,6 +228,7 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
 
     let base = basename_of(src_rel)
     let (stem, _) = split_ext(base)
+    let q_key = "q${reg.jpeg_quality}"
 
     let variants: Vec<ImageVariant> = []
     // Cache resized images per width across formats so we only resample once per width
@@ -227,7 +239,39 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
         let resized_opt: Option<image.Image> = .None
 
         for fmt in norm_formats {
-            let cache_name = "$source_hash-$tw-q${reg.jpeg_quality}.$fmt"
+            let vkey = "$tw|$fmt|$q_key"
+            // Fast path: if .meta knows the vhash AND the hashed file already exists in out_dir,
+            // skip reading cached variant bytes off disk and skip re-hashing completely.
+            let fast_vhash_opt: Option<str> = match variant_hashes.get_view(vkey) {
+                .Some(vh) => {
+                    let cand_rel = "$stem-$tw.$vh.$fmt"
+                    let cand_full = std.path.join(reg.out_dir, cand_rel)
+                    let out_exists = try { std.sys.Fs.exists(cand_full)? } catch { std.sys.IoError { .. } => false }
+                    if out_exists {
+                        .Some(vh.to_owned())
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+
+            if fast_vhash_opt is .Some(vhash) {
+                reg.cache_hits += 1u64
+                let out_rel = "$stem-$tw.$vhash.$fmt"
+                reg.outputs.insert(out_rel.clone())
+                variants.push(ImageVariant {
+                    width: tw,
+                    height: th,
+                    format: fmt.clone(),
+                    mime: ext_to_mime(fmt),
+                    url: "/$out_rel",
+                    out_rel: move out_rel,
+                })
+                continue
+            }
+
+            let cache_name = "$source_hash-$tw-$q_key.$fmt"
             let cache_path = std.path.join(img_cache_dir, cache_name)
             let encoded_opt: Option<Vec<u8>> = try {
                 if std.sys.Fs.exists(cache_path)? {
@@ -287,6 +331,10 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
             }
 
             let vhash = hash_bytes_hex8(encoded.view_of())
+            if match variant_hashes.get_view(vkey) { .Some(old_vh) => old_vh != vhash, .None => true } {
+                variant_hashes.insert(move vkey, vhash.clone())
+                meta_dirty = true
+            }
             let out_rel = "$stem-$tw.$vhash.$fmt"
             write_hashed_output_if_missing(reg.out_dir, out_rel, encoded.view_of())?
             reg.outputs.insert(out_rel.clone())
@@ -299,6 +347,33 @@ pub fn process_image(mut reg: AssetRegistry, src_rel: str, widths_override: Vec<
                 url: "/$out_rel",
                 out_rel: move out_rel,
             })
+        }
+    }
+
+    if meta_dirty {
+        let mb = std.bytes.Bytes.new()
+        mb.push_str("v2|")
+        mb.push_u64(orig_w.to_u64())
+        mb.push_byte('|')
+        mb.push_u64(orig_h.to_u64())
+        mb.push_byte('|')
+        mb.push_str(orig_ext)
+        mb.push_byte('\n')
+        for vk in variant_hashes.keys_view() {
+            if variant_hashes.get_view(vk) is .Some(vh) {
+                mb.push_str("v|")
+                mb.push_str(vk)
+                mb.push_byte('|')
+                mb.push_str(vh)
+                mb.push_byte('\n')
+            }
+        }
+        let _ = try {
+            std.sys.Fs.make_dir_all(img_cache_dir)?
+            write_fast_bytes(meta_path, mb.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
         }
     }
 
@@ -351,12 +426,12 @@ pub fn render_picture_html(proc: ProcessedImage, attrs: [marrow.directives.Attr]
     // Collect distinct formats in order; last non-webp format (or original) is the <img> fallback
     let fmts: Vec<str> = []
     for v in proc.variants {
-        let seen = false
-        for f in fmts {
+        let seen = for f in fmts {
             if f == v.format {
-                seen = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !seen {
             fmts.push(v.format.clone())
@@ -364,12 +439,12 @@ pub fn render_picture_html(proc: ProcessedImage, attrs: [marrow.directives.Attr]
     }
 
     let fallback_fmt = proc.orig_format.clone()
-    let has_orig = false
-    for f in fmts {
+    let has_orig = for f in fmts {
         if f == fallback_fmt {
-            has_orig = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !has_orig && !fmts.is_empty() {
         fallback_fmt = fmts[fmts.len() - 1u64].clone()

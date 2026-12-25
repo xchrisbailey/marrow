@@ -12,6 +12,8 @@ test "load_store and resolve_chain follow hierarchical layout rules" {
         let store = load_store("/site")?
         assert store.layouts.len() == 3u64
         assert store.partials.len() == 1u64
+        assert store.parsed_layouts.len() == 3u64
+        assert store.parsed_partials.len() == 1u64
 
         // Post in musings -> musings/single then html
         let post = marrow.router.PageEntry {

@@ -161,21 +161,91 @@ pub fn Value.get(v: Value, key: str) -> Option<Value> {
     }
 }
 
-pub fn Value.get_path(v: Value, path: str) -> Option<Value> {
+pub fn Value.get_path_view(v: Value, path: str) -> Option<view Value> from { v } {
     if path.is_empty() {
-        return .Some(v.clone())
+        return .Some(v)
     }
-    let parts = path.split(".")
-    let cur = v.clone()
-    for part in parts {
-        match cur.get(part) {
+    let n = path.len()
+    let start = 0u64
+    let cur: view Value = v
+    while start <= n {
+        let dot_opt: Option<u64> = try {
+            .Some(path.find_from(".", start)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let end = match dot_opt {
+            .Some(at) => at
+            .None => n
+        }
+        let seg: view str = path[start..end]
+        match cur.get_view(seg) {
             .Some(next) => {
-                cur = move next
+                cur = next
             }
             .None => return .None
         }
+        if dot_opt is .Some(at) {
+            start = at + 1u64
+        } else {
+            break
+        }
     }
-    .Some(move cur)
+    .Some(cur)
+}
+
+pub fn Value.index_view(v: Value, idx: i64) -> Option<view Value> from { v } {
+    match v {
+        .List { items } => {
+            if idx < 0 {
+                return .None
+            }
+            let u = idx.to_u64()
+            if u >= items.len() {
+                return .None
+            }
+            .Some(items[u])
+        }
+        _ => .None
+    }
+}
+
+pub fn Value.push_display_into(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => {}
+        .Bool { v: b } => if b { out.push_str("true") } else { out.push_str("false") }
+        .Int { v: n } => out.push_i64(n)
+        .Float { v: f } => out.push_str(format_f64(f))
+        .Str { v: s } => out.push_str(s)
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                items[i].push_display_into(mut out)
+            }
+        }
+        .Obj { .. } => out.push_str("[object]")
+    }
+}
+
+pub fn Value.push_html_escaped_into(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => {}
+        .Bool { v: b } => if b { out.push_str("true") } else { out.push_str("false") }
+        .Int { v: n } => out.push_i64(n)
+        .Float { v: f } => out.push_str(format_f64(f))
+        .Str { v: s } => marrow.highlight.html_escape_into(s, mut out)
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                items[i].push_html_escaped_into(mut out)
+            }
+        }
+        .Obj { .. } => out.push_str("[object]")
+    }
 }
 
 pub fn Value.index_at(v: Value, idx: i64) -> Option<Value> {
@@ -465,13 +535,13 @@ priv fn from_json_cursor(c: std.json.Cursor, depth: u64) -> Value fails { std.js
         .Bool => .Bool { v: c.as_bool()? }
         .Number => {
             let raw = c.raw()?
-            let is_float = false
-            for i in 0u64..raw.len() {
+            let is_float = for i in 0u64..raw.len() {
                 let ch = raw[i]
                 if ch == '.' || ch == 'e' || ch == 'E' {
-                    is_float = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if is_float {
                 .Float { v: c.as_f64()? }

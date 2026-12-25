@@ -97,7 +97,7 @@ test "process_image resizes png to webp and png, verifies decoded dimensions, an
         let cfg = marrow.config.default_config()
         cfg.image_widths = [40u32, 80u32, 200u32]
         cfg.image_formats = ["webp", "original"]
-        let reg = new_registry("/site", cfg.clone())
+        let reg = new_registry("/site", cfg)
 
         // First run: 2 widths (40, 80; 200 skipped to avoid upscaling) x 2 formats = 4 misses
         let proc = process_image(mut reg, "img/hero.png", [], [])?
@@ -139,10 +139,24 @@ test "process_image resizes png to webp and png, verifies decoded dimensions, an
         assert html.contains("40w")
         assert html.contains("80w")
 
-        // Second run with fresh registry hits disk cache for all 4 variants
+        // Second run with fresh registry hits disk cache for all 4 variants via .meta without reading variant bytes
         let reg2 = new_registry("/site", cfg)
         let _ = process_image(mut reg2, "img/hero.png", [], [])?
         assert reg2.cache_hits == 4u64
         assert reg2.cache_misses == 0u64
+
+        // Prove .meta fast-path skips reading cached variant files when public/ outputs exist:
+        // remove all cached .webp/.png variant blobs (keeping .meta and public/ outputs).
+        let img_cache_entries = std.sys.Fs.list("/site/.marrow/cache/images")?
+        for ent in img_cache_entries {
+            if !ent.name.ends_with(".meta") {
+                std.sys.Fs.remove(std.path.join("/site/.marrow/cache/images", ent.name))?
+            }
+        }
+        let reg3 = new_registry("/site", cfg)
+        let proc3 = process_image(mut reg3, "img/hero.png", [], [])?
+        assert proc3.variants.len() == 4u64
+        assert reg3.cache_hits == 4u64
+        assert reg3.cache_misses == 0u64
     }
 }

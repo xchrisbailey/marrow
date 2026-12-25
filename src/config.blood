@@ -98,7 +98,7 @@ pub fn parse(src: str, path: str) -> Config fails { ConfigError } {
         marrow.value.ParseError { message, .. } => fail .ParseFailed { path: path.clone(), message: move message }
     }
 
-    let cfg = Config {}
+    let cfg = default_config()
 
     if root.get("site") is .Some(site_val) {
         match site_val {
@@ -295,7 +295,7 @@ pub fn load(root: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
         std.sys.IoError { .. } => false
     }
     if !exists {
-        return Config {}
+        return default_config()
     }
     let text = try {
         std.sys.Fs.read_text(path)?

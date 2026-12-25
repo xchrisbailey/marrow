@@ -3,17 +3,21 @@ namespace marrow.layouts
 pub struct TemplateStore {
     pub layouts: Map<str, str>
     pub partials: Map<str, str>
+    pub parsed_layouts: Map<str, Vec<marrow.template.Node>>
+    pub parsed_partials: Map<str, Vec<marrow.template.Node>>
     pub layout_files: Vec<str>
     pub partial_files: Vec<str>
 }
 
 pub enum LayoutError {
     ReadFailed { path: str, message: str }
+    ParseFailed { path: str, message: str }
 }
 
 pub fn LayoutError.format(e: LayoutError) -> str {
     match e {
         .ReadFailed { path, message } => "failed to read template $path: $message"
+        .ParseFailed { path, message } => "failed to parse template $path: $message"
     }
 }
 
@@ -33,7 +37,14 @@ priv fn strip_hbs_ext(rel: str) -> Option<str> {
     .None
 }
 
-priv fn load_hbs_dir(dir: str, rel_prefix: str, mut map: Map<str, str>, mut files: Vec<str>) needs { std.sys.Fs } fails { LayoutError } {
+priv fn load_hbs_dir(
+    dir: str,
+    rel_prefix: str,
+    label_prefix: str,
+    mut map: Map<str, str>,
+    mut parsed: Map<str, Vec<marrow.template.Node>>,
+    mut files: Vec<str>,
+) needs { std.sys.Fs } fails { LayoutError } {
     let entries = try {
         std.sys.Fs.list(dir)?
     } catch {
@@ -56,7 +67,7 @@ priv fn load_hbs_dir(dir: str, rel_prefix: str, mut map: Map<str, str>, mut file
         let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
         let is_d = is_dirs.lookup(name) ?? false
         if is_d {
-            load_hbs_dir(full, rel, mut map, mut files)?
+            load_hbs_dir(full, rel, label_prefix, mut map, mut parsed, mut files)?
         } else {
             if strip_hbs_ext(rel) is .Some(key) {
                 let text = try {
@@ -65,7 +76,14 @@ priv fn load_hbs_dir(dir: str, rel_prefix: str, mut map: Map<str, str>, mut file
                     std.sys.IoError { .. } => fail .ReadFailed { path: full.clone(), message: "I/O error" }
                     std.Malformed { .. } => fail .ReadFailed { path: full.clone(), message: "invalid UTF-8" }
                 }
+                let label = "$label_prefix/$key.hbs"
+                let nodes = try {
+                    marrow.template.parse_template(text, label)?
+                } catch {
+                    te => fail .ParseFailed { path: full.clone(), message: te.format() }
+                }
                 files.push(move full)
+                parsed.insert(key.clone(), move nodes)
                 map.insert(move key, move text)
             }
         }
@@ -75,24 +93,28 @@ priv fn load_hbs_dir(dir: str, rel_prefix: str, mut map: Map<str, str>, mut file
 pub fn load_store(root: str) -> TemplateStore needs { std.sys.Fs } fails { LayoutError } {
     let layouts: Map<str, str> = Map.new()
     let partials: Map<str, str> = Map.new()
+    let parsed_layouts: Map<str, Vec<marrow.template.Node>> = Map.new()
+    let parsed_partials: Map<str, Vec<marrow.template.Node>> = Map.new()
     let layout_files: Vec<str> = []
     let partial_files: Vec<str> = []
 
     let layouts_dir = std.path.join(root, "layouts")
     let has_layouts = try { std.sys.Fs.exists(layouts_dir)? } catch { std.sys.IoError { .. } => false }
     if has_layouts {
-        load_hbs_dir(layouts_dir, "", mut layouts, mut layout_files)?
+        load_hbs_dir(layouts_dir, "", "layouts", mut layouts, mut parsed_layouts, mut layout_files)?
     }
 
     let partials_dir = std.path.join(root, "partials")
     let has_partials = try { std.sys.Fs.exists(partials_dir)? } catch { std.sys.IoError { .. } => false }
     if has_partials {
-        load_hbs_dir(partials_dir, "", mut partials, mut partial_files)?
+        load_hbs_dir(partials_dir, "", "partials", mut partials, mut parsed_partials, mut partial_files)?
     }
 
     TemplateStore {
         layouts: move layouts,
         partials: move partials,
+        parsed_layouts: move parsed_layouts,
+        parsed_partials: move parsed_partials,
         layout_files: move layout_files,
         partial_files: move partial_files,
     }

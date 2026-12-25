@@ -26,9 +26,8 @@ test "parse yaml preserves quoted strings vs plain scalars" {
 test "parse toml tables and arrays" {
     let src = "[site]\ntitle = \"srcery.computer\"\nwidths = [400, 800]\n"
     let v = parse_toml(src)?
-    assert v.get_path("site.title") == .Some(from_str("srcery.computer"))
-    let widths = v.get_path("site.widths") ?? null()
-    assert widths.index_at(1) == .Some(from_int(800))
+    assert match v.get_path_view("site.title") { .Some(t) => t == from_str("srcery.computer"), .None => false }
+    assert match v.get_path_view("site.widths") { .Some(w) => w.index_at(1) == .Some(from_int(800)), .None => false }
 }
 
 test "to_json roundtrip and truthiness" {

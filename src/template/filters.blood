@@ -319,8 +319,11 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
             .List { items } => {
                 let out: Vec<marrow.value.Value> = []
                 for it in items {
-                    let fv = it.get_path(field) ?? marrow.value.null()
-                    if fv.is_truthy() == want_truthy {
+                    let truthy = match it.get_path_view(field) {
+                        .Some(fv) => fv.is_truthy()
+                        .None => false
+                    }
+                    if truthy == want_truthy {
                         out.push(it.clone())
                     }
                 }
@@ -334,14 +337,16 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
             fail TemplateError { source: source.clone(), line: line, message: "filter '$name' requires field and value arguments" }
         }
         let field = args[0].to_display_str()
-        let target = args[1].clone()
         let want_eq = name == "where_eq"
         return match input {
             .List { items } => {
                 let out: Vec<marrow.value.Value> = []
                 for it in items {
-                    let fv = it.get_path(field) ?? marrow.value.null()
-                    if (fv == target) == want_eq {
+                    let is_eq = match it.get_path_view(field) {
+                        .Some(fv) => fv == args[1]
+                        .None => args[1] is .Null
+                    }
+                    if is_eq == want_eq {
                         out.push(it.clone())
                     }
                 }
@@ -360,8 +365,12 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
             .List { items } => {
                 let out: Vec<marrow.value.Value> = []
                 for it in items {
-                    if it.get_path(field) is .Some(fv) {
-                        if fv.to_display_str().starts_with(prefix) {
+                    if it.get_path_view(field) is .Some(fv) {
+                        let matched = match fv {
+                            .Str { v } => v.starts_with(prefix)
+                            _ => fv.to_display_str().starts_with(prefix)
+                        }
+                        if matched {
                             out.push(it.clone())
                         }
                     }
@@ -376,13 +385,12 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
             fail TemplateError { source: source.clone(), line: line, message: "filter '$name' requires field and bound arguments" }
         }
         let field = args[0].to_display_str()
-        let bound = args[1].clone()
         return match input {
             .List { items } => {
                 let out: Vec<marrow.value.Value> = []
                 for it in items {
-                    if it.get_path(field) is .Some(fv) {
-                        let ord = marrow.value.cmp_value(fv, bound)
+                    if it.get_path_view(field) is .Some(fv) {
+                        let ord = marrow.value.cmp_value(fv, args[1])
                         let ok = if name == "where_lte" {
                             ord != .Greater
                         } else if name == "where_gte" {
@@ -407,15 +415,14 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
             fail TemplateError { source: source.clone(), line: line, message: "filter 'where_contains' requires field and value arguments" }
         }
         let field = args[0].to_display_str()
-        let target = args[1].clone()
         return match input {
             .List { items } => {
                 let out: Vec<marrow.value.Value> = []
                 for it in items {
-                    if it.get_path(field) is .Some(fv) {
+                    if it.get_path_view(field) is .Some(fv) {
                         let matched = match fv {
-                            .List { items: sub } => list_contains_val(sub.view_of(), target)
-                            .Str { v } => v.contains(target.to_display_str())
+                            .List { items: sub } => list_contains_val(sub.view_of(), args[1])
+                            .Str { v } => v.contains(args[1].to_display_str())
                             _ => false
                         }
                         if matched {
@@ -441,9 +448,16 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
                     out.push(it.clone())
                 }
                 out.sort_by { a, b =>
-                    let av = a.get_path(field) ?? marrow.value.null()
-                    let bv = b.get_path(field) ?? marrow.value.null()
-                    let ord = marrow.value.cmp_value(av, bv)
+                    let ord = match a.get_path_view(field) {
+                        .Some(av) => match b.get_path_view(field) {
+                            .Some(bv) => marrow.value.cmp_value(av, bv)
+                            .None => marrow.value.cmp_value(av, marrow.value.null())
+                        }
+                        .None => match b.get_path_view(field) {
+                            .Some(bv) => marrow.value.cmp_value(marrow.value.null(), bv)
+                            .None => Ordering.Equal
+                        }
+                    }
                     if desc {
                         match ord {
                             .Less => .Greater
@@ -468,7 +482,11 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
             .List { items } => {
                 let out: Vec<marrow.value.Value> = []
                 for it in items {
-                    out.push(it.get_path(field) ?? marrow.value.null())
+                    let v = match it.get_path_view(field) {
+                        .Some(fv) => fv.to_owned()
+                        .None => marrow.value.null()
+                    }
+                    out.push(move v)
                 }
                 marrow.value.from_list(move out)
             }
@@ -479,19 +497,25 @@ pub fn apply_filter(name: str, input: marrow.value.Value, args: [marrow.value.Va
         if args.len() < 1u64 {
             fail TemplateError { source: source.clone(), line: line, message: "filter 'map_lookup' requires a lookup object argument" }
         }
-        let table = args[0].clone()
         return match input {
             .List { items } => {
                 let out: Vec<marrow.value.Value> = []
                 for it in items {
                     let k = it.to_display_str()
-                    out.push(table.get(k) ?? it.clone())
+                    let v = match args[0].get_view(k) {
+                        .Some(found) => found.to_owned()
+                        .None => it.clone()
+                    }
+                    out.push(move v)
                 }
                 marrow.value.from_list(move out)
             }
             _ => {
                 let k = input.to_display_str()
-                table.get(k) ?? input.clone()
+                match args[0].get_view(k) {
+                    .Some(found) => found.to_owned()
+                    .None => input.clone()
+                }
             }
         }
     }

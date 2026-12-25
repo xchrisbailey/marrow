@@ -6,6 +6,7 @@ pub struct PageRecord {
     pub url_path: str
     pub frontmatter_hash: str
     pub body_hash: str
+    pub output_hash: str = ""
     pub checked_layouts: Vec<str>
     pub used_partials: Vec<str>
     pub used_data_keys: Vec<str>
@@ -65,6 +66,7 @@ pub fn manifest_to_value(m: BuildManifest) -> marrow.value.Value {
         pv.set("url_path", marrow.value.from_str(p.url_path.clone()))
         pv.set("frontmatter_hash", marrow.value.from_str(p.frontmatter_hash.clone()))
         pv.set("body_hash", marrow.value.from_str(p.body_hash.clone()))
+        pv.set("output_hash", marrow.value.from_str(p.output_hash.clone()))
         pv.set("checked_layouts", str_vec_to_val(p.checked_layouts.view_of()))
         pv.set("used_partials", str_vec_to_val(p.used_partials.view_of()))
         pv.set("used_data_keys", str_vec_to_val(p.used_data_keys.view_of()))
@@ -99,6 +101,7 @@ pub fn manifest_from_value(v: marrow.value.Value) -> BuildManifest {
                         url_path: (it.get("url_path") ?? marrow.value.null()).as_str() ?? "",
                         frontmatter_hash: (it.get("frontmatter_hash") ?? marrow.value.null()).as_str() ?? "",
                         body_hash: (it.get("body_hash") ?? marrow.value.null()).as_str() ?? "",
+                        output_hash: (it.get("output_hash") ?? marrow.value.null()).as_str() ?? "",
                         checked_layouts: val_to_str_vec(it.get("checked_layouts")),
                         used_partials: val_to_str_vec(it.get("used_partials")),
                         used_data_keys: val_to_str_vec(it.get("used_data_keys")),

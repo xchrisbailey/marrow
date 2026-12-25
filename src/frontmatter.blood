@@ -20,12 +20,8 @@ pub fn FrontmatterError.format(e: FrontmatterError) -> str {
     }
 }
 
-priv fn strip_bom(s: str) -> str {
-    if s.len() >= 3 && s.byte(0) == 0xEFu8 && s.byte(1) == 0xBBu8 && s.byte(2) == 0xBFu8 {
-        let rest: view str = s[3..s.len()]
-        return rest.to_owned()
-    }
-    s.clone()
+priv fn has_utf8_bom(s: str) -> bool {
+    s.len() >= 3 && s.byte(0) == 0xEFu8 && s.byte(1) == 0xBBu8 && s.byte(2) == 0xBFu8
 }
 
 priv fn find_line_end(s: str, from: u64) -> (u64, u64) {
@@ -43,18 +39,19 @@ priv fn find_line_end(s: str, from: u64) -> (u64, u64) {
 }
 
 pub fn split(input: str) -> FrontmatterResult fails { FrontmatterError } {
-    let src = strip_bom(input)
-    let n = src.len()
-    let (first_end, next_pos) = find_line_end(src, 0u64)
-    let first_line: view str = src[0..first_end]
+    let start_off = if has_utf8_bom(input) { 3u64 } else { 0u64 }
+    let n = input.len()
+    let (first_end, next_pos) = find_line_end(input, start_off)
+    let first_line: view str = input[start_off..first_end]
 
     let is_yaml = first_line == "---"
     let is_toml = first_line == "+++"
     if !is_yaml && !is_toml {
+        let body_v: view str = input[start_off..n]
         return FrontmatterResult {
             has_frontmatter: false,
             meta: marrow.value.empty_obj(),
-            body: move src,
+            body: body_v.to_owned(),
             body_start_line: 1u64,
             raw_frontmatter: "",
         }
@@ -69,13 +66,13 @@ pub fn split(input: str) -> FrontmatterResult fails { FrontmatterError } {
         if pos >= n {
             fail .Unterminated { delimiter: delim }
         }
-        let (lend, npos) = find_line_end(src, pos)
-        let cur_line: view str = src[pos..lend]
+        let (lend, npos) = find_line_end(input, pos)
+        let cur_line: view str = input[pos..lend]
         let is_close = cur_line == delim || (is_yaml && cur_line == "...")
         if is_close {
-            let fm_view: view str = src[fm_start..pos]
+            let fm_view: view str = input[fm_start..pos]
             let raw_fm = fm_view.to_owned()
-            let body_view: view str = src[npos..n]
+            let body_view: view str = input[npos..n]
             let body = body_view.to_owned()
 
             let parsed = try {

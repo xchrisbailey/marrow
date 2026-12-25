@@ -11,10 +11,10 @@ test "load_dir loads json, yaml, toml and nested directories" {
 
         let res = load_dir("/site")?
         assert res.files.len() == 3u64
-        assert res.root.get_path("projects.title") == .Some(marrow.value.from_str("Workshop"))
-        assert res.root.get_path("nested.meta.version") == .Some(marrow.value.from_str("1.0"))
-        let steps = res.root.get_path("guide.steps") ?? marrow.value.null()
-        assert steps.len() == 3u64
+        assert match res.root.get_path_view("projects.title") { .Some(v) => v == marrow.value.from_str("Workshop"), .None => false }
+        assert match res.root.get_path_view("nested.meta.version") { .Some(v) => v == marrow.value.from_str("1.0"), .None => false }
+        let steps_len = match res.root.get_path_view("guide.steps") { .Some(v) => v.len(), .None => 0u64 }
+        assert steps_len == 3u64
         assert res.root.get("_ignored") is .None
         assert res.root.get(".hidden") is .None
     }

@@ -212,3 +212,29 @@ test "init_site, build_site, and clean_site roundtrip" {
         assert !std.sys.Fs.exists("/starter/.marrow")?
     }
 }
+
+test "markdown disk cache and unchanged html output skip work on warm builds" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        setup_mem_site()?
+        let opts = BuildOptions {
+            root: "/ws",
+            today_override: "2026-12-24",
+        }
+        let r1 = build_site(opts)?
+        assert r1.pages_rendered == 5u64
+        assert std.sys.Fs.exists("/ws/.marrow/cache/markdown")?
+        let md_files = std.sys.Fs.list("/ws/.marrow/cache/markdown")?
+        assert md_files.len() >= 1u64
+
+        // Every page record stores an output_hash
+        for rec in r1.manifest.pages {
+            assert !rec.output_hash.is_empty()
+        }
+
+        // Warm rebuild hits markdown cache and matches output_hash cleanly
+        let r2 = build_site(opts)?
+        assert r2.pages_rendered == 5u64
+        assert r2.image_cache_hits == 4u64
+        assert r2.image_cache_misses == 0u64
+    }
+}

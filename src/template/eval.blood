@@ -11,9 +11,25 @@ pub struct RenderOutput {
     pub stats: RenderStats
 }
 
+pub struct PageLocals {
+    pub page: marrow.value.Value
+    pub page_content: str = ""
+    pub has_page_content: bool = false
+    pub section: marrow.value.Value
+    pub extra: marrow.value.Value
+}
+
+priv fn empty_page_locals() -> PageLocals {
+    PageLocals {
+        page: marrow.value.empty_obj(),
+        page_content: "",
+        has_page_content: false,
+        section: marrow.value.from_list([]),
+        extra: marrow.value.empty_obj(),
+    }
+}
+
 struct EvalState {
-    globals: marrow.value.Value
-    partials: Map<str, str>
     scopes: Vec<Vec<marrow.value.Entry>>
     partial_stack: Vec<str>
     used_partials_set: Set<str>
@@ -23,23 +39,146 @@ struct EvalState {
     used_data_keys: Vec<str>
 }
 
-priv fn lookup_var(mut st: EvalState, name: str) -> marrow.value.Value {
-    // Search lexical scopes from innermost to outermost
-    let i = st.scopes.len()
-    while i > 0u64 {
-        i -= 1u64
-        let frame = st.scopes[i]
-        for j in 0u64..frame.len() {
-            if frame[j].key == name {
-                return frame[j].value.clone()
+priv fn is_page_content_expr(expr: Expr) -> bool {
+    match expr {
+        .Member { base, field } => {
+            if field == "content" {
+                match base.view() {
+                    .Ident { name } => name == "$$page"
+                    _ => false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn is_pure_path(expr: Expr) -> bool {
+    match expr {
+        .Ident { .. } => true
+        .Member { base, field } => field != "length" && is_pure_path(base.view())
+        _ => false
+    }
+}
+
+priv fn is_global_only_path(expr: Expr) -> bool {
+    match expr {
+        .Ident { name } => name.starts_with("$$")
+        .Member { base, field } => field != "length" && is_global_only_path(base.view())
+        _ => false
+    }
+}
+
+priv fn record_path_deps(expr: Expr, mut st: EvalState) {
+    match expr {
+        .Ident { name } => {
+            if name == "$$pages" || name == "$$sections" || name == "$$tags" {
+                st.used_collections = true
+            }
+        }
+        .Member { base, field } => {
+            match base.view() {
+                .Ident { name } => {
+                    if name == "$$data" && !st.used_data_set.contains(field) {
+                        st.used_data_set.insert(field.clone())
+                        st.used_data_keys.push(field.clone())
+                    }
+                    if name == "$$pages" || name == "$$sections" || name == "$$tags" {
+                        st.used_collections = true
+                    }
+                }
+                _ => record_path_deps(base.view(), mut st)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn lookup_global_view(
+    shared: marrow.value.Value,
+    locals: PageLocals,
+    name: str,
+) -> Option<view marrow.value.Value> from { shared, locals } {
+    if name == "$$page" {
+        if locals.page is .Obj { entries } {
+            if !entries.is_empty() {
+                return .Some(locals.page)
             }
         }
     }
-    // Track global dependency reads
-    if name == "$$pages" || name == "$$sections" || name == "$$tags" {
-        st.used_collections = true
+    if name == "$$section" {
+        if locals.section is .List { items } {
+            if !items.is_empty() {
+                return .Some(locals.section)
+            }
+        }
+        if shared.get_view("$$section") is .Some(sv) {
+            return .Some(sv)
+        }
+        return .Some(locals.section)
     }
-    st.globals.get(name) ?? marrow.value.null()
+    if locals.extra.get_view(name) is .Some(ev) {
+        return .Some(ev)
+    }
+    if shared.get_view(name) is .Some(sv) {
+        return .Some(sv)
+    }
+    if name == "$$page" {
+        return .Some(locals.page)
+    }
+    .None
+}
+
+priv fn lookup_var_view(
+    scopes: [Vec<marrow.value.Entry>],
+    shared: marrow.value.Value,
+    locals: PageLocals,
+    name: str,
+) -> Option<view marrow.value.Value> from { scopes, shared, locals } {
+    let i = scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let frame = scopes[i]
+        for j in 0u64..frame.len() {
+            if frame[j].key == name {
+                return .Some(frame[j].value)
+            }
+        }
+    }
+    lookup_global_view(shared, locals, name)
+}
+
+priv fn resolve_global_path_view(
+    expr: Expr,
+    shared: marrow.value.Value,
+    locals: PageLocals,
+) -> Option<view marrow.value.Value> from { shared, locals } {
+    match expr {
+        .Ident { name } => lookup_global_view(shared, locals, name)
+        .Member { base, field } => {
+            let bv = resolve_global_path_view(base.view(), shared, locals)?
+            bv.get_view(field)
+        }
+        _ => .None
+    }
+}
+
+priv fn resolve_path_view(
+    expr: Expr,
+    scopes: [Vec<marrow.value.Entry>],
+    shared: marrow.value.Value,
+    locals: PageLocals,
+) -> Option<view marrow.value.Value> from { scopes, shared, locals } {
+    match expr {
+        .Ident { name } => lookup_var_view(scopes, shared, locals, name)
+        .Member { base, field } => {
+            let bv = resolve_path_view(base.view(), scopes, shared, locals)?
+            bv.get_view(field)
+        }
+        _ => .None
+    }
 }
 
 priv fn set_local(mut st: EvalState, move name: str, move val: marrow.value.Value) {
@@ -54,23 +193,61 @@ priv fn set_local(mut st: EvalState, move name: str, move val: marrow.value.Valu
     st.scopes[last] = move frame
 }
 
-priv fn eval_expr(mut st: EvalState, expr: Expr, source: str, line: u64) -> marrow.value.Value fails { TemplateError } {
+priv fn eval_expr(
+    mut st: EvalState,
+    shared: marrow.value.Value,
+    locals: PageLocals,
+    expr: Expr,
+    source: str,
+    line: u64,
+) -> marrow.value.Value fails { TemplateError } {
     match expr {
         .Null => marrow.value.null()
         .Bool { v } => marrow.value.from_bool(v)
         .Int { v } => marrow.value.from_int(v)
         .Float { v } => marrow.value.from_float(v)
         .Str { v } => marrow.value.from_str(v.clone())
-        .Ident { name } => lookup_var(mut st, name)
+        .Ident { name } => {
+            if name == "$$pages" || name == "$$sections" || name == "$$tags" {
+                st.used_collections = true
+            }
+            match lookup_var_view(st.scopes.view_of(), shared, locals, name) {
+                .Some(v) => v.to_owned()
+                .None => marrow.value.null()
+            }
+        }
         .List { items } => {
             let out: Vec<marrow.value.Value> = Vec.with_capacity(items.len())
             for it in items {
-                out.push(eval_expr(mut st, it, source, line)?)
+                out.push(eval_expr(mut st, shared, locals, it, source, line)?)
             }
             marrow.value.from_list(move out)
         }
         .Member { base, field } => {
-            // Track `$data.<key>` top-level reads for fine-grained invalidation
+            if locals.has_page_content && is_page_content_expr(expr) {
+                return marrow.value.from_str(locals.page_content.clone())
+            }
+            // Fast borrowed path resolution: avoids cloning intermediate objects ($$data, $$pages, etc.)
+            if is_pure_path(base.view()) {
+                record_path_deps(expr, mut st)
+                if field == "length" {
+                    return match resolve_path_view(base.view(), st.scopes.view_of(), shared, locals) {
+                        .Some(bv) => match bv {
+                            .List { items } => marrow.value.from_int(items.len().to_i64())
+                            .Str { v } => marrow.value.from_int(v.len().to_i64())
+                            _ => match bv.get_view("length") {
+                                .Some(lv) => lv.to_owned()
+                                .None => marrow.value.null()
+                            }
+                        }
+                        .None => marrow.value.null()
+                    }
+                }
+                return match resolve_path_view(expr, st.scopes.view_of(), shared, locals) {
+                    .Some(fv) => fv.to_owned()
+                    .None => marrow.value.null()
+                }
+            }
             match base.view() {
                 .Ident { name } => {
                     if name == "$$data" && !st.used_data_set.contains(field) {
@@ -80,7 +257,7 @@ priv fn eval_expr(mut st: EvalState, expr: Expr, source: str, line: u64) -> marr
                 }
                 _ => {}
             }
-            let bv = eval_expr(mut st, base.view(), source, line)?
+            let bv = eval_expr(mut st, shared, locals, base.view(), source, line)?
             if field == "length" {
                 match bv {
                     .List { items } => return marrow.value.from_int(items.len().to_i64())
@@ -91,8 +268,31 @@ priv fn eval_expr(mut st: EvalState, expr: Expr, source: str, line: u64) -> marr
             bv.get(field) ?? marrow.value.null()
         }
         .Index { base, index } => {
-            let bv = eval_expr(mut st, base.view(), source, line)?
-            let iv = eval_expr(mut st, index.view(), source, line)?
+            let iv = eval_expr(mut st, shared, locals, index.view(), source, line)?
+            if is_pure_path(base.view()) {
+                record_path_deps(base.view(), mut st)
+                return match resolve_path_view(base.view(), st.scopes.view_of(), shared, locals) {
+                    .Some(bv) => match bv {
+                        .List { .. } => {
+                            let idx = iv.as_int() ?? -1
+                            match bv.index_view(idx) {
+                                .Some(el) => el.to_owned()
+                                .None => marrow.value.null()
+                            }
+                        }
+                        .Obj { .. } => {
+                            let k = iv.to_display_str()
+                            match bv.get_view(k) {
+                                .Some(el) => el.to_owned()
+                                .None => marrow.value.null()
+                            }
+                        }
+                        _ => marrow.value.null()
+                    }
+                    .None => marrow.value.null()
+                }
+            }
+            let bv = eval_expr(mut st, shared, locals, base.view(), source, line)?
             match bv {
                 .List { .. } => {
                     let idx = iv.as_int() ?? -1
@@ -106,7 +306,15 @@ priv fn eval_expr(mut st: EvalState, expr: Expr, source: str, line: u64) -> marr
             }
         }
         .Unary { op, expr: inner } => {
-            let v = eval_expr(mut st, inner.view(), source, line)?
+            if op == .Not && is_pure_path(inner.view()) && !(locals.has_page_content && is_page_content_expr(inner.view())) {
+                record_path_deps(inner.view(), mut st)
+                let truthy = match resolve_path_view(inner.view(), st.scopes.view_of(), shared, locals) {
+                    .Some(v) => v.is_truthy()
+                    .None => false
+                }
+                return marrow.value.from_bool(!truthy)
+            }
+            let v = eval_expr(mut st, shared, locals, inner.view(), source, line)?
             match op {
                 .Not => marrow.value.from_bool(!v.is_truthy())
                 .Neg => match v {
@@ -118,51 +326,81 @@ priv fn eval_expr(mut st: EvalState, expr: Expr, source: str, line: u64) -> marr
         }
         .Binary { op, left, right } => {
             if op == .And {
-                let lv = eval_expr(mut st, left.view(), source, line)?
+                let lv = eval_expr(mut st, shared, locals, left.view(), source, line)?
                 if !lv.is_truthy() {
                     return lv
                 }
-                return eval_expr(mut st, right.view(), source, line)?
+                return eval_expr(mut st, shared, locals, right.view(), source, line)?
             }
             if op == .Or {
-                let lv = eval_expr(mut st, left.view(), source, line)?
+                let lv = eval_expr(mut st, shared, locals, left.view(), source, line)?
                 if lv.is_truthy() {
                     return lv
                 }
-                return eval_expr(mut st, right.view(), source, line)?
+                return eval_expr(mut st, shared, locals, right.view(), source, line)?
             }
-            let lv = eval_expr(mut st, left.view(), source, line)?
-            let rv = eval_expr(mut st, right.view(), source, line)?
+            let lv = eval_expr(mut st, shared, locals, left.view(), source, line)?
+            let rv = eval_expr(mut st, shared, locals, right.view(), source, line)?
             eval_binary(op, lv, rv)
         }
         .Ternary { cond, then_e, else_e } => {
-            let cv = eval_expr(mut st, cond.view(), source, line)?
-            if cv.is_truthy() {
-                eval_expr(mut st, then_e.view(), source, line)?
+            let cond_truthy = eval_truthy(mut st, shared, locals, cond.view(), source, line)?
+            if cond_truthy {
+                eval_expr(mut st, shared, locals, then_e.view(), source, line)?
             } else {
-                eval_expr(mut st, else_e.view(), source, line)?
+                eval_expr(mut st, shared, locals, else_e.view(), source, line)?
             }
         }
         .Pipe { input, name, args } => {
-            let iv = eval_expr(mut st, input.view(), source, line)?
             let eval_args: Vec<marrow.value.Value> = Vec.with_capacity(args.len())
             for a in args {
-                eval_args.push(eval_expr(mut st, a, source, line)?)
+                eval_args.push(eval_expr(mut st, shared, locals, a, source, line)?)
             }
+            // Fast path: borrow input path directly (e.g. `$$pages | where_prefix(...)` never clones $$pages!)
+            if is_pure_path(input.view()) && !(locals.has_page_content && is_page_content_expr(input.view())) {
+                record_path_deps(input.view(), mut st)
+                return match resolve_path_view(input.view(), st.scopes.view_of(), shared, locals) {
+                    .Some(iv) => apply_filter(name, iv, eval_args.view_of(), source, line)?
+                    .None => apply_filter(name, marrow.value.null(), eval_args.view_of(), source, line)?
+                }
+            }
+            let iv = eval_expr(mut st, shared, locals, input.view(), source, line)?
             apply_filter(name, iv, eval_args.view_of(), source, line)?
         }
         .Call { name, args } => {
             if args.is_empty() {
                 fail TemplateError { source: source.clone(), line: line, message: "function '$name' requires at least 1 argument" }
             }
-            let first = eval_expr(mut st, args[0], source, line)?
+            let first = eval_expr(mut st, shared, locals, args[0], source, line)?
             let rest: Vec<marrow.value.Value> = []
             for i in 1u64..args.len() {
-                rest.push(eval_expr(mut st, args[i], source, line)?)
+                rest.push(eval_expr(mut st, shared, locals, args[i], source, line)?)
             }
             apply_filter(name, first, rest.view_of(), source, line)?
         }
     }
+}
+
+priv fn eval_truthy(
+    mut st: EvalState,
+    shared: marrow.value.Value,
+    locals: PageLocals,
+    expr: Expr,
+    source: str,
+    line: u64,
+) -> bool fails { TemplateError } {
+    if locals.has_page_content && is_page_content_expr(expr) {
+        return !locals.page_content.is_empty()
+    }
+    if is_pure_path(expr) {
+        record_path_deps(expr, mut st)
+        return match resolve_path_view(expr, st.scopes.view_of(), shared, locals) {
+            .Some(v) => v.is_truthy()
+            .None => false
+        }
+    }
+    let v = eval_expr(mut st, shared, locals, expr, source, line)?
+    v.is_truthy()
 }
 
 priv fn eval_binary(op: BinOp, lv: marrow.value.Value, rv: marrow.value.Value) -> marrow.value.Value {
@@ -224,36 +462,61 @@ priv fn eval_binary(op: BinOp, lv: marrow.value.Value, rv: marrow.value.Value) -
     }
 }
 
-priv fn render_nodes(mut st: EvalState, nodes: [Node], source: str, mut out: std.bytes.Bytes) fails { TemplateError } {
+priv fn render_nodes(
+    mut st: EvalState,
+    shared: marrow.value.Value,
+    locals: PageLocals,
+    partials: Map<str, Vec<Node>>,
+    nodes: [Node],
+    source: str,
+    mut out: std.bytes.Bytes,
+) fails { TemplateError } {
     for node in nodes {
         match node {
             .Text { text } => out.push_str(text)
             .Output { expr, raw, line } => {
-                let val = eval_expr(mut st, expr, source, line)?
-                let s = val.to_display_str()
-                if raw {
-                    out.push_str(s)
+                if locals.has_page_content && is_page_content_expr(expr) {
+                    if raw {
+                        out.push_str(locals.page_content)
+                    } else {
+                        marrow.highlight.html_escape_into(locals.page_content, mut out)
+                    }
+                } else if is_pure_path(expr) {
+                    record_path_deps(expr, mut st)
+                    if resolve_path_view(expr, st.scopes.view_of(), shared, locals) is .Some(val) {
+                        if raw {
+                            val.push_display_into(mut out)
+                        } else {
+                            val.push_html_escaped_into(mut out)
+                        }
+                    }
                 } else {
-                    marrow.highlight.html_escape_into(s, mut out)
+                    let val = eval_expr(mut st, shared, locals, expr, source, line)?
+                    if raw {
+                        val.push_display_into(mut out)
+                    } else {
+                        val.push_html_escaped_into(mut out)
+                    }
                 }
             }
             .Var { name, expr, line } => {
-                let val = eval_expr(mut st, expr, source, line)?
+                let val = eval_expr(mut st, shared, locals, expr, source, line)?
                 set_local(mut st, name.clone(), move val)
             }
             .Expect { names, line } => {
-                // Verify each expected prop exists in the current partial scope
                 let scope_idx = st.scopes.len()
                 for name in names {
-                    let found = false
-                    if scope_idx > 0u64 {
+                    let found = if scope_idx > 0u64 {
                         let frame = st.scopes[scope_idx - 1u64]
                         for e in frame {
                             if e.key == name {
-                                found = true
-                                break
+                                break true
                             }
+                        } else {
+                            false
                         }
+                    } else {
+                        false
                     }
                     if !found {
                         fail TemplateError {
@@ -265,40 +528,62 @@ priv fn render_nodes(mut st: EvalState, nodes: [Node], source: str, mut out: std
                 }
             }
             .If { branches, else_body, line } => {
-                let ran = false
-                for br in branches {
-                    let cv = eval_expr(mut st, br.cond, source, line)?
-                    if cv.is_truthy() {
+                let ran = for br in branches {
+                    if eval_truthy(mut st, shared, locals, br.cond, source, line)? {
                         st.scopes.push([])
-                        render_nodes(mut st, br.body.view_of(), source, mut out)?
+                        render_nodes(mut st, shared, locals, partials, br.body.view_of(), source, mut out)?
                         st.scopes.truncate(st.scopes.len() - 1u64)
-                        ran = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
                 if !ran && !else_body.is_empty() {
                     st.scopes.push([])
-                    render_nodes(mut st, else_body.view_of(), source, mut out)?
+                    render_nodes(mut st, shared, locals, partials, else_body.view_of(), source, mut out)?
                     st.scopes.truncate(st.scopes.len() - 1u64)
                 }
             }
             .Each { list_expr, item_name, index_name, body, line } => {
-                let lv = eval_expr(mut st, list_expr, source, line)?
-                match lv {
-                    .List { items } => {
-                        for idx in 0u64..items.len() {
-                            let frame: Vec<marrow.value.Entry> = [
-                                marrow.value.Entry { key: item_name.clone(), value: items[idx].clone() }
-                            ]
-                            if index_name is .Some(inm) {
-                                frame.push(marrow.value.Entry { key: inm.clone(), value: marrow.value.from_int(idx.to_i64()) })
+                // Fast path: iterate borrowed global list (e.g. $$data.projects.projects or $$pages) without cloning the whole list!
+                if is_global_only_path(list_expr) {
+                    record_path_deps(list_expr, mut st)
+                    if resolve_global_path_view(list_expr, shared, locals) is .Some(lv) {
+                        match lv {
+                            .List { items } => {
+                                for idx in 0u64..items.len() {
+                                    let frame: Vec<marrow.value.Entry> = [
+                                        marrow.value.Entry { key: item_name.clone(), value: items[idx].clone() }
+                                    ]
+                                    if index_name is .Some(inm) {
+                                        frame.push(marrow.value.Entry { key: inm.clone(), value: marrow.value.from_int(idx.to_i64()) })
+                                    }
+                                    st.scopes.push(move frame)
+                                    render_nodes(mut st, shared, locals, partials, body.view_of(), source, mut out)?
+                                    st.scopes.truncate(st.scopes.len() - 1u64)
+                                }
                             }
-                            st.scopes.push(move frame)
-                            render_nodes(mut st, body.view_of(), source, mut out)?
-                            st.scopes.truncate(st.scopes.len() - 1u64)
+                            _ => {}
                         }
                     }
-                    _ => {}
+                } else {
+                    let lv = eval_expr(mut st, shared, locals, list_expr, source, line)?
+                    match lv {
+                        .List { items } => {
+                            for idx in 0u64..items.len() {
+                                let frame: Vec<marrow.value.Entry> = [
+                                    marrow.value.Entry { key: item_name.clone(), value: items[idx].clone() }
+                                ]
+                                if index_name is .Some(inm) {
+                                    frame.push(marrow.value.Entry { key: inm.clone(), value: marrow.value.from_int(idx.to_i64()) })
+                                }
+                                st.scopes.push(move frame)
+                                render_nodes(mut st, shared, locals, partials, body.view_of(), source, mut out)?
+                                st.scopes.truncate(st.scopes.len() - 1u64)
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             .Partial { src, props, line } => {
@@ -319,8 +604,8 @@ priv fn render_nodes(mut st: EvalState, nodes: [Node], source: str, mut out: std
                         message: "maximum partial nesting depth exceeded at '$src'",
                     }
                 }
-                let partial_src = match st.partials.lookup(src) {
-                    .Some(s) => move s
+                let partial_nodes = match partials.get_view(src) {
+                    .Some(pn) => pn
                     .None => fail TemplateError {
                         source: source.clone(),
                         line: line,
@@ -335,18 +620,17 @@ priv fn render_nodes(mut st: EvalState, nodes: [Node], source: str, mut out: std
                 // Evaluate props in caller scope BEFORE pushing partial scope
                 let frame: Vec<marrow.value.Entry> = []
                 for prop in props {
-                    let pv = eval_expr(mut st, prop.expr, source, line)?
+                    let pv = eval_expr(mut st, shared, locals, prop.expr, source, line)?
                     marrow.value.entries_set(mut frame, prop.name.clone(), move pv)
                 }
 
                 let partial_label = "partials/$src.hbs"
-                let partial_nodes = parse_template(partial_src, partial_label)?
 
                 // Isolate partial lexical scope (only its props + globals)
                 let saved_scopes = std.mem.replace(mut st.scopes, [move frame])
                 st.partial_stack.push(src.clone())
                 let res: Result<(), TemplateError> = try {
-                    render_nodes(mut st, partial_nodes.view_of(), partial_label, mut out)?
+                    render_nodes(mut st, shared, locals, partials, partial_nodes.view_of(), partial_label, mut out)?
                     .Ok(())
                 } catch {
                     e => .Err(e)
@@ -362,11 +646,15 @@ priv fn render_nodes(mut st: EvalState, nodes: [Node], source: str, mut out: std
     }
 }
 
-pub fn render_with_partials(src: str, source_name: str, globals: marrow.value.Value, partials: Map<str, str>) -> RenderOutput fails { TemplateError } {
-    let nodes = parse_template(src, source_name)?
+pub fn render_parsed(
+    nodes: [Node],
+    source_name: str,
+    shared: marrow.value.Value,
+    locals: PageLocals,
+    partials: Map<str, Vec<Node>>,
+    capacity_hint: u64,
+) -> RenderOutput fails { TemplateError } {
     let st = EvalState {
-        globals: globals.clone(),
-        partials: partials.clone(),
         scopes: [[]],
         partial_stack: [],
         used_partials_set: Set.new(),
@@ -375,8 +663,8 @@ pub fn render_with_partials(src: str, source_name: str, globals: marrow.value.Va
         used_data_set: Set.new(),
         used_data_keys: [],
     }
-    let out = std.bytes.Bytes.with_capacity(src.len() + 64u64)
-    render_nodes(mut st, nodes.view_of(), source_name, mut out)?
+    let out = std.bytes.Bytes.with_capacity(capacity_hint)
+    render_nodes(mut st, shared, locals, partials, nodes, source_name, mut out)?
     RenderOutput {
         html: out.to_str() ?? "",
         stats: RenderStats {
@@ -387,7 +675,22 @@ pub fn render_with_partials(src: str, source_name: str, globals: marrow.value.Va
     }
 }
 
-pub fn render(src: str, source_name: str, globals: marrow.value.Value) -> RenderOutput fails { TemplateError } {
-    let empty: Map<str, str> = Map.new()
-    render_with_partials(src, source_name, globals, empty)?
+priv fn render_with_partials(src: str, source_name: str, globals: marrow.value.Value, partials: Map<str, str>) -> RenderOutput fails { TemplateError } {
+    let nodes = parse_template(src, source_name)?
+    let parsed_partials: Map<str, Vec<Node>> = Map.new()
+    for k in partials.keys_view() {
+        if partials.get_view(k) is .Some(psrc) {
+            let pnodes = parse_template(psrc, "partials/$k.hbs")?
+            parsed_partials.insert(k.clone(), move pnodes)
+        }
+    }
+    let locals = empty_page_locals()
+    render_parsed(nodes.view_of(), source_name, globals, locals, parsed_partials, src.len() + 64u64)?
+}
+
+priv fn render(src: str, source_name: str, globals: marrow.value.Value) -> RenderOutput fails { TemplateError } {
+    let nodes = parse_template(src, source_name)?
+    let empty_partials: Map<str, Vec<Node>> = Map.new()
+    let locals = empty_page_locals()
+    render_parsed(nodes.view_of(), source_name, globals, locals, empty_partials, src.len() + 64u64)?
 }

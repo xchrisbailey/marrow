@@ -313,13 +313,21 @@ priv fn run_build_core(
         }
     }
 
-    // 4. Build shared template globals
+    // 4. Build shared template globals ONCE (borrowed across every page and layout)
     let collections = marrow.router.build_collection_values(routes.pages.view_of())
     let site_val = cfg.site_value()
     let build_val = marrow.value.empty_obj()
     build_val.set("date", marrow.value.from_str(today.clone()))
     build_val.set("dev", marrow.value.from_bool(opts.dev_mode))
     build_val.set("minify", marrow.value.from_bool(cfg.minify))
+
+    let shared_globals = marrow.value.empty_obj()
+    shared_globals.set("$$site", move site_val)
+    shared_globals.set("$$pages", move collections.pages)
+    shared_globals.set("$$sections", move collections.sections)
+    shared_globals.set("$$tags", move collections.tags)
+    shared_globals.set("$$data", move data_res.root)
+    shared_globals.set("$$build", move build_val)
 
     let md_opts = marrow.markdown.MarkdownOptions {
         heading_ids: cfg.heading_ids,
@@ -359,30 +367,50 @@ priv fn run_build_core(
         let asset_deps: Vec<str> = []
         let asset_deps_seen: Set<str> = Set.new()
 
-        let globals = marrow.value.empty_obj()
-        globals.set("$$site", site_val.clone())
-        globals.set("$$pages", collections.pages.clone())
-        globals.set("$$sections", collections.sections.clone())
-        globals.set("$$tags", collections.tags.clone())
-        globals.set("$$data", data_res.root.clone())
-        globals.set("$$build", build_val.clone())
-        if !page.section.is_empty() {
-            let sec_val = collections.sections.get(page.section) ?? marrow.value.from_list([])
-            globals.set("$$section", move sec_val)
+        let sec_val = if !page.section.is_empty() {
+            match shared_globals.get_view("$$sections") {
+                .Some(secs) => match secs.get_view(page.section) {
+                    .Some(sv) => sv.to_owned()
+                    .None => marrow.value.from_list([])
+                }
+                .None => marrow.value.from_list([])
+            }
         } else {
-            globals.set("$$section", marrow.value.from_list([]))
+            marrow.value.from_list([])
         }
 
-        let page_val = marrow.router.page_to_value(page, "")
-        globals.set("$$page", move page_val)
+        let locals = marrow.template.PageLocals {
+            page: marrow.router.page_to_value(page, ""),
+            page_content: "",
+            has_page_content: false,
+            section: move sec_val,
+            extra: marrow.value.empty_obj(),
+        }
+
+        let body_hash = marrow.assets.hash_str_hex8(page.body)
 
         // Render page body
         let rendered_body = match page.kind {
-            .Markdown => marrow.markdown.render(page.body, md_opts)
+            .Markdown => {
+                let md_res = marrow.markdown.render_cached(reg.cache_dir, page.body, body_hash, md_opts)
+                move md_res.html
+            }
             .Html => page.body.clone()
             .Template => {
+                let nodes = try {
+                    marrow.template.parse_template(page.body, page.rel_path)?
+                } catch {
+                    te => fail BuildError { stage: "template", message: te.format() }
+                }
                 let res = try {
-                    marrow.template.render_with_partials(page.body, page.rel_path, globals, tpl_store.partials)?
+                    marrow.template.render_parsed(
+                        nodes.view_of(),
+                        page.rel_path,
+                        shared_globals,
+                        locals,
+                        tpl_store.parsed_partials,
+                        page.body.len() + 64u64,
+                    )?
                 } catch {
                     te => fail BuildError { stage: "template", message: te.format() }
                 }
@@ -390,35 +418,51 @@ priv fn run_build_core(
                     used_collections = true
                 }
                 for pn in res.stats.used_partials {
-                    push_unique(mut used_partials, mut used_partials_seen, pn.clone())
+                    push_unique(mut used_partials, mut used_partials_seen, pn)
                 }
                 for dk in res.stats.used_data_keys {
-                    push_unique(mut used_data_keys, mut used_data_seen, dk.clone())
+                    push_unique(mut used_data_keys, mut used_data_seen, dk)
                 }
                 move res.html
             }
         }
 
-        // Wrap through hierarchical layout chain
+        // Wrap through hierarchical layout chain using pre-parsed ASTs
         let layout_res = marrow.layouts.resolve_chain(page, tpl_store.layouts)
         let current_html = move rendered_body
         for lkey in layout_res.chain {
-            let lsrc = tpl_store.layouts.lookup(lkey) ?? ""
-            let pv = marrow.router.page_to_value(page, current_html)
-            globals.set("$$page", move pv)
-            let lout = try {
-                marrow.template.render_with_partials(lsrc, "layouts/$lkey.hbs", globals, tpl_store.partials)?
-            } catch {
-                te => fail BuildError { stage: "layout", message: te.format() }
+            locals.page_content = move current_html
+            locals.has_page_content = true
+            let lout = match tpl_store.parsed_layouts.get_view(lkey) {
+                .Some(lnodes) => try {
+                    marrow.template.render_parsed(
+                        lnodes.view_of(),
+                        "layouts/$lkey.hbs",
+                        shared_globals,
+                        locals,
+                        tpl_store.parsed_partials,
+                        locals.page_content.len() + 256u64,
+                    )?
+                } catch {
+                    te => fail BuildError { stage: "layout", message: te.format() }
+                }
+                .None => marrow.template.RenderOutput {
+                    html: locals.page_content.clone(),
+                    stats: marrow.template.RenderStats {
+                        used_partials: [],
+                        used_collections: false,
+                        used_data_keys: [],
+                    },
+                }
             }
             if lout.stats.used_collections {
                 used_collections = true
             }
             for pn in lout.stats.used_partials {
-                push_unique(mut used_partials, mut used_partials_seen, pn.clone())
+                push_unique(mut used_partials, mut used_partials_seen, pn)
             }
             for dk in lout.stats.used_data_keys {
-                push_unique(mut used_data_keys, mut used_data_seen, dk.clone())
+                push_unique(mut used_data_keys, mut used_data_seen, dk)
             }
             current_html = move lout.html
         }
@@ -430,10 +474,29 @@ priv fn run_build_core(
         }
 
         let html_bytes = std.bytes.of_str(final_html)
-        try {
-            marrow.assets.write_output_bytes(out_dir, page.out_rel, html_bytes.view_of())?
-        } catch {
-            ae => fail BuildError { stage: "write", message: ae.format() }
+        let out_hash = marrow.assets.hash_bytes_hex8(html_bytes.view_of())
+
+        // Skip rewriting unchanged output file when content hash matches previous manifest & file exists
+        let skip_write = match prev_records_by_url.get_view(page.url_path) {
+            .Some(prev_rec) => {
+                if prev_rec.output_hash == out_hash && !out_hash.is_empty() && prev_rec.out_rel == page.out_rel {
+                    try {
+                        std.sys.Fs.exists(std.path.join(out_dir, page.out_rel))?
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                } else {
+                    false
+                }
+            }
+            .None => false
+        }
+        if !skip_write {
+            try {
+                marrow.assets.write_output_bytes(out_dir, page.out_rel, html_bytes.view_of())?
+            } catch {
+                ae => fail BuildError { stage: "write", message: ae.format() }
+            }
         }
         reg.outputs.insert(page.out_rel.clone())
         pages_rendered += 1u64
@@ -443,7 +506,8 @@ priv fn run_build_core(
             out_rel: page.out_rel.clone(),
             url_path: page.url_path.clone(),
             frontmatter_hash: marrow.assets.hash_str_hex8(page.raw_frontmatter),
-            body_hash: marrow.assets.hash_str_hex8(page.body),
+            body_hash: move body_hash,
+            output_hash: move out_hash,
             checked_layouts: move layout_res.checked,
             used_partials: move used_partials,
             used_data_keys: move used_data_keys,
