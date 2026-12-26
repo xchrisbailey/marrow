@@ -1,6 +1,6 @@
 namespace marrow
 
-pub const MARROW_VERSION: str = "0.3.0"
+pub const MARROW_VERSION: str = "0.3.1"
 
 /// Marrow — fast native static site generator written in Blood.
 @derive(cli.Command)
