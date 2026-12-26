@@ -35,8 +35,13 @@ test "renders mermaid flowchart via pkg/mermaid with scoped svg ids" {
     assert html.contains("</figure>")
 }
 
-test "falls back to code block for unsupported mermaid diagram" {
-    let src = "```mermaid\nsequenceDiagram\n    Alice->>Bob: Hello\n```\n"
+test "renders mermaid sequenceDiagram and falls back for unsupported diagram" {
+    let seq_src = "```mermaid\nsequenceDiagram\n    Alice->>Bob: Hello\n```\n"
+    let seq_html = render(seq_src, MarkdownOptions {})
+    assert seq_html.contains("<figure class=\"mermaid\">")
+    assert seq_html.contains("<svg")
+
+    let src = "```mermaid\ngantt\n    title Unsupported\n    section A\n    Task : 2026-01-01, 1d\n```\n"
     let html = render(src, MarkdownOptions {})
     assert html.contains("<pre><code class=\"language-mermaid\">")
 }
@@ -122,6 +127,12 @@ test "v3 phase 2: native LaTeX math inline and display skips code blocks and cur
     // In math.tex, check whether y increases upward (num_y > den_y) or downward (num_y < den_y)
     assert num_y != den_y && rule_y != 0.0f32
     assert num_y > den_y
+
+    // Blood 0.0.23 PlacedItem.Line support (e.g. \cancel{x})
+    let cancel_html = render("Cancel ${d}\\cancel{x}${d}.", MarkdownOptions { math: true })
+    assert cancel_html.contains("<svg class=\"math-svg\"")
+    assert cancel_html.contains("<line x1=")
+    assert cancel_html.contains("stroke=\"currentColor\"")
 }
 
 test "v3 phase 2: GitHub/Obsidian callouts and nested blockquotes" {

@@ -210,6 +210,23 @@ pub fn render_math_svg(tex: str, display: bool) -> str {
                 push_f32_2dp(rh, mut out)
                 out.push_str("\" />")
             }
+            .Line { x0, y0, x1, y1, thickness } => {
+                let lx0 = x0 + pad
+                let ly0 = baseline_y - y0
+                let lx1 = x1 + pad
+                let ly1 = baseline_y - y1
+                out.push_str("<line x1=\"")
+                push_f32_2dp(lx0, mut out)
+                out.push_str("\" y1=\"")
+                push_f32_2dp(ly0, mut out)
+                out.push_str("\" x2=\"")
+                push_f32_2dp(lx1, mut out)
+                out.push_str("\" y2=\"")
+                push_f32_2dp(ly1, mut out)
+                out.push_str("\" stroke=\"currentColor\" stroke-width=\"")
+                push_f32_2dp(thickness, mut out)
+                out.push_str("\" stroke-linecap=\"round\" />")
+            }
             .Text { x, y, size, byte_off, byte_len } => {
                 if mbox.text_at(byte_off, byte_len) is .Some(tstr) {
                     let tx = x + pad
