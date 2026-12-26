@@ -4,7 +4,7 @@ Marrow is a fast, native static site generator written in [Blood](https://blood-
 
 ## Highlights
 
-- **Single native binary** — built in Blood (`0.3.0`), with zero Node.js/Python runtime dependencies.
+- **Single native binary** — built in Blood (`0.3.1`), with zero Node.js/Python runtime dependencies.
 - **Faster than Hugo and Zola** across cold, rich-content, and incremental builds with low peak memory usage.
 - **Batteries-included Markdown** — GFM, native syntax highlighting (with line highlighting, line numbers, and titles), Mermaid SVG diagrams, LaTeX math to SVG, GitHub/Obsidian callouts, footnotes, excerpts, auto-TOC, reading time, and shortcodes.
 - **Expressive templates** — `{{ expr }}`, raw `{{{ expr }}}`, conditionals, loops, variables, partials, layout inheritance (`#block`/`#override`/`#fill`), `#expect` assertions, i18n, and 35+ filters.
